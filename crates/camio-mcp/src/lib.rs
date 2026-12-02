@@ -175,10 +175,23 @@ impl McpServer {
                 .to_string();
                 writeln!(stdout, "{response}")?;
                 stdout.flush()?;
-                // Drain the rest of the oversized line so framing re-syncs.
+                // Drain the rest of the oversized line (bounded memory, stopping at
+                // the exact `\n` byte so the next JSON-RPC message is untouched).
+                if !line.ends_with('\n') {
+                    loop {
+                        let buf = reader.fill_buf()?;
+                        if buf.is_empty() {
+                            break;
+                        }
+                        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        let len = buf.len();
+                        reader.consume(len);
+                    }
+                }
                 line.clear();
-                let mut discard = String::new();
-                reader.read_line(&mut discard)?;
                 continue;
             }
             if line.trim().is_empty() {
@@ -354,12 +367,20 @@ impl McpServer {
     fn tool_pow_solve(&self, args: &Value) -> Result<Value, String> {
         use camio_automate::pow;
         let challenge = string_arg(args, "challenge")?;
-        let difficulty = args
-            .get("difficulty")
-            .and_then(|d| d.as_u64())
-            .unwrap_or(4) as u32;
+        let difficulty = match args.get("difficulty") {
+            None | Some(Value::Null) => 4,
+            Some(v) => {
+                let d = v
+                    .as_u64()
+                    .ok_or("`difficulty` must be a non-negative integer")?;
+                u32::try_from(d).map_err(|_| "`difficulty` is out of range (must fit in u32)")?
+            }
+        };
         let bits = args.get("bits").and_then(|b| b.as_bool()).unwrap_or(false);
-        let anubis = args.get("anubis").and_then(|b| b.as_bool()).unwrap_or(false);
+        let anubis = args
+            .get("anubis")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
         let ch = if anubis {
             pow::parse_anubis(&challenge)
                 .ok_or("could not parse an Anubis challenge from `challenge`")?
@@ -411,10 +432,14 @@ impl McpServer {
         let wordlist: Vec<String> = args
             .get("wordlist")
             .and_then(|w| w.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
-        let a = camio_convert::analyze_jwt(&token, &wordlist, None)
-            .map_err(|e| format!("jwt: {e}"))?;
+        let a =
+            camio_convert::analyze_jwt(&token, &wordlist, None).map_err(|e| format!("jwt: {e}"))?;
         Ok(json!({
             "alg": a.alg,
             "header": a.header_json,
@@ -631,7 +656,7 @@ impl McpServer {
     /// Enumerate subdomains of a domain with subfinder (external, passive OSINT).
     fn tool_subfinder(&self, args: &Value) -> Result<Value, String> {
         let domain = string_arg(args, "domain")?;
-        let confirm = bool_arg(args, "confirm").unwrap_or(false);
+        let confirm = bool_arg(args, "confirm")?;
         // Enumeration sends traffic about a domain, so it runs the same
         // authorization path as every other network action (plan §16).
         let decision = self.scope.decide(&HttpExchange::new(
@@ -972,11 +997,7 @@ impl McpServer {
                 ))
             }
         };
-        let format = match args
-            .get("format")
-            .and_then(Value::as_str)
-            .unwrap_or("json")
-        {
+        let format = match args.get("format").and_then(Value::as_str).unwrap_or("json") {
             "markdown" | "md" => camio_store::ReportFormat::Markdown,
             "json" => camio_store::ReportFormat::Json,
             "html" => camio_store::ReportFormat::Html,
@@ -1134,9 +1155,18 @@ impl McpServer {
             .get("path")
             .and_then(|p| p.as_str())
             .ok_or("missing `path`")?;
-        let save = bool_arg(args, "save")?;
-        let openapi = args.get("openapi").and_then(Value::as_bool).unwrap_or(false);
-        let graphql = args.get("graphql").and_then(Value::as_bool).unwrap_or(false);
+        let save = match args.get("save") {
+            None | Some(Value::Null) => true,
+            Some(v) => v.as_bool().ok_or("`save` must be a boolean")?,
+        };
+        let openapi = args
+            .get("openapi")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let graphql = args
+            .get("graphql")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let data = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
         let result = if openapi {
             let text = String::from_utf8(data).map_err(|_| "OpenAPI spec must be UTF-8 JSON")?;
@@ -1300,8 +1330,8 @@ impl McpServer {
 
         // Optional approval binding (parity with active_scan, plan §4.3).
         if let Some(approved) = args.get("approval").and_then(Value::as_str) {
-            let summary =
-                PlanSummary::new(class, vec![base.url.trim().to_string()]).with_policy(&self.policy);
+            let summary = PlanSummary::new(class, vec![base.url.trim().to_string()])
+                .with_policy(&self.policy);
             let approval = Approval::bind(summary.clone(), now_ms()).granted_by("camio mcp");
             if approved.trim() != approval.plan_hash {
                 return Err(format!(
@@ -1353,7 +1383,8 @@ impl McpServer {
         let (surface_json, findings, summary, fuzz) = {
             let engine = self.engine.as_ref();
             let scope = &self.scope;
-            let statuses: std::cell::RefCell<Vec<Option<u16>>> = std::cell::RefCell::new(Vec::new());
+            let statuses: std::cell::RefCell<Vec<Option<u16>>> =
+                std::cell::RefCell::new(Vec::new());
             let send_errors: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
             let send = |req: HttpRequest| -> Option<HttpExchange> {
                 if !scope
@@ -1381,9 +1412,7 @@ impl McpServer {
 
             // 1. Baseline send → attack-surface synthesis.
             let baseline_ex = send(base.clone());
-            let surface = baseline_ex
-                .as_ref()
-                .map(camio_scan::analyze_attack_surface);
+            let surface = baseline_ex.as_ref().map(camio_scan::analyze_attack_surface);
             let surface_json = surface.as_ref().map(|s| {
                 json!({
                     "host": s.host,
@@ -1891,7 +1920,8 @@ fn tool_defs() -> Value {
                         "body": { "type": "string" },
                         "only": { "type": "array", "items": { "type": "string" }, "description": "run only these active checks by id (reflected-xss, error-based-sqli, open-redirect, http-method-audit)" },
                         "exclude": { "type": "array", "items": { "type": "string" }, "description": "skip these active checks by id" },
-                        "confirm": { "type": "boolean", "description": "must be true to run the active probes" }
+                        "confirm": { "type": "boolean", "description": "must be true to run the active probes" },
+                        "approval": { "type": "string", "description": "optional approved plan hash binding this run" }
                     },
                     "required": ["url"]
                 }
@@ -1947,7 +1977,8 @@ fn tool_defs() -> Value {
                     "properties": {
                         "domain": { "type": "string", "description": "Root domain, e.g. example.com" },
                         "all_sources": { "type": "boolean" },
-                        "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 180 }
+                        "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 180 },
+                        "confirm": { "type": "boolean", "description": "must be true to enumerate" }
                     },
                     "required": ["domain"]
                 }
@@ -2229,7 +2260,12 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        for expected in ["captcha_detect", "pow_detect", "pow_solve", "random_persona"] {
+        for expected in [
+            "captcha_detect",
+            "pow_detect",
+            "pow_solve",
+            "random_persona",
+        ] {
             assert!(names.contains(&expected), "{expected} not listed");
         }
     }
@@ -2285,18 +2321,26 @@ mod tests {
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"attack_surface","arguments":{"url":"https://shop.test/","headers":{"Server":"cloudflare","X-Powered-By":"PHP/8.1"},"body":"<link href=\"/wp-content/x.css\">"}}}"#;
         let p = tool_payload(&call(&mut s, req));
         assert_eq!(p["host"], "shop.test");
-        assert!(p["wafs"].as_array().unwrap().iter().any(|w| w == "Cloudflare"));
+        assert!(p["wafs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "Cloudflare"));
         let cats = p["suggested_payload_categories"].as_array().unwrap();
         assert!(cats.iter().any(|c| c == "lfi")); // from PHP
         assert!(cats.iter().any(|c| c == "fuzz")); // baseline
-        // WAF present → evasion encodings suggested.
-        assert!(!p["suggested_evasion_encodings"].as_array().unwrap().is_empty());
+                                                   // WAF present → evasion encodings suggested.
+        assert!(!p["suggested_evasion_encodings"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         assert_eq!(p["suggested_scope_rule"], "host:shop.test");
         // Integrity note: it does not send / cannot widen scope.
-        assert!(p["notes"].as_array().unwrap().iter().any(|n| n
-            .as_str()
+        assert!(p["notes"]
+            .as_array()
             .unwrap()
-            .contains("scope- and policy-gated")));
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("scope- and policy-gated")));
     }
 
     #[test]
@@ -2332,7 +2376,10 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"random_persona","arguments":{"seed":4242}}}"#;
         let a = tool_payload(&call(&mut s, req));
         let b = tool_payload(&call(&mut s, req));
-        assert_eq!(a["user_agent"], b["user_agent"], "seed must be reproducible");
+        assert_eq!(
+            a["user_agent"], b["user_agent"],
+            "seed must be reproducible"
+        );
         assert!(a["user_agent"].as_str().unwrap().contains("Firefox/"));
         // Platform ↔ UA must agree.
         let ua = a["user_agent"].as_str().unwrap();
@@ -2455,9 +2502,8 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
 
     #[test]
     fn autopilot_requires_confirmation_then_refuses_blocked() {
-        let scope = camio_core::Scope::new().with_rule(
-            camio_core::ScopeRule::include(r#"req.host.cont:"example.com""#).unwrap(),
-        );
+        let scope = camio_core::Scope::new()
+            .with_rule(camio_core::ScopeRule::include(r#"req.host.cont:"example.com""#).unwrap());
         // Autopilot is ACTIVE, so the server policy must permit active testing
         // (exactly like active_scan); confirmation is still required.
         let policy = camio_core::Policy {
@@ -2510,7 +2556,10 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
         let p = tool_payload(&resp);
         assert_eq!(p["format"], "SARIF");
         assert!(p["count"].as_u64().unwrap() >= 1);
-        assert!(p["report"].as_str().unwrap().contains("\"version\": \"2.1.0\""));
+        assert!(p["report"]
+            .as_str()
+            .unwrap()
+            .contains("\"version\": \"2.1.0\""));
 
         // An unknown format is a clean error, not a panic.
         let resp = call(

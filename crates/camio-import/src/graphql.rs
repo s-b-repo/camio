@@ -23,8 +23,8 @@ const MAX_SELECTION: usize = 40;
 /// Import a GraphQL introspection result, generating one request per root
 /// Query/Mutation field, each a `POST` to `endpoint`.
 pub fn import_graphql(json: &str, endpoint: &str) -> Result<ImportResult, ImportError> {
-    let doc: Value =
-        serde_json::from_str(json).map_err(|e| ImportError::Parse(format!("not valid JSON: {e}")))?;
+    let doc: Value = serde_json::from_str(json)
+        .map_err(|e| ImportError::Parse(format!("not valid JSON: {e}")))?;
 
     // The schema may be at `data.__schema` (a raw server response) or `__schema`.
     let schema = doc
@@ -181,8 +181,12 @@ fn field_takes_required_args(field: &Value) -> bool {
         .get("args")
         .and_then(Value::as_array)
         .map(|args| {
-            args.iter()
-                .any(|a| a.get("type").and_then(|t| t.get("kind")).and_then(Value::as_str) == Some("NON_NULL"))
+            args.iter().any(|a| {
+                a.get("type")
+                    .and_then(|t| t.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("NON_NULL")
+            })
         })
         .unwrap_or(false)
 }
@@ -307,7 +311,11 @@ mod tests {
         // Scalar return type → no sub-selection (just the single operation body
         // braces, so exactly one `{`).
         let mq = body["query"].as_str().unwrap();
-        assert_eq!(mq.matches('{').count(), 1, "scalar return must not nest a selection: {mq}");
+        assert_eq!(
+            mq.matches('{').count(),
+            1,
+            "scalar return must not nest a selection: {mq}"
+        );
     }
 
     #[test]

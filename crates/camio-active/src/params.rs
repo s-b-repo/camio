@@ -78,8 +78,26 @@ pub(crate) fn with_param(
             req.url = set_query_param(&base.url, name, value);
         }
         InputKind::BodyParam => {
-            let rebuilt = replace_or_append_pairs(&base.body.as_text(), name, value);
-            req.body = Body::from_text(rebuilt);
+            let ct = base.headers.get("Content-Type").unwrap_or("");
+            if ct
+                .split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("multipart/form-data"))
+            {
+                if let Some(boundary) = camio_automate::multipart_boundary(ct) {
+                    if let Some(rebuilt) = camio_automate::set_multipart_param(
+                        &base.body.as_text(),
+                        &boundary,
+                        name,
+                        value,
+                    ) {
+                        req.body = Body::from_text(rebuilt);
+                    }
+                }
+            } else {
+                let rebuilt = replace_or_append_pairs(&base.body.as_text(), name, value);
+                req.body = Body::from_text(rebuilt);
+            }
         }
         InputKind::Cookie
         | InputKind::Header
@@ -127,7 +145,10 @@ fn set_json_path(root: &mut serde_json::Value, path: &str, value: &str) -> bool 
         if last {
             return match cur {
                 serde_json::Value::Object(map) => {
-                    map.insert(seg.to_string(), serde_json::Value::String(value.to_string()));
+                    map.insert(
+                        seg.to_string(),
+                        serde_json::Value::String(value.to_string()),
+                    );
                     true
                 }
                 serde_json::Value::Array(arr) => match seg.parse::<usize>() {
@@ -192,33 +213,68 @@ fn split_query(s: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Rebuild a `k=v&k2=v2` pair string, replacing the first pair whose decoded key
-/// equals `name` (its key text is kept verbatim, its value replaced with the
-/// percent-encoded `value`) or appending `encode(name)=encode(value)` if absent.
-/// Other pairs are copied verbatim; empty segments are dropped.
+/// Rebuild a `k=v&k2=v2` (or `;`-delimited) pair string, replacing the first
+/// pair whose decoded key equals `name` (its key text is kept verbatim, its
+/// value replaced with the percent-encoded `value`) or appending
+/// `encode(name)=encode(value)` if absent. Other pairs and original delimiters
+/// (`&` / `;`) are copied verbatim; empty segments are dropped.
 fn replace_or_append_pairs(pairs: &str, name: &str, value: &str) -> String {
     let encoded_value = percent_encode(value);
-    let mut segments: Vec<String> = Vec::new();
+    let mut parts: Vec<(String, Option<char>)> = Vec::new();
     let mut replaced = false;
-    for seg in pairs.split('&') {
-        if seg.is_empty() {
-            continue;
+    let mut start = 0usize;
+    for (idx, ch) in pairs.char_indices() {
+        if ch == '&' || ch == ';' {
+            let seg = &pairs[start..idx];
+            if !seg.is_empty() {
+                let key = match seg.split_once('=') {
+                    Some((k, _)) => k,
+                    None => seg,
+                };
+                if !replaced && decode_component(key) == name {
+                    parts.push((format!("{key}={encoded_value}"), Some(ch)));
+                    replaced = true;
+                } else {
+                    parts.push((seg.to_string(), Some(ch)));
+                }
+            }
+            start = idx + 1;
         }
-        let key = match seg.split_once('=') {
+    }
+    let tail = &pairs[start..];
+    if !tail.is_empty() {
+        let key = match tail.split_once('=') {
             Some((k, _)) => k,
-            None => seg,
+            None => tail,
         };
         if !replaced && decode_component(key) == name {
-            segments.push(format!("{key}={encoded_value}"));
+            parts.push((format!("{key}={encoded_value}"), None));
             replaced = true;
         } else {
-            segments.push(seg.to_string());
+            parts.push((tail.to_string(), None));
         }
     }
-    if !replaced {
-        segments.push(format!("{}={}", percent_encode(name), encoded_value));
+    let default_sep = if pairs.contains(';') && !pairs.contains('&') {
+        ';'
+    } else {
+        '&'
+    };
+    let mut out = String::new();
+    for (i, (seg, sep)) in parts.iter().enumerate() {
+        if i > 0 {
+            let prev_sep = parts[i - 1].1.unwrap_or(default_sep);
+            out.push(prev_sep);
+        }
+        out.push_str(seg);
+        let _ = sep;
     }
-    segments.join("&")
+    if !replaced {
+        if !out.is_empty() {
+            out.push(default_sep);
+        }
+        out.push_str(&format!("{}={}", percent_encode(name), encoded_value));
+    }
+    out
 }
 
 /// Percent-encode a query/body component: unreserved characters
@@ -438,5 +494,28 @@ mod tests {
         assert_eq!(decode_component("a+b"), "a b");
         assert_eq!(decode_component("%41%42"), "AB");
         assert_eq!(decode_component("a%2z"), "a%2z"); // invalid escape kept
+    }
+
+    #[test]
+    fn with_param_preserves_semicolon_delimiters_and_rewrites_multipart() {
+        assert_eq!(
+            set_query_param("https://x.test/s?a=1;b=2", "a", "9"),
+            "https://x.test/s?a=9;b=2"
+        );
+        assert_eq!(
+            set_query_param("https://x.test/s?a=1;b=2", "b", "8"),
+            "https://x.test/s?a=1;b=8"
+        );
+
+        let mut mp = HttpRequest::get("https://x.test/upload");
+        mp.method = "POST".into();
+        mp.headers
+            .push("Content-Type", "multipart/form-data; boundary=B1");
+        mp.body = Body::from_text(
+            "--B1\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\norig\r\n--B1--\r\n",
+        );
+        let rewritten = with_param(&mp, InputKind::BodyParam, "field", "PROBE");
+        assert!(rewritten.body.as_text().contains("\r\n\r\nPROBE\r\n--B1--"));
+        assert!(!rewritten.body.as_text().contains("&field="));
     }
 }

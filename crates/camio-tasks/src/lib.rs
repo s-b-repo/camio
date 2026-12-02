@@ -186,7 +186,9 @@ impl TaskManager {
     /// to re-sync). Dropping the returned [`Receiver`] unsubscribes.
     pub fn subscribe(&self) -> Receiver<TaskRecord> {
         let (tx, rx) = sync_channel(256);
-        camio_core::sync::recovered_lock(&self.shared).subscribers.push(tx);
+        camio_core::sync::recovered_lock(&self.shared)
+            .subscribers
+            .push(tx);
         rx
     }
 
@@ -196,8 +198,12 @@ impl TaskManager {
         let sink = {
             let mut g = camio_core::sync::recovered_lock(&self.shared);
             // Broadcast to subscribers, dropping ones whose receiver is gone.
-            g.subscribers
-                .retain(|tx| !matches!(tx.try_send(rec.clone()), Err(std::sync::mpsc::TrySendError::Disconnected(_))));
+            g.subscribers.retain(|tx| {
+                !matches!(
+                    tx.try_send(rec.clone()),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                )
+            });
             g.sink.clone()
         };
         if let Some(sink) = sink {

@@ -166,8 +166,11 @@ mod tests {
             headers: h,
             body: Body::from_text(body),
         };
-        HttpExchange::new(HttpRequest::get("https://git.example.test/"), Source::Scanner)
-            .with_response(resp)
+        HttpExchange::new(
+            HttpRequest::get("https://git.example.test/"),
+            Source::Scanner,
+        )
+        .with_response(resp)
     }
 
     #[test]

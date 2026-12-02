@@ -6,6 +6,8 @@ versioning once it reaches 1.0.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-02
+
 ### Added
 
 - **Expanded active-check matrix (4 → 9).** New marker-confirmed active checks in
@@ -69,6 +71,37 @@ versioning once it reaches 1.0.
 
 - Plugin runner no longer deadlocks when a large input is piped to a streaming
   plugin (stdin is fed on its own thread after the output drains start).
+- **Proxy & OAST hardening**: removed the SSRF fallback in `guarded_connect`
+  when all resolved addresses are guarded; primed `mitm_tunnel` for HTTP/2
+  prior-knowledge detection; applied Match & Replace before scope on WebSocket
+  upgrades and sent the rewritten handshake; preserved `FIN`/`RSV` bits and
+  streamed `>1 MiB` WebSocket frames without framing corruption; enforced
+  `RELAY_IDLE_TIMEOUT` on `ws://` relays; checked chunked-size addition for
+  overflow; fixed IPv6 upstream parsing and rejected unsupported `https://`
+  upstream schemes; guarded OAST `inflight` counter decrements with a `Drop`
+  guard.
+- **Engine & AI fixes**: reassembled fragmented BiDi WebSocket messages,
+  answered `Ping` with `Pong`, bounded frame/handshake reads, required
+  `network.responseCompleted` method matching, continued on `WouldBlock` in
+  `capture_session`, enforced `.take()` caps during engine `unpack`, bounded
+  PNG IDAT zlib inflation, drained `tesseract` stdout/stderr concurrently, and
+  decoded streamed AI responses after full-byte buffering.
+- **Active, Scan & Automate fixes**: replaced existing headers instead of
+  duplicating them in `CorsMisconfig`/`HostHeaderInjection`; dispatched all OAST
+  SSRF parameter probes before settling; added `multipart/form-data` and
+  `;`-delimited parameter rewriting; handled XML `GeneralRef` text and escaped
+  attribute injection; rejected overflowing PoW difficulties; required
+  `request` targets for workflow `passive_scan`; matched prefix tech cookies
+  (`wordpress_`, `_shopify_`, `wp-settings`); and detected reCAPTCHA v3 `render=`
+  after other query parameters.
+- **Web, CLI, MCP, App & Script fixes**: wired fuzz `plan_hash` approval in the
+  web UI, synced `/api/retest` marks to `finding_reviews`, sanitized
+  `GET /api/tasks` errors, fixed `camio probe` target/scope wiring and `camio
+  dast` zero-probe failure exit, validated `session_id` in `load_key`, bounded
+  MCP `serve_stdio` oversized-line draining and aligned `subfinder_enum`,
+  `active_scan`, and `import_file` schemas/defaults, rendered `Surface::Recon`
+  and `Surface::Report` in `camio-app`, reaped launched browser children, and
+  fixed `browser/build.sh`, `browser/rebrand.sh`, and `audit-bad-patterns.sh`.
 
 ## [0.4.0] — 2026-11-27
 

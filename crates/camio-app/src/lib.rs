@@ -447,7 +447,7 @@ impl CamioApp {
             icept_url: String::new(),
             icept_headers: String::new(),
             icept_body: String::new(),
-            out: Output::None,
+            out: engine_error.map(Output::Error).unwrap_or(Output::None),
             surface_outputs: HashMap::new(),
         };
         app.enter_workbench(surface);
@@ -459,13 +459,21 @@ impl CamioApp {
             match store.reconcile_interrupted_tasks() {
                 Ok(0) => {}
                 Ok(n) => {
-                    app.out = Output::Error(format!(
+                    let msg = format!(
                         "{n} background task(s) were still running at the last exit; \
                          they were marked interrupted. Partial results stay on the Tasks surface."
-                    ));
+                    );
+                    app.out = match app.out {
+                        Output::Error(prev) => Output::Error(format!("{prev}\n{msg}")),
+                        _ => Output::Error(msg),
+                    };
                 }
                 Err(e) => {
-                    app.out = Output::Error(format!("could not reconcile background tasks: {e}"));
+                    let msg = format!("could not reconcile background tasks: {e}");
+                    app.out = match app.out {
+                        Output::Error(prev) => Output::Error(format!("{prev}\n{msg}")),
+                        _ => Output::Error(msg),
+                    };
                 }
             }
         }
@@ -1112,7 +1120,9 @@ impl CamioApp {
                 | Surface::Inventory
                 | Surface::Query
                 | Surface::Scan
+                | Surface::Recon
                 | Surface::Findings
+                | Surface::Report
                 | Surface::Integrations
                 | Surface::Tasks
                 | Surface::Library
@@ -1646,6 +1656,13 @@ impl CamioApp {
         if let Some(id) = self.proxy_task.take() {
             let db = self.cfg.db.clone();
             if let Ok(store) = Store::open(&db) {
+                let now = camio_core::approval::now_ms();
+                let created_at_ms = store
+                    .tasks(50)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().find(|r| r.id == id))
+                    .map(|r| r.created_at_ms)
+                    .unwrap_or(now);
                 let row = camio_store::TaskRow {
                     id,
                     kind: "proxy".into(),
@@ -1656,8 +1673,8 @@ impl CamioApp {
                     result: Some("proxy stopped".into()),
                     error: None,
                     outcome: Some("success".into()),
-                    created_at_ms: 0,
-                    updated_at_ms: 0,
+                    created_at_ms,
+                    updated_at_ms: now,
                 };
                 if let Err(e) = store.save_task(&row) {
                     // The proxy is stopped regardless; only the durable record
@@ -2027,7 +2044,10 @@ impl CamioApp {
             "One-shot recon + active sweep: fingerprints the stack, runs every active check (incl. the HTTP method audit), optionally fuzzes the suggested payload categories, and buckets responses by status. SENDS probes — in-scope + confirm required; launch with --allow-active.",
         );
         self.request_builder(ui);
-        ui.checkbox(&mut self.ap_fuzz, "fuzz the stack-suggested payload categories");
+        ui.checkbox(
+            &mut self.ap_fuzz,
+            "fuzz the stack-suggested payload categories",
+        );
         ui.checkbox(&mut self.confirm, "confirm (run the sweep)");
         ui.checkbox(&mut self.active_save, "save findings");
         if ui.button("Run autopilot").clicked() {
@@ -2117,7 +2137,12 @@ impl CamioApp {
                     None
                 } else {
                     Some(camio_active::run_auto_fuzz(
-                        &base, &cats, 200, baseline.as_ref(), None, &send,
+                        &base,
+                        &cats,
+                        200,
+                        baseline.as_ref(),
+                        None,
+                        &send,
                     ))
                 }
             } else {

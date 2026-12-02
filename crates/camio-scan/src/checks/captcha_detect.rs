@@ -86,9 +86,8 @@ pub fn detect_in_html(body: &str) -> Vec<CaptchaKind> {
     // class, so it does not false-match a v3 page.
     let api_js = body.contains("www.google.com/recaptcha/api.js")
         || body.contains("recaptcha.net/recaptcha/api.js");
-    let render_explicit = body.contains("api.js?render=explicit");
-    // A `render=` value that isn't the literal "explicit" is a v3 site key.
-    let render_sitekey = body.contains("api.js?render=") && !render_explicit;
+    let (render_explicit, render_sitekey) = recaptcha_render_param(body);
+    let _ = render_explicit;
     let v2_widget_class = body.contains("g-recaptcha");
     let enterprise = body.contains("recaptcha/enterprise.js");
 
@@ -145,6 +144,33 @@ pub fn detect_in_html(body: &str) -> Vec<CaptchaKind> {
     hits
 }
 
+/// Inspect `api.js?...` URLs in `body` and return `(has_render_explicit, has_render_sitekey)`.
+fn recaptcha_render_param(body: &str) -> (bool, bool) {
+    let mut explicit = false;
+    let mut sitekey = false;
+    let mut rest = body;
+    while let Some(pos) = rest.find("api.js?") {
+        let after = &rest[pos + "api.js?".len()..];
+        let query_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '#'))
+            .unwrap_or(after.len());
+        let query = &after[..query_end];
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "render" && !v.is_empty() {
+                    if v.eq_ignore_ascii_case("explicit") {
+                        explicit = true;
+                    } else {
+                        sitekey = true;
+                    }
+                }
+            }
+        }
+        rest = &after[query_end..];
+    }
+    (explicit, sitekey)
+}
+
 /// `true` when the body contains an `<img` tag (case-insensitive), the visual
 /// element an OCR-solvable image CAPTCHA requires.
 fn body_has_img(body: &str) -> bool {
@@ -152,10 +178,7 @@ fn body_has_img(body: &str) -> bool {
     // lowercased copy of the whole body.
     let bytes = body.as_bytes();
     bytes.windows(4).any(|w| {
-        w[0] == b'<'
-            && (w[1] | 0x20) == b'i'
-            && (w[2] | 0x20) == b'm'
-            && (w[3] | 0x20) == b'g'
+        w[0] == b'<' && (w[1] | 0x20) == b'i' && (w[2] | 0x20) == b'm' && (w[3] | 0x20) == b'g'
     })
 }
 
@@ -270,7 +293,8 @@ mod tests {
     fn recaptcha_v3_sitekey_load_is_v3_not_v2() {
         // The invisible v3 load: api.js?render=<sitekey>. Must be v3, and must
         // NOT be double-tagged v2 (the api.js substring would otherwise match).
-        let body = r#"<script src="https://www.google.com/recaptcha/api.js?render=6LcABCdef"></script>"#;
+        let body =
+            r#"<script src="https://www.google.com/recaptcha/api.js?render=6LcABCdef"></script>"#;
         let hits = detect_in_html(body);
         assert!(hits.contains(&CaptchaKind::RecaptchaV3), "{hits:?}");
         assert!(!hits.contains(&CaptchaKind::RecaptchaV2), "{hits:?}");
@@ -377,5 +401,13 @@ mod tests {
     fn solver_hint_image_names_the_tool() {
         assert!(CaptchaKind::ImageInline.solver_hint().contains("OCR"));
         assert!(CaptchaKind::ImageInline.solver_hint().contains("camio"));
+    }
+
+    #[test]
+    fn detects_recaptcha_v3_when_render_follows_another_query_param() {
+        let body = r#"<script src="https://www.google.com/recaptcha/api.js?hl=en&render=6LcSiteKey"></script>"#;
+        let hits = detect_in_html(body);
+        assert!(hits.contains(&CaptchaKind::RecaptchaV3));
+        assert!(!hits.contains(&CaptchaKind::RecaptchaV2));
     }
 }

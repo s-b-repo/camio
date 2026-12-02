@@ -249,7 +249,9 @@ impl Persona {
     /// rotation pool where each session gets a distinct-but-reproducible
     /// identity.
     pub fn random_pool(seed: u64, n: usize) -> Vec<Self> {
-        (0..n as u64).map(|i| Persona::random(seed ^ i.wrapping_mul(0x9E37_79B9))).collect()
+        (0..n as u64)
+            .map(|i| Persona::random(seed ^ i.wrapping_mul(0x9E37_79B9)))
+            .collect()
     }
 
     fn random_with(rng: &mut crate::rng::SplitMix64) -> Self {
@@ -334,8 +336,7 @@ static DEVICE_PROFILES: &[DeviceProfile] = &[
         os: BrowserOs::Windows,
         platform: "Win32",
         webgl_vendor: "Google Inc. (NVIDIA)",
-        webgl_renderer:
-            "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        webgl_renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
         cores: &[8, 12, 16],
         memory: &[8],
         screens: &[ScreenSize::FHD, ScreenSize::QHD, ScreenSize::HD_PLUS],
@@ -345,8 +346,7 @@ static DEVICE_PROFILES: &[DeviceProfile] = &[
         os: BrowserOs::Windows,
         platform: "Win32",
         webgl_vendor: "Google Inc. (Intel)",
-        webgl_renderer:
-            "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        webgl_renderer: "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)",
         cores: &[4, 8],
         // deviceMemory is browser-clamped to ≤ 8; a budget Intel laptop commonly
         // reports 4 or 8. Never emit a value a real browser couldn't report.
@@ -358,8 +358,7 @@ static DEVICE_PROFILES: &[DeviceProfile] = &[
         os: BrowserOs::Windows,
         platform: "Win32",
         webgl_vendor: "Google Inc. (AMD)",
-        webgl_renderer:
-            "ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        webgl_renderer: "ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)",
         cores: &[6, 8, 12],
         memory: &[8],
         screens: &[ScreenSize::FHD, ScreenSize::QHD],
@@ -1208,8 +1207,7 @@ mod tests {
         assert_eq!(pool.len(), 25);
         // The pool should contain more than one distinct OS over 25 draws
         // (otherwise the weighting/entropy is broken).
-        let distinct_os: std::collections::HashSet<_> =
-            pool.iter().map(|p| p.os()).collect();
+        let distinct_os: std::collections::HashSet<_> = pool.iter().map(|p| p.os()).collect();
         assert!(distinct_os.len() >= 2, "pool lacks OS variety");
     }
 
@@ -1230,7 +1228,12 @@ mod tests {
         let mut prof = FingerprintProfile::new("t", "158.0.1-beta.41");
         prof.policy = FingerprintPolicy::hardened();
         let prefs = prof.to_prefs();
-        let find = |k: &str| prefs.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        let find = |k: &str| {
+            prefs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+        };
         // Canvas / Audio / Fonts / timer / per-API blocks all land. Hardened
         // uses Randomize, so canvas readback is allowed-but-randomized
         // (auto-decline FALSE), not blanked — a blank canvas is itself a tell.
@@ -1280,7 +1283,12 @@ mod tests {
         let mut prof = FingerprintProfile::new("t", "158.0.1-beta.41");
         prof.policy = FingerprintPolicy::off();
         let prefs = prof.to_prefs();
-        let find = |k: &str| prefs.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        let find = |k: &str| {
+            prefs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+        };
         assert_eq!(find("privacy.reduceTimerPrecision"), None);
         assert_eq!(find("media.webspeech.synth.enabled"), None);
         assert_eq!(find("font.system.whitelist"), None);
@@ -1305,7 +1313,8 @@ mod tests {
         assert_eq!(
             prefs
                 .iter()
-                .find(|(k, _)| k == "privacy.resistFingerprinting.autoDeclineNoUserInputCanvasPrompts")
+                .find(|(k, _)| k
+                    == "privacy.resistFingerprinting.autoDeclineNoUserInputCanvasPrompts")
                 .map(|(_, v)| v.clone()),
             Some(PrefValue::Bool(false))
         );

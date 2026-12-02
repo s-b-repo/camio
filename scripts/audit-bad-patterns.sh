@@ -151,12 +151,26 @@ printf '%s\n' "$ALL_RS" | while IFS= read -r f; do
     [ -f "$f" ] || continue
     grep -n 'audit-allow' "$f" 2>/dev/null | cut -d: -f1 \
         | while IFS= read -r ln; do
-              # A marker excuses the statement it introduces. A statement can
-              # span several lines, so the marker covers from the next line up
-              # to and including the first line that ends a statement.
-              span=$(awk -v from="$ln" 'NR >= from { print; if ($0 ~ /[;?][[:space:]]*$/) exit }' "$f" | wc -l)
-              # The marker's own line too, so a trailing `// audit-allow: …`
-              # on the statement it annotates still excuses that statement.
+              # Inline marker (`code; // audit-allow: X`) excuses only its own line.
+              # A preceding comment marker (`// audit-allow: X`) excuses any
+              # trailing comment lines plus the annotated statement (up to `;`/`?`,
+              # stopping immediately on attribute/block openers and capped at 6 lines).
+              span=$(awk -v from="$ln" '
+                  NR == from {
+                      if ($0 !~ /^[[:space:]]*\/\//) { found = 1; print 0; exit }
+                      count = 0
+                      next
+                  }
+                  NR > from {
+                      count++
+                      if ($0 ~ /^[[:space:]]*\/\//) { next }
+                      if ($0 ~ /[;?][[:space:]]*$/ || $0 ~ /^[[:space:]]*#\[/ || $0 ~ /\{[[:space:]]*$/ || count >= 6) {
+                          found = 1; print count; exit
+                      }
+                  }
+                  END { if (!found && NR >= from && count > 0) print count }
+              ' "$f")
+              [ -n "$span" ] || span=0
               i=0
               while [ "$i" -le "$span" ]; do
                   printf 'SKIP %s %s\n' "$f" "$((ln + i))" >> "$MAP_FILE"

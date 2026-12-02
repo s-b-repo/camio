@@ -206,12 +206,14 @@ fn run_with_limits(
     // to EOF but retains at most PLUGIN_MAX_OUTPUT bytes. These must start BEFORE
     // we feed stdin: a plugin that streams output as it reads could otherwise
     // fill its stdout pipe, stop reading, and leave the writer below blocked.
-    let out_reader = child.stdout.take().map(|pipe| {
-        std::thread::spawn(move || drain_capped(pipe, max_output))
-    });
-    let err_reader = child.stderr.take().map(|pipe| {
-        std::thread::spawn(move || drain_capped(pipe, max_output))
-    });
+    let out_reader = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_capped(pipe, max_output)));
+    let err_reader = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_capped(pipe, max_output)));
 
     // Feed stdin on its OWN thread, never the main one. For an input larger than
     // the OS pipe buffer (~64 KiB) given to a streaming plugin, a main-thread
@@ -253,9 +255,7 @@ fn run_with_limits(
         let _ = h.join();
     }
 
-    let (stdout, out_truncated) = out_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let (stdout, out_truncated) = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
     let (stderr, _) = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
 
     let Some(status) = status else {
@@ -375,7 +375,11 @@ mod tests {
         std::env::set_var("CAMIO_TEST_SECRET_TOKEN", "leaked");
         // Undeclared: the plugin sees an empty value.
         let p = plugin(vec!["sh", "-c", "printf '%s' \"$CAMIO_TEST_SECRET_TOKEN\""]);
-        assert_eq!(run(&p, "").unwrap(), "", "secret leaked into an undeclaring plugin");
+        assert_eq!(
+            run(&p, "").unwrap(),
+            "",
+            "secret leaked into an undeclaring plugin"
+        );
         // Declared: the plugin receives it.
         let p2 = plugin_with(
             vec!["sh", "-c", "printf '%s' \"$CAMIO_TEST_SECRET_TOKEN\""],
@@ -403,8 +407,7 @@ mod tests {
 
     #[test]
     fn manifest_permissions_parse_and_default_to_locked() {
-        let m: PluginManifest =
-            serde_json::from_str(r#"{"name":"x","command":["cat"]}"#).unwrap();
+        let m: PluginManifest = serde_json::from_str(r#"{"name":"x","command":["cat"]}"#).unwrap();
         assert!(m.permissions.env.is_empty() && !m.permissions.network);
         let m2: PluginManifest = serde_json::from_str(
             r#"{"name":"x","command":["cat"],"permissions":{"env":["API_KEY"],"network":true}}"#,
@@ -419,10 +422,13 @@ mod tests {
         // `sleep 30` would hang the old unbounded runner; a 1s limit kills it.
         let p = plugin(vec!["sleep", "30"]);
         let start = Instant::now();
-        let err = run_with_limits(&p, "", Duration::from_millis(500), PLUGIN_MAX_OUTPUT)
-            .unwrap_err();
+        let err =
+            run_with_limits(&p, "", Duration::from_millis(500), PLUGIN_MAX_OUTPUT).unwrap_err();
         assert!(err.contains("time limit"), "unexpected: {err}");
-        assert!(start.elapsed() < Duration::from_secs(5), "should not have waited for sleep");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "should not have waited for sleep"
+        );
     }
 
     #[test]
@@ -438,7 +444,11 @@ mod tests {
         let start = Instant::now();
         let out = run_with_limits(&p, &input, Duration::from_secs(10), 2 * 1024 * 1024)
             .expect("cat should echo its input");
-        assert_eq!(out.len(), input.len(), "cat should echo the whole input back");
+        assert_eq!(
+            out.len(),
+            input.len(),
+            "cat should echo the whole input back"
+        );
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "should not have hung: took {:?}",
@@ -454,6 +464,10 @@ mod tests {
         let out = run_with_limits(&p, "", Duration::from_secs(1), 4096).unwrap_or_else(|e| e);
         // `yes` never exits on its own, so it hits the timeout; either way the
         // run returns bounded output rather than hanging or OOMing.
-        assert!(out.len() < 20_000, "output should be bounded, got {}", out.len());
+        assert!(
+            out.len() < 20_000,
+            "output should be bounded, got {}",
+            out.len()
+        );
     }
 }

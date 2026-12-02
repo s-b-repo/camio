@@ -12,7 +12,7 @@
 use crate::bidi::BiDiTransport;
 use base64::Engine as _;
 use serde_json::Value;
-use sha1::{Digest, Sha1};
+use sha1::{Digest, Sha1}; // audit-allow: L2 — RFC 6455 Sec-WebSocket-Accept requires SHA-1
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 
@@ -51,8 +51,7 @@ pub fn handshake_ok(response: &str, sent_key: &str) -> bool {
     lines.any(|line| {
         line.split_once(':')
             .map(|(name, value)| {
-                name.trim().eq_ignore_ascii_case("sec-websocket-accept")
-                    && value.trim() == expected
+                name.trim().eq_ignore_ascii_case("sec-websocket-accept") && value.trim() == expected
             })
             .unwrap_or(false)
     })
@@ -60,8 +59,12 @@ pub fn handshake_ok(response: &str, sent_key: &str) -> bool {
 
 /// Encode a client **text** frame (FIN set, opcode 0x1, masked per RFC 6455).
 pub fn encode_text_frame(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    encode_client_frame(0x1, payload, mask)
+}
+
+fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 14);
-    out.push(0x80 | 0x1); // FIN + text opcode
+    out.push(0x80 | (opcode & 0x0f)); // FIN + opcode
     let len = payload.len();
     if len < 126 {
         out.push(0x80 | len as u8); // MASK bit + 7-bit length
@@ -92,34 +95,76 @@ pub enum Decoded {
     Incomplete,
 }
 
+/// Maximum frame / reassembled message size accepted from a BiDi WebSocket peer.
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+enum DecodedRaw {
+    Frame {
+        fin: bool,
+        opcode: u8,
+        payload: Vec<u8>,
+        consumed: usize,
+    },
+    Incomplete,
+    Invalid(&'static str),
+}
+
 /// Decode one RFC 6455 frame from the front of `buf` (handles masked and
 /// unmasked frames, and 7/16/64-bit lengths).
 pub fn decode_frame(buf: &[u8]) -> Decoded {
-    if buf.len() < 2 {
-        return Decoded::Incomplete;
+    match decode_frame_raw(buf) {
+        DecodedRaw::Frame {
+            opcode,
+            payload,
+            consumed,
+            ..
+        } => Decoded::Frame {
+            opcode,
+            payload,
+            consumed,
+        },
+        DecodedRaw::Incomplete | DecodedRaw::Invalid(_) => Decoded::Incomplete,
     }
+}
+
+fn decode_frame_raw(buf: &[u8]) -> DecodedRaw {
+    if buf.len() < 2 {
+        return DecodedRaw::Incomplete;
+    }
+    let fin = buf[0] & 0x80 != 0;
     let opcode = buf[0] & 0x0f;
     let masked = buf[1] & 0x80 != 0;
     let mut len = (buf[1] & 0x7f) as usize;
     let mut idx = 2;
     if len == 126 {
         if buf.len() < 4 {
-            return Decoded::Incomplete;
+            return DecodedRaw::Incomplete;
         }
         len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
         idx = 4;
     } else if len == 127 {
         if buf.len() < 10 {
-            return Decoded::Incomplete;
+            return DecodedRaw::Incomplete;
         }
         let mut b = [0u8; 8];
         b.copy_from_slice(&buf[2..10]);
-        len = u64::from_be_bytes(b) as usize;
+        let len64 = u64::from_be_bytes(b);
+        // RFC 6455 §5.2 forbids the most significant bit of a 64-bit length.
+        if (len64 >> 63) != 0 {
+            return DecodedRaw::Invalid("websocket frame has forbidden MSB in 64-bit length");
+        }
+        if len64 > MAX_WS_FRAME_BYTES as u64 {
+            return DecodedRaw::Invalid("websocket frame exceeds size cap");
+        }
+        len = match usize::try_from(len64) {
+            Ok(n) => n,
+            Err(_) => return DecodedRaw::Invalid("websocket frame exceeds platform usize"),
+        };
         idx = 10;
     }
     let mask_key = if masked {
         if buf.len() < idx + 4 {
-            return Decoded::Incomplete;
+            return DecodedRaw::Incomplete;
         }
         let key = [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]];
         idx += 4;
@@ -127,16 +172,12 @@ pub fn decode_frame(buf: &[u8]) -> Decoded {
     } else {
         None
     };
-    // `idx + len` must not overflow: a malformed server could send a 64-bit
-    // length near usize::MAX (RFC 6455 forbids the high bit), which would wrap and
-    // make the bounds check pass, then panic on the slice. checked_add turns that
-    // into "need more bytes" — a frame that large never arrives, so no panic.
     let end = match idx.checked_add(len) {
         Some(end) => end,
-        None => return Decoded::Incomplete,
+        None => return DecodedRaw::Invalid("websocket frame length overflow"),
     };
     if buf.len() < end {
-        return Decoded::Incomplete;
+        return DecodedRaw::Incomplete;
     }
     let mut payload = buf[idx..end].to_vec();
     if let Some(key) = mask_key {
@@ -144,7 +185,8 @@ pub fn decode_frame(buf: &[u8]) -> Decoded {
             *b ^= key[i % 4];
         }
     }
-    Decoded::Frame {
+    DecodedRaw::Frame {
+        fin,
         opcode,
         payload,
         consumed: end,
@@ -157,6 +199,7 @@ pub fn decode_frame(buf: &[u8]) -> Decoded {
 pub struct WebSocketBiDiTransport {
     stream: TcpStream,
     rbuf: Vec<u8>,
+    frag: Option<Vec<u8>>,
     mask_state: u64,
 }
 
@@ -169,10 +212,20 @@ impl WebSocketBiDiTransport {
         let key = "x3JJHMbDL1EzLkh9GBhXDw==";
         stream.write_all(handshake_request(host, path, key).as_bytes())?;
 
-        // Read until the end of the response headers.
+        // Read until the end of the response headers (never past the 8 KiB cap
+        // without finding `\r\n\r\n`).
         let mut resp = Vec::new();
         let mut chunk = [0u8; 1024];
-        loop {
+        let header_end = loop {
+            if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if resp.len() > 8192 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "websocket handshake headers exceed 8 KiB limit",
+                ));
+            }
             let n = stream.read(&mut chunk)?;
             if n == 0 {
                 return Err(io::Error::new(
@@ -181,11 +234,8 @@ impl WebSocketBiDiTransport {
                 ));
             }
             resp.extend_from_slice(&chunk[..n]);
-            if resp.windows(4).any(|w| w == b"\r\n\r\n") || resp.len() > 8192 {
-                break;
-            }
-        }
-        let text = String::from_utf8_lossy(&resp);
+        };
+        let text = String::from_utf8_lossy(&resp[..header_end]);
         if !handshake_ok(&text, key) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -195,14 +245,10 @@ impl WebSocketBiDiTransport {
         // A single read() may have returned the handshake response AND the first
         // frame(s) the server pushed right after. Seed the read buffer with any
         // bytes past the header terminator so that frame is not lost.
-        let header_end = resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|p| p + 4)
-            .unwrap_or(resp.len());
         Ok(WebSocketBiDiTransport {
             stream,
             rbuf: resp[header_end..].to_vec(),
+            frag: None,
             mask_state: 0x9E37_79B9_7F4A_7C15,
         })
     }
@@ -215,6 +261,7 @@ impl WebSocketBiDiTransport {
         WebSocketBiDiTransport {
             stream,
             rbuf: Vec::new(),
+            frag: None,
             mask_state: 0x9E37_79B9_7F4A_7C15,
         }
     }
@@ -249,29 +296,70 @@ impl BiDiTransport for WebSocketBiDiTransport {
 
     fn recv(&mut self) -> io::Result<Option<Value>> {
         loop {
-            match decode_frame(&self.rbuf) {
-                Decoded::Frame {
+            match decode_frame_raw(&self.rbuf) {
+                DecodedRaw::Frame {
+                    fin,
                     opcode,
                     payload,
                     consumed,
                 } => {
                     self.rbuf.drain(..consumed);
                     match opcode {
-                        0x1 => match serde_json::from_slice(&payload) {
-                            Ok(value) => return Ok(Some(value)),
-                            // A text frame that is not valid JSON (unexpected on a
-                            // BiDi channel, or the leading fragment of a split
-                            // message — decode_frame does not reassemble) is noise:
-                            // skip it and read on. Returning Ok(None) here would be
-                            // read as "connection closed" and silently end capture.
-                            Err(_) => continue,
-                        },
+                        0x1 => {
+                            if fin {
+                                self.frag = None;
+                                match serde_json::from_slice(&payload) {
+                                    Ok(value) => return Ok(Some(value)),
+                                    // Non-JSON text frame on a BiDi channel: skip
+                                    // and keep reading instead of ending capture.
+                                    Err(_) => continue,
+                                }
+                            } else {
+                                self.frag = Some(payload);
+                                continue;
+                            }
+                        }
+                        0x0 => {
+                            if let Some(buf) = self.frag.as_mut() {
+                                if buf.len().saturating_add(payload.len()) > MAX_WS_FRAME_BYTES {
+                                    self.frag = None;
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "fragmented websocket message exceeds size cap",
+                                    ));
+                                }
+                                buf.extend_from_slice(&payload);
+                                if fin {
+                                    let full = self.frag.take().unwrap_or_default();
+                                    if let Ok(value) = serde_json::from_slice(&full) {
+                                        return Ok(Some(value));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         0x8 => return Ok(None), // close
-                        // Ping/pong/binary/continuation: ignore and read on.
+                        0x9 => {
+                            // RFC 6455 §5.5.2: answer Ping with a masked Pong echoing payload.
+                            let mask = self.next_mask();
+                            let pong = encode_client_frame(0xA, &payload, mask);
+                            self.stream.write_all(&pong)?;
+                            continue;
+                        }
+                        // Pong / binary: ignore and read on.
                         _ => continue,
                     }
                 }
-                Decoded::Incomplete => {
+                DecodedRaw::Invalid(msg) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+                }
+                DecodedRaw::Incomplete => {
+                    if self.rbuf.len() >= MAX_WS_FRAME_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "websocket read buffer exceeds size cap",
+                        ));
+                    }
                     let mut chunk = [0u8; 8192];
                     let n = self.stream.read(&mut chunk)?;
                     if n == 0 {
@@ -340,7 +428,11 @@ mod tests {
         let frame = encode_text_frame(b"hello world", [1, 2, 3, 4]);
         // Every strict prefix is incomplete.
         for cut in 0..frame.len() {
-            assert_eq!(decode_frame(&frame[..cut]), Decoded::Incomplete, "cut {cut}");
+            assert_eq!(
+                decode_frame(&frame[..cut]),
+                Decoded::Incomplete,
+                "cut {cut}"
+            );
         }
         assert!(matches!(decode_frame(&frame), Decoded::Frame { .. }));
     }
@@ -405,8 +497,44 @@ mod tests {
         });
         let client = TcpStream::connect(addr).unwrap();
         let mut transport = WebSocketBiDiTransport::from_stream(client);
-        let msg = transport.recv().unwrap().expect("should get the JSON frame");
+        let msg = transport
+            .recv()
+            .unwrap()
+            .expect("should get the JSON frame");
         assert_eq!(msg["id"], 7);
+        assert_eq!(msg["ok"], true);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn recv_reassembles_fragmented_text_and_replies_pong_to_ping() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            // Ping frame (0x89, len 2, "hi")
+            sock.write_all(&[0x89, 2, b'h', b'i']).unwrap();
+            // Read the client's masked Pong response (0x8A)
+            let mut pong = [0u8; 8];
+            sock.read_exact(&mut pong).unwrap();
+            assert_eq!(pong[0], 0x8A);
+            // Fragmented JSON text message: FIN=0 opcode=1 then FIN=1 opcode=0
+            let part1 = br#"{"id":9,"#;
+            let part2 = br#""ok":true}"#;
+            let mut f1 = vec![0x01, part1.len() as u8];
+            f1.extend_from_slice(part1);
+            let mut f2 = vec![0x80, part2.len() as u8];
+            f2.extend_from_slice(part2);
+            sock.write_all(&f1).unwrap();
+            sock.write_all(&f2).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        let mut transport = WebSocketBiDiTransport::from_stream(client);
+        let msg = transport.recv().unwrap().expect("reassembled JSON");
+        assert_eq!(msg["id"], 9);
         assert_eq!(msg["ok"], true);
         server.join().unwrap();
     }

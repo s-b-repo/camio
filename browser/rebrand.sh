@@ -53,26 +53,36 @@ rebrand_omni() {
     return 0
   }
   local work; work="$(mktemp -d)"
-  if ! unzip -q "$jar" -d "$work" 2>/dev/null; then
+  # Mozilla omni.ja uses MOZJAR layout (extra bytes before the central directory),
+  # which makes Info-ZIP `unzip` exit 1 (warning) even when extraction succeeded.
+  local rc=0
+  unzip -q "$jar" -d "$work" 2>/dev/null || rc=$?
+  if [ "$rc" -gt 1 ]; then
     echo "    skipped $(basename "$jar") (not an unzippable omni.ja)"; rm -rf "$work"; return 0
   fi
   # Rewrite brand-term VALUES wherever a brand.ftl / brand.properties lives.
   # Match the term, keep the key, replace only the human-readable value.
   local changed=0
   while IFS= read -r bf; do
-    sed -i -E \
-      -e 's/(-brand-shorter-name =).*/\1 Camio/' \
-      -e 's/(-brand-short-name =).*/\1 Camio Browser/' \
-      -e 's/(-brand-full-name =).*/\1 Camio Browser/' \
-      -e 's/(-brand-product-name =).*/\1 Camio Browser/' \
-      -e 's/(-vendor-short-name =).*/\1 Camio/' "$bf" && changed=1
+    if grep -qE '^(-brand-shorter-name|-brand-short-name|-brand-full-name|-brand-product-name|-vendor-short-name) =' "$bf"; then
+      sed -i -E \
+        -e 's/(-brand-shorter-name =).*/\1 Camio/' \
+        -e 's/(-brand-short-name =).*/\1 Camio Browser/' \
+        -e 's/(-brand-full-name =).*/\1 Camio Browser/' \
+        -e 's/(-brand-product-name =).*/\1 Camio Browser/' \
+        -e 's/(-vendor-short-name =).*/\1 Camio/' "$bf"
+      changed=1
+    fi
   done < <(find "$work" -name brand.ftl 2>/dev/null)
   while IFS= read -r bp; do
-    sed -i -E \
-      -e 's/^(brandShorterName=).*/\1Camio/' \
-      -e 's/^(brandShortName=).*/\1Camio Browser/' \
-      -e 's/^(brandFullName=).*/\1Camio Browser/' \
-      -e 's/^(vendorShortName=).*/\1Camio/' "$bp" && changed=1
+    if grep -qE '^(brandShorterName|brandShortName|brandFullName|vendorShortName)=' "$bp"; then
+      sed -i -E \
+        -e 's/^(brandShorterName=).*/\1Camio/' \
+        -e 's/^(brandShortName=).*/\1Camio Browser/' \
+        -e 's/^(brandFullName=).*/\1Camio Browser/' \
+        -e 's/^(vendorShortName=).*/\1Camio/' "$bp"
+      changed=1
+    fi
   done < <(find "$work" -name brand.properties 2>/dev/null)
   if [ "$changed" -eq 1 ]; then
     ( cd "$work" && zip -q -r -X -0 "../omni.rebuilt" . ) && mv "$work/../omni.rebuilt" "$jar" \

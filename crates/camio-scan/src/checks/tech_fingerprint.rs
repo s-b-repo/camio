@@ -45,7 +45,11 @@ impl PassiveCheck for TechFingerprint {
         let listed = hits
             .iter()
             .map(|t| {
-                let ver = t.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
+                let ver = t
+                    .version
+                    .as_deref()
+                    .map(|v| format!(" {v}"))
+                    .unwrap_or_default();
                 let cat = t.categories.first().cloned().unwrap_or_default();
                 let implied = if t.implied { " (implied)" } else { "" };
                 format!("`{}{ver}` ({cat}){implied}", t.name)
@@ -92,7 +96,10 @@ mod tests {
 
     #[test]
     fn detects_server_and_language_from_headers() {
-        let r = resp_with(&[("Server", "nginx/1.25"), ("X-Powered-By", "PHP/8.2")], "<html></html>");
+        let r = resp_with(
+            &[("Server", "nginx/1.25"), ("X-Powered-By", "PHP/8.2")],
+            "<html></html>",
+        );
         let n = names(&r);
         assert!(n.contains(&"Nginx".to_string()));
         assert!(n.contains(&"PHP".to_string()));

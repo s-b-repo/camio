@@ -122,12 +122,12 @@ impl WorkflowDoc {
 
         // Ids defined by steps *before* the current one — a reference is valid
         // only if its target is already in here (forward-only, so no cycles).
-        let mut defined: Vec<&str> = Vec::new();
+        let mut defined: Vec<(&str, &Action)> = Vec::new();
         for (i, step) in self.steps.iter().enumerate() {
             let sid = step.id.trim();
             if sid.is_empty() {
                 errs.push(format!("step {i}: empty id"));
-            } else if defined.contains(&step.id.as_str()) {
+            } else if defined.iter().any(|(id, _)| *id == sid) {
                 errs.push(format!("duplicate step id `{}`", step.id));
             }
 
@@ -155,11 +155,20 @@ impl WorkflowDoc {
                             "step `{}`: passive_scan `on` takes a bare step id, not a `$ref`{hint}",
                             step.id
                         ));
-                    } else if !defined.contains(&on.as_str()) {
-                        errs.push(format!(
-                            "step `{}`: passive_scan `on` must name an earlier step; `{on}` is not defined above it",
-                            step.id
-                        ));
+                    } else {
+                        match defined.iter().find(|(id, _)| *id == on.as_str()) {
+                            None => errs.push(format!(
+                                "step `{}`: passive_scan `on` must name an earlier step; `{on}` is not defined above it",
+                                step.id
+                            )),
+                            Some((_, action)) if !matches!(action, Action::Request { .. }) => {
+                                errs.push(format!(
+                                    "step `{}`: passive_scan `on` must reference a `request` step (`{on}` is not a request step)",
+                                    step.id
+                                ));
+                            }
+                            Some(_) => {}
+                        }
                     }
                 }
                 Action::ActiveScan { url } => {
@@ -177,7 +186,7 @@ impl WorkflowDoc {
                     }
                     // A `$id.field` input must reference an earlier step.
                     if let Some((ref_id, _)) = parse_reference(input) {
-                        if !defined.contains(&ref_id) {
+                        if !defined.iter().any(|(id, _)| *id == ref_id) {
                             errs.push(format!(
                                 "step `{}`: transform input references `{ref_id}`, which is not an earlier step",
                                 step.id
@@ -189,7 +198,7 @@ impl WorkflowDoc {
 
             // The id becomes referenceable only for the steps that follow it.
             if !sid.is_empty() {
-                defined.push(step.id.as_str());
+                defined.push((sid, &step.action));
             }
         }
 
@@ -294,7 +303,10 @@ mod tests {
             .any(|e| e.contains("not defined above it")));
 
         // A reference to a step that does not exist at all.
-        let d2 = doc(vec![step("scan", Action::PassiveScan { on: "ghost".into() })]);
+        let d2 = doc(vec![step(
+            "scan",
+            Action::PassiveScan { on: "ghost".into() },
+        )]);
         assert!(d2.validate().is_err());
     }
 
@@ -321,13 +333,19 @@ mod tests {
         ]);
         let errs = d.validate().unwrap_err();
         assert!(
-            errs.iter().any(|e| e.contains("bare step id") && e.contains("did you mean `seed`?")),
+            errs.iter()
+                .any(|e| e.contains("bare step id") && e.contains("did you mean `seed`?")),
             "{errs:?}"
         );
         // The `.field` form is stripped down to the step id in the suggestion.
         let d2 = doc(vec![
             step("seed", req("https://x.test/")),
-            step("scan", Action::PassiveScan { on: "$seed.body".into() }),
+            step(
+                "scan",
+                Action::PassiveScan {
+                    on: "$seed.body".into(),
+                },
+            ),
         ]);
         assert!(d2
             .validate()
@@ -377,12 +395,42 @@ mod tests {
 
     #[test]
     fn default_method_and_version_fill_in() {
-        let json = r#"{"name":"w","steps":[{"id":"s","action":"request","url":"https://x.test/"}]}"#;
+        let json =
+            r#"{"name":"w","steps":[{"id":"s","action":"request","url":"https://x.test/"}]}"#;
         let d = WorkflowDoc::from_json(json).unwrap();
         assert_eq!(d.version, 1);
         match &d.steps[0].action {
             Action::Request { method, .. } => assert_eq!(method, "GET"),
             other => panic!("expected request, got {}", other.kind()),
         }
+    }
+
+    #[test]
+    fn passive_scan_must_target_a_request_step_and_trimmed_ids_dedup() {
+        let bad_target = doc(vec![
+            step(
+                "t",
+                Action::Transform {
+                    input: "hi".into(),
+                    op: "base64".into(),
+                },
+            ),
+            step("scan", Action::PassiveScan { on: "t".into() }),
+        ]);
+        assert!(bad_target
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("must reference a `request` step")));
+
+        let dup_trimmed = doc(vec![
+            step("seed", req("https://x.test/")),
+            step(" seed ", req("https://x.test/2")),
+        ]);
+        assert!(dup_trimmed
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("duplicate step id")));
     }
 }

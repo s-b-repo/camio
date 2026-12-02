@@ -210,9 +210,13 @@ impl ActiveCheck for CorsMisconfig {
     }
     fn run(&self, base: &HttpRequest, send: &Sender) -> Vec<Finding> {
         let mut probe = base.clone();
-        probe.headers.push("Origin", CORS_EVIL_ORIGIN);
-        let Some(ex) = send(probe) else { return Vec::new() };
-        let Some(resp) = &ex.response else { return Vec::new() };
+        probe.headers.set("Origin", CORS_EVIL_ORIGIN);
+        let Some(ex) = send(probe) else {
+            return Vec::new();
+        };
+        let Some(resp) = &ex.response else {
+            return Vec::new();
+        };
         let acao = resp.headers.get("Access-Control-Allow-Origin");
         let credentials = resp
             .headers
@@ -223,14 +227,26 @@ impl ActiveCheck for CorsMisconfig {
             match acao {
                 Some(o) if o == CORS_EVIL_ORIGIN => (
                     true,
-                    if credentials { Severity::High } else { Severity::Medium },
+                    if credentials {
+                        Severity::High
+                    } else {
+                        Severity::Medium
+                    },
                     Confidence::Firm,
                     format!(
                         "The server reflected the attacker-controlled `Origin` back in \
                          `Access-Control-Allow-Origin: {CORS_EVIL_ORIGIN}`{}. Any site can read \
                          cross-origin responses{}. Echo only an allow-listed set of origins.",
-                        if credentials { " with `Access-Control-Allow-Credentials: true`" } else { "" },
-                        if credentials { ", including authenticated ones — full account takeover of the CORS surface" } else { "" },
+                        if credentials {
+                            " with `Access-Control-Allow-Credentials: true`"
+                        } else {
+                            ""
+                        },
+                        if credentials {
+                            ", including authenticated ones — full account takeover of the CORS surface"
+                        } else {
+                            ""
+                        },
                     ),
                 ),
                 Some(o) if o.eq_ignore_ascii_case("null") => (
@@ -292,10 +308,14 @@ impl ActiveCheck for HostHeaderInjection {
     }
     fn run(&self, base: &HttpRequest, send: &Sender) -> Vec<Finding> {
         let mut probe = base.clone();
-        probe.headers.push("X-Forwarded-Host", HOST_EVIL);
-        probe.headers.push("X-Host", HOST_EVIL);
-        let Some(ex) = send(probe) else { return Vec::new() };
-        let Some(resp) = &ex.response else { return Vec::new() };
+        probe.headers.set("X-Forwarded-Host", HOST_EVIL);
+        probe.headers.set("X-Host", HOST_EVIL);
+        let Some(ex) = send(probe) else {
+            return Vec::new();
+        };
+        let Some(resp) = &ex.response else {
+            return Vec::new();
+        };
         let in_location = resp
             .headers
             .get("Location")
@@ -306,7 +326,11 @@ impl ActiveCheck for HostHeaderInjection {
         let body = resp.body.as_text();
         let in_body = body.contains(&format!("//{HOST_EVIL}"));
         if in_location || in_body {
-            let where_ = if in_location { "redirect `Location` header" } else { "response body (absolute URL)" };
+            let where_ = if in_location {
+                "redirect `Location` header"
+            } else {
+                "response body (absolute URL)"
+            };
             vec![finding(
                 "Host-header injection",
                 Severity::Medium,
@@ -328,7 +352,9 @@ impl ActiveCheck for HostHeaderInjection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camio_core::{Body, ExchangeId, HeaderList, HttpExchange, HttpResponse, HttpVersion, Source};
+    use camio_core::{
+        Body, ExchangeId, HeaderList, HttpExchange, HttpResponse, HttpVersion, Source,
+    };
 
     /// Build a stored exchange with a chosen body and response headers.
     fn exchange(req: HttpRequest, id: i64, headers: &[(&str, &str)], body: &str) -> HttpExchange {
@@ -372,7 +398,12 @@ mod tests {
     #[test]
     fn path_traversal_fires_on_a_passwd_signature() {
         let hit = |req: HttpRequest| {
-            Some(exchange(req, 1, &[], "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:"))
+            Some(exchange(
+                req,
+                1,
+                &[],
+                "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:",
+            ))
         };
         let f = PathTraversal.run(&get_with_param(), &hit);
         assert_eq!(f.len(), 1);
@@ -426,7 +457,12 @@ mod tests {
     #[test]
     fn cors_flags_null_origin_as_medium() {
         let hit = |req: HttpRequest| {
-            Some(exchange(req, 1, &[("Access-Control-Allow-Origin", "null")], "ok"))
+            Some(exchange(
+                req,
+                1,
+                &[("Access-Control-Allow-Origin", "null")],
+                "ok",
+            ))
         };
         let f = CorsMisconfig.run(&get_with_param(), &hit);
         assert_eq!(f.len(), 1);
@@ -436,7 +472,12 @@ mod tests {
     #[test]
     fn cors_quiet_on_a_same_origin_policy() {
         let hit = |req: HttpRequest| {
-            Some(exchange(req, 1, &[("Access-Control-Allow-Origin", "https://app.test")], "ok"))
+            Some(exchange(
+                req,
+                1,
+                &[("Access-Control-Allow-Origin", "https://app.test")],
+                "ok",
+            ))
         };
         assert!(CorsMisconfig.run(&get_with_param(), &hit).is_empty());
     }
@@ -444,7 +485,12 @@ mod tests {
     #[test]
     fn host_header_injection_fires_on_reflected_location() {
         let hit = |req: HttpRequest| {
-            Some(exchange(req, 1, &[("Location", "https://camio-evil.example/reset")], "ok"))
+            Some(exchange(
+                req,
+                1,
+                &[("Location", "https://camio-evil.example/reset")],
+                "ok",
+            ))
         };
         let f = HostHeaderInjection.run(&get_with_param(), &hit);
         assert_eq!(f.len(), 1);
@@ -453,7 +499,31 @@ mod tests {
 
     #[test]
     fn host_header_injection_quiet_when_not_reflected() {
-        let ok = |req: HttpRequest| Some(exchange(req, 1, &[("Location", "https://app.test/next")], "ok"));
+        let ok = |req: HttpRequest| {
+            Some(exchange(
+                req,
+                1,
+                &[("Location", "https://app.test/next")],
+                "ok",
+            ))
+        };
         assert!(HostHeaderInjection.run(&get_with_param(), &ok).is_empty());
+    }
+
+    #[test]
+    fn cors_and_host_checks_replace_existing_headers() {
+        let mut base = get_with_param();
+        base.headers.push("Origin", "https://original.example");
+        base.headers.push("X-Forwarded-Host", "original.example");
+        CorsMisconfig.run(&base, &|req| {
+            let origins: Vec<&str> = req.headers.get_all("Origin").collect();
+            assert_eq!(origins, vec![CORS_EVIL_ORIGIN]);
+            None
+        });
+        HostHeaderInjection.run(&base, &|req| {
+            let xfh: Vec<&str> = req.headers.get_all("X-Forwarded-Host").collect();
+            assert_eq!(xfh, vec![HOST_EVIL]);
+            None
+        });
     }
 }

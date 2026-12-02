@@ -49,10 +49,10 @@ pub use review::{
 
 pub use checks::{
     detect_captcha_in_html, detect_pow_in_response, detect_takeover, detect_tech, detect_waf,
-    BasicAuthOverHttp, CaptchaKind, CaptchaPresence, CorsMisconfig, DirectoryListing, DomXssSinks,
-    ExposedApiDocs, GraphqlIntrospection, InputEcho, InsecureCookies, JsEndpoints, JsSecretsLeak,
-    MissingSecurityHeaders, MixedContent, PowChallengePresence, PowSystem, ReflectedInput,
-    DetectedTech, SensitiveDataInUrl, SensitiveJsonFields, SensitivePathExposure,
+    BasicAuthOverHttp, CaptchaKind, CaptchaPresence, CorsMisconfig, DetectedTech, DirectoryListing,
+    DomXssSinks, ExposedApiDocs, GraphqlIntrospection, InputEcho, InsecureCookies, JsEndpoints,
+    JsSecretsLeak, MissingSecurityHeaders, MixedContent, PowChallengePresence, PowSystem,
+    ReflectedInput, SensitiveDataInUrl, SensitiveJsonFields, SensitivePathExposure,
     ServerBannerDisclosure, SourceMapExposed, SubdomainTakeover, TechDb, TechFingerprint,
     VerboseError, WafDetection, WeakCsp,
 };

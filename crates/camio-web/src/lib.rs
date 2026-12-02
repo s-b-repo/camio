@@ -190,7 +190,10 @@ fn route(
             serde_json::to_value(rows).map_err(|e| e.to_string())
         }) {
             Ok(v) => json_response(&v),
-            Err(e) => error_response(500, &e),
+            Err(e) => {
+                eprintln!("api error on /api/tasks: {e}");
+                error_response(500, sanitized_error(&e))
+            }
         };
     }
     if method != &Method::Post {
@@ -214,7 +217,7 @@ fn route(
         "/api/workflow_validate" => api_workflow_validate(&args),
         "/api/scope" => api_scope(cfg, &args),
         "/api/payloads" => Ok(api_payloads()),
-        "/api/fuzz_plan" => api_fuzz_plan(&args),
+        "/api/fuzz_plan" => api_fuzz_plan(cfg, &args),
         "/api/import" => api_import(cfg, &args),
         "/api/send" => api_send(cfg, engine, &args),
         "/api/fuzz_run" => api_fuzz_run(cfg, engine, &args),
@@ -371,7 +374,11 @@ fn api_report(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
         Some("dismissed") => Some(camio_store::ReviewState::Dismissed),
         Some(other) => return Err(format!("unknown status `{other}`")),
     };
-    let format = match args.get("format").and_then(Value::as_str).unwrap_or("markdown") {
+    let format = match args
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("markdown")
+    {
         "markdown" | "md" => camio_store::ReportFormat::Markdown,
         "json" => camio_store::ReportFormat::Json,
         "html" => camio_store::ReportFormat::Html,
@@ -526,7 +533,7 @@ fn api_payloads() -> Value {
     json!({ "packs": packs })
 }
 
-fn api_fuzz_plan(args: &Value) -> Result<Value, String> {
+fn api_fuzz_plan(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
     let req = request_from_args(args)?;
     let attack = parse_attack(
         args.get("attack")
@@ -535,6 +542,8 @@ fn api_fuzz_plan(args: &Value) -> Result<Value, String> {
     )?;
     let sets = resolve_payload_sets(args.get("payloads"))?;
     let budget = args.get("budget").and_then(|b| b.as_u64());
+    let summary = fuzz_plan_summary(&req.url, budget.unwrap_or(200), &cfg.policy);
+    let plan_hash = summary.plan_hash();
     let campaign = Campaign {
         base: req,
         attack,
@@ -547,6 +556,7 @@ fn api_fuzz_plan(args: &Value) -> Result<Value, String> {
         "num_positions": plan.num_positions,
         "projected_requests": plan.projected_requests,
         "within_budget": plan.within_budget,
+        "plan_hash": plan_hash,
         "positions": plan.positions.iter().map(|p| json!({ "index": p.index, "baseline": p.baseline })).collect::<Vec<_>>(),
     }))
 }
@@ -560,11 +570,15 @@ fn api_import(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
     if content.len() > ARTIFACT_BYTES {
         return Err("traffic archives support up to 4 MiB in the web workbench".into());
     }
-    let base = args.get("base").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let base = args
+        .get("base")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let result = match args.get("format").and_then(Value::as_str).unwrap_or("auto") {
         "openapi" => camio_import::import_openapi(content, base).map_err(|e| e.to_string())?,
         "graphql" => {
-            let endpoint = base.ok_or("GraphQL import needs the endpoint URL (fill in Base/endpoint)")?;
+            let endpoint =
+                base.ok_or("GraphQL import needs the endpoint URL (fill in Base/endpoint)")?;
             camio_import::import_graphql(content, endpoint).map_err(|e| e.to_string())?
         }
         _ => camio_import::import_bytes(content.as_bytes()).map_err(|e| e.to_string())?,
@@ -609,16 +623,27 @@ fn api_send(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Result
                 .map_err(|e| format!("storing the exchange: {e}"))?;
 
             // Follow redirects (F09), re-deciding scope on every hop.
-            let follow = args.get("follow_redirects").and_then(Value::as_bool).unwrap_or(false);
-            let max_redirects = args.get("max_redirects").and_then(Value::as_u64).unwrap_or(5).min(20);
+            let follow = args
+                .get("follow_redirects")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_redirects = args
+                .get("max_redirects")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .min(20);
             let mut hops = 0u64;
             if follow {
                 while hops < max_redirects {
-                    let Some(resp) = ex.response.as_ref() else { break };
+                    let Some(resp) = ex.response.as_ref() else {
+                        break;
+                    };
                     if !(300..=399).contains(&resp.status) {
                         break;
                     }
-                    let Some(location) = resp.headers.get("Location") else { break };
+                    let Some(location) = resp.headers.get("Location") else {
+                        break;
+                    };
                     let status = resp.status;
                     let Some(next_url) = camio_core::resolve_redirect(&ex.request.url, location)
                     else {
@@ -841,7 +866,11 @@ fn api_fuzz_run(
 /// baseline → attack surface → active checks (incl. HTTP method audit) →
 /// optional bounded payload-DB fuzz → responses bucketed by status. Gated
 /// ACTIVE and confirmation-required; every probe is re-checked against scope.
-fn api_autopilot(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Result<Value, String> {
+fn api_autopilot(
+    cfg: &WebConfig,
+    engine: &dyn RequestEngine,
+    args: &Value,
+) -> Result<Value, String> {
     let base = request_from_args(args)?;
     let confirm = args
         .get("confirm")
@@ -1242,7 +1271,10 @@ fn csv_list(v: Option<&str>) -> Vec<String> {
 
 // --- F11 combo: combine payload-DB categories ---
 fn api_combo(args: &Value) -> Result<Value, String> {
-    let categories = args.get("categories").and_then(|v| v.as_str()).unwrap_or("");
+    let categories = args
+        .get("categories")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let names: Vec<&str> = categories
         .split(',')
         .map(|s| s.trim())
@@ -1262,7 +1294,11 @@ fn api_combo(args: &Value) -> Result<Value, String> {
         "parallel" => camio_automate::ComboMode::Parallel,
         "chain" => camio_automate::ComboMode::Chain,
         "cross_product" | "crossproduct" => camio_automate::ComboMode::CrossProduct,
-        other => return Err(format!("unknown mode `{other}` (parallel|chain|cross-product)")),
+        other => {
+            return Err(format!(
+                "unknown mode `{other}` (parallel|chain|cross-product)"
+            ))
+        }
     };
     let join = args.get("join").and_then(|v| v.as_str()).unwrap_or(";");
     let limit = args
@@ -1304,7 +1340,11 @@ fn api_encode(args: &Value) -> Result<Value, String> {
     }
     let enc_spec = args.get("encodings").and_then(|v| v.as_str()).unwrap_or("");
     let mut encs: Vec<camio_automate::Encoding> = Vec::new();
-    for name in enc_spec.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    for name in enc_spec
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         let enc = camio_automate::Encoding::from_name(name)
             .ok_or_else(|| format!("unknown encoding `{name}`"))?;
         encs.push(enc);
@@ -1334,7 +1374,11 @@ fn api_faviconhash(args: &Value) -> Result<Value, String> {
 
 // --- random User-Agents ---
 fn api_useragent(args: &Value) -> Result<Value, String> {
-    let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 50);
+    let count = args
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5)
+        .clamp(1, 50);
     let seed = args.get("seed").and_then(|v| v.as_u64());
     let mut user_agents: Vec<String> = Vec::with_capacity(count as usize);
     match seed {
@@ -1377,14 +1421,25 @@ fn api_pow(args: &Value) -> Result<Value, String> {
         .map(|s| json!({ "kind": s.as_str(), "detail": s.solver_hint() }))
         .collect::<Vec<_>>();
     let first = hits[0];
-    Ok(json!({ "detected": true, "kind": first.as_str(), "detail": first.solver_hint(), "systems": systems }))
+    Ok(
+        json!({ "detected": true, "kind": first.as_str(), "detail": first.solver_hint(), "systems": systems }),
+    )
 }
 
 // --- F09 diff: unified diff of two stored exchanges ---
 fn api_diff(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
-    let id1 = args.get("id1").and_then(|v| v.as_i64()).ok_or("missing `id1`")?;
-    let id2 = args.get("id2").and_then(|v| v.as_i64()).ok_or("missing `id2`")?;
-    let request = args.get("request").and_then(|v| v.as_bool()).unwrap_or(false);
+    let id1 = args
+        .get("id1")
+        .and_then(|v| v.as_i64())
+        .ok_or("missing `id1`")?;
+    let id2 = args
+        .get("id2")
+        .and_then(|v| v.as_i64())
+        .ok_or("missing `id2`")?;
+    let request = args
+        .get("request")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
     let store = open(cfg)?;
     let load = |id: i64| -> Result<HttpExchange, String> {
@@ -1420,7 +1475,10 @@ fn api_retest(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Resu
         .get("finding_id")
         .and_then(Value::as_i64)
         .ok_or("finding_id (integer) is required")?;
-    let confirm = args.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+    let confirm = args
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mark = args.get("mark").and_then(Value::as_bool).unwrap_or(false);
     let store = open(cfg)?;
     let finding = store
@@ -1483,24 +1541,39 @@ fn api_retest(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Resu
     });
     let mut marked: Option<&str> = None;
     if mark {
-        let status = if still {
-            camio_store::FindingStatus::Confirmed
+        let (status, review_state) = if still {
+            (
+                camio_store::FindingStatus::Confirmed,
+                camio_store::ReviewState::Confirmed,
+            )
         } else {
-            camio_store::FindingStatus::Fixed
+            (
+                camio_store::FindingStatus::Fixed,
+                camio_store::ReviewState::Resolved,
+            )
         };
-        store_cell
-            .borrow_mut()
-            .set_finding_status(camio_core::FindingId(finding_id), status, Some("set by retest"))
+        let fid = camio_core::FindingId(finding_id);
+        let mut store = store_cell.borrow_mut();
+        store
+            .set_finding_status(fid, status, Some("set by retest"))
+            .map_err(|e| e.to_string())?;
+        store
+            .update_finding_review(fid, review_state, "set by retest")
             .map_err(|e| e.to_string())?;
         marked = Some(status.as_str());
     }
-    Ok(json!({ "finding_id": finding_id, "rule": finding.rule, "title": finding.title, "still_present": still, "marked": marked }))
+    Ok(
+        json!({ "finding_id": finding_id, "rule": finding.rule, "title": finding.title, "still_present": still, "marked": marked }),
+    )
 }
 
 // --- F25 dast: headless baseline+active+passive sweep → result contract ---
 fn api_dast(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Result<Value, String> {
     let base = request_from_args(args)?;
-    let confirm = args.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+    let confirm = args
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let fail_on = parse_severity_opt(args.get("fail_on").and_then(Value::as_str));
     let decision = cfg
         .scope
@@ -1511,8 +1584,10 @@ fn api_dast(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Result
     {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => {
-            return Ok(json!({ "status": "confirmation_required", "reason": reason, "scope": decision.as_str(),
-                              "note": "re-call dast with confirm:true to run the sweep" }))
+            return Ok(
+                json!({ "status": "confirmation_required", "reason": reason, "scope": decision.as_str(),
+                              "note": "re-call dast with confirm:true to run the sweep" }),
+            )
         }
         PolicyOutcome::Allow => {}
     }
@@ -1556,9 +1631,16 @@ fn api_dast(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Result
 }
 
 // --- F13 activescan: run the opt-in active checks (filterable) ---
-fn api_activescan(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Result<Value, String> {
+fn api_activescan(
+    cfg: &WebConfig,
+    engine: &dyn RequestEngine,
+    args: &Value,
+) -> Result<Value, String> {
     let base = request_from_args(args)?;
-    let confirm = args.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+    let confirm = args
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let only = csv_list(args.get("only").and_then(Value::as_str));
     let exclude = csv_list(args.get("exclude").and_then(Value::as_str));
     let decision = cfg
@@ -1570,8 +1652,10 @@ fn api_activescan(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> 
     {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => {
-            return Ok(json!({ "status": "confirmation_required", "reason": reason, "scope": decision.as_str(),
-                              "note": "re-call activescan with confirm:true to run" }))
+            return Ok(
+                json!({ "status": "confirmation_required", "reason": reason, "scope": decision.as_str(),
+                              "note": "re-call activescan with confirm:true to run" }),
+            )
         }
         PolicyOutcome::Allow => {}
     }
@@ -1605,7 +1689,10 @@ fn api_crawl(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Resul
         .and_then(Value::as_str)
         .ok_or("seed url is required")?
         .to_string();
-    let confirm = args.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+    let confirm = args
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let max_pages = args
         .get("max_pages")
         .and_then(Value::as_u64)
@@ -1619,8 +1706,10 @@ fn api_crawl(cfg: &WebConfig, engine: &dyn RequestEngine, args: &Value) -> Resul
     {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => {
-            return Ok(json!({ "status": "confirmation_required", "reason": reason, "scope": decision.as_str(),
-                              "note": "re-call crawl with confirm:true to fetch" }))
+            return Ok(
+                json!({ "status": "confirmation_required", "reason": reason, "scope": decision.as_str(),
+                              "note": "re-call crawl with confirm:true to fetch" }),
+            )
         }
         PolicyOutcome::Allow => {}
     }
@@ -1725,19 +1814,35 @@ fn api_collection(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
             Ok(json!({ "items": items }))
         }
         "add" => {
-            let kind = camio_store::ItemKind::parse(args.get("kind").and_then(Value::as_str).unwrap_or(""))
-                .ok_or("unknown kind (exchange|finding|task)")?;
-            let ref_id = args.get("id").and_then(Value::as_i64).ok_or("missing item id")?;
-            let id = store.collection_create(&name()).map_err(|e| e.to_string())?;
-            let added = store.collection_add(id, kind, ref_id).map_err(|e| e.to_string())?;
+            let kind = camio_store::ItemKind::parse(
+                args.get("kind").and_then(Value::as_str).unwrap_or(""),
+            )
+            .ok_or("unknown kind (exchange|finding|task)")?;
+            let ref_id = args
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or("missing item id")?;
+            let id = store
+                .collection_create(&name())
+                .map_err(|e| e.to_string())?;
+            let added = store
+                .collection_add(id, kind, ref_id)
+                .map_err(|e| e.to_string())?;
             Ok(json!({ "ok": true, "added": added }))
         }
         "remove" => {
-            let kind = camio_store::ItemKind::parse(args.get("kind").and_then(Value::as_str).unwrap_or(""))
-                .ok_or("unknown kind")?;
-            let ref_id = args.get("id").and_then(Value::as_i64).ok_or("missing item id")?;
+            let kind = camio_store::ItemKind::parse(
+                args.get("kind").and_then(Value::as_str).unwrap_or(""),
+            )
+            .ok_or("unknown kind")?;
+            let ref_id = args
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or("missing item id")?;
             let id = resolve(&name())?;
-            let removed = store.collection_remove(id, kind, ref_id).map_err(|e| e.to_string())?;
+            let removed = store
+                .collection_remove(id, kind, ref_id)
+                .map_err(|e| e.to_string())?;
             Ok(json!({ "ok": true, "removed": removed }))
         }
         "delete" => {
@@ -1770,8 +1875,14 @@ fn api_baseline(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
             Ok(json!({ "baselines": bs }))
         }
         "set" => {
-            let name = args.get("name").and_then(Value::as_str).ok_or("missing name")?;
-            let eid = args.get("exchange_id").and_then(Value::as_i64).ok_or("missing exchange_id")?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("missing name")?;
+            let eid = args
+                .get("exchange_id")
+                .and_then(Value::as_i64)
+                .ok_or("missing exchange_id")?;
             let id = camio_core::ExchangeId(eid);
             if store.get(id).map_err(|e| e.to_string())?.is_none() {
                 return Err(format!("no exchange #{eid}"));
@@ -1780,9 +1891,18 @@ fn api_baseline(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
             Ok(json!({ "ok": true }))
         }
         "diff" => {
-            let name = args.get("name").and_then(Value::as_str).ok_or("missing name")?;
-            let eid = args.get("exchange_id").and_then(Value::as_i64).ok_or("missing exchange_id")?;
-            let request = args.get("request").and_then(Value::as_bool).unwrap_or(false);
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("missing name")?;
+            let eid = args
+                .get("exchange_id")
+                .and_then(Value::as_i64)
+                .ok_or("missing exchange_id")?;
+            let request = args
+                .get("request")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let context = args.get("context").and_then(Value::as_u64).unwrap_or(3) as usize;
             let base_id = store
                 .baseline(name)
@@ -1798,10 +1918,15 @@ fn api_baseline(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
                 }
             };
             let diff = camio_convert::unified_diff(&raw(&base), &raw(&other), context);
-            Ok(json!({ "diff": &diff, "identical": diff.trim().is_empty(), "baseline_id": base_id.0 }))
+            Ok(
+                json!({ "diff": &diff, "identical": diff.trim().is_empty(), "baseline_id": base_id.0 }),
+            )
         }
         "rm" => {
-            let name = args.get("name").and_then(Value::as_str).ok_or("missing name")?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("missing name")?;
             let removed = store.delete_baseline(name).map_err(|e| e.to_string())?;
             Ok(json!({ "ok": true, "removed": removed }))
         }
@@ -1833,7 +1958,10 @@ fn api_label(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
         }
         "add" => {
             let id = eid().ok_or("missing exchange id")?;
-            let label = args.get("label").and_then(Value::as_str).ok_or("missing label")?;
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .ok_or("missing label")?;
             store
                 .add_label(camio_core::ExchangeId(id), label)
                 .map_err(|e| e.to_string())?;
@@ -1841,7 +1969,10 @@ fn api_label(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
         }
         "remove" => {
             let id = eid().ok_or("missing exchange id")?;
-            let label = args.get("label").and_then(Value::as_str).ok_or("missing label")?;
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .ok_or("missing label")?;
             let removed = store
                 .remove_label(camio_core::ExchangeId(id), label)
                 .map_err(|e| e.to_string())?;
@@ -1864,7 +1995,9 @@ fn api_encode_chain(args: &Value) -> Result<Value, String> {
     let total = chained.len();
     chained.truncate(500);
     let label = chain.iter().map(|e| e.name()).collect::<Vec<_>>().join(">");
-    Ok(json!({ "count": total, "truncated": total > chained.len(), "chain": label, "payloads": chained }))
+    Ok(
+        json!({ "count": total, "truncated": total > chained.len(), "chain": label, "payloads": chained }),
+    )
 }
 
 // --- vector chaining: compose stored findings into attack chains ---

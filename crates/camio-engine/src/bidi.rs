@@ -55,9 +55,11 @@ fn parse_headers(value: &Value) -> HeaderList {
             };
             // `value` is either `{ "type": "string", "value": "…" }` or a bare
             // string, depending on the BiDi build.
-            let val = item
-                .get("value")
-                .and_then(|v| v.get("value").and_then(Value::as_str).or_else(|| v.as_str()));
+            let val = item.get("value").and_then(|v| {
+                v.get("value")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.as_str())
+            });
             if let Some(val) = val {
                 headers.push(name, val);
             }
@@ -70,10 +72,8 @@ fn parse_headers(value: &Value) -> HeaderList {
 /// [`HttpExchange`] ([`Source::Browser`]). Returns `None` if the event is not a
 /// completed response or lacks a request URL.
 pub fn parse_response_completed(event: &Value) -> Option<HttpExchange> {
-    if let Some(method) = event.get("method").and_then(Value::as_str) {
-        if method != "network.responseCompleted" {
-            return None;
-        }
+    if event.get("method").and_then(Value::as_str) != Some("network.responseCompleted") {
+        return None;
     }
     let params = event.get("params")?;
 
@@ -287,9 +287,18 @@ pub fn capture_session(
     transport.send(&subscribe_network_command(1))?;
     let mut capture = BiDiCapture::new();
     while !stop() {
-        match transport.recv()? {
-            Some(message) => capture.ingest(&message),
-            None => break,
+        match transport.recv() {
+            Ok(Some(message)) => capture.ingest(&message),
+            Ok(None) => break,
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(capture)
@@ -342,7 +351,10 @@ mod tests {
         let ex = parse_response_completed(&event).expect("should decode");
         assert_eq!(ex.request.method, "POST");
         assert_eq!(ex.request.url, "https://app.test/api?id=5");
-        assert_eq!(ex.request.headers.get("Content-Type"), Some("application/json"));
+        assert_eq!(
+            ex.request.headers.get("Content-Type"),
+            Some("application/json")
+        );
         // Bare-string header value form is handled too.
         assert_eq!(ex.request.headers.get("X-Bare"), Some("bareform"));
         let resp = ex.response.as_ref().unwrap();
@@ -413,14 +425,19 @@ mod tests {
         // Two completed responses captured, the non-response event ignored.
         assert_eq!(capture.exchanges().len(), 2);
         assert_eq!(capture.exchanges()[0].request.url, "https://a.test/1");
-        assert_eq!(capture.exchanges()[1].response.as_ref().unwrap().status, 404);
+        assert_eq!(
+            capture.exchanges()[1].response.as_ref().unwrap().status,
+            404
+        );
     }
 
     #[test]
     fn capture_session_stops_when_asked() {
         let mut t = MockTransport {
             sent: Vec::new(),
-            inbox: [response_event("https://a.test/1", 200)].into_iter().collect(),
+            inbox: [response_event("https://a.test/1", 200)]
+                .into_iter()
+                .collect(),
         };
         // stop() true immediately → no messages consumed after subscribe.
         let capture = capture_session(&mut t, || true).unwrap();
@@ -480,11 +497,15 @@ mod tests {
             continue_request_command(2, "req-9")["params"]["request"],
             "req-9"
         );
-        assert_eq!(fail_request_command(3, "req-9")["method"], "network.failRequest");
+        assert_eq!(
+            fail_request_command(3, "req-9")["method"],
+            "network.failRequest"
+        );
 
         // Edited continue carries method + headers + body in BiDi shape.
         let headers = vec![("X-Edited".to_string(), "yes".to_string())];
-        let cmd = continue_request_edited_command(4, "req-9", Some("PUT"), Some(&headers), Some("{}"));
+        let cmd =
+            continue_request_edited_command(4, "req-9", Some("PUT"), Some(&headers), Some("{}"));
         assert_eq!(cmd["method"], "network.continueRequest");
         assert_eq!(cmd["params"]["method"], "PUT");
         assert_eq!(cmd["params"]["headers"][0]["name"], "X-Edited");
@@ -501,5 +522,17 @@ mod tests {
         let (url, err) = parse_fetch_error(&event).unwrap();
         assert_eq!(url, "https://x.test/down");
         assert!(err.contains("CONNECTION_REFUSED"));
+    }
+
+    #[test]
+    fn parse_response_completed_requires_matching_method() {
+        let no_method = json!({
+            "id": 1,
+            "params": {
+                "request": { "url": "https://x.test/", "method": "GET" },
+                "response": { "status": 200 }
+            }
+        });
+        assert!(parse_response_completed(&no_method).is_none());
     }
 }

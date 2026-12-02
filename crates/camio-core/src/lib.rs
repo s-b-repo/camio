@@ -38,8 +38,8 @@ pub use fingerprint::{
 };
 pub use rng::SplitMix64;
 pub use user_agent::{
-    random_user_agent, random_user_agent_for, random_user_agent_from_entropy, BrowserFamily,
-    UaOs, UserAgent, UserAgentRotator,
+    random_user_agent, random_user_agent_for, random_user_agent_from_entropy, BrowserFamily, UaOs,
+    UserAgent, UserAgentRotator,
 };
 
 pub use ai_guard::{

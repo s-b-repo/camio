@@ -320,11 +320,12 @@ pub fn parse_anubis(json: &str) -> Option<PowChallenge> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let challenge = v.get("challenge")?.as_str()?.to_string();
     // difficulty may sit at the top level or under "rules".
-    let difficulty = v
+    let diff_u64 = v
         .get("rules")
         .and_then(|r| r.get("difficulty"))
         .or_else(|| v.get("difficulty"))
-        .and_then(|d| d.as_u64())? as u32;
+        .and_then(|d| d.as_u64())?;
+    let difficulty = u32::try_from(diff_u64).ok()?;
     Some(PowChallenge::anubis(challenge, difficulty))
 }
 
@@ -422,6 +423,8 @@ mod tests {
         // Garbage → None, not a panic.
         assert!(parse_anubis("not json").is_none());
         assert!(parse_anubis(r#"{"no":"challenge"}"#).is_none());
+        // Overflowing u32 difficulty must be rejected, not wrapped to 0.
+        assert!(parse_anubis(r#"{"challenge":"zz","difficulty":4294967296}"#).is_none());
     }
 
     fn hex_to_bytes(s: &str) -> Vec<u8> {

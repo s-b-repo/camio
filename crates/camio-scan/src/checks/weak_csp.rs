@@ -43,7 +43,10 @@ fn weaknesses(csp: &str) -> Vec<&'static str> {
             out.push("script-src allows 'unsafe-eval' (eval/new Function run)");
         }
         // A bare `*` or a scheme wildcard lets scripts load from anywhere.
-        if src.split_whitespace().any(|t| t == "*" || t == "http:" || t == "https:") {
+        if src
+            .split_whitespace()
+            .any(|t| t == "*" || t == "http:" || t == "https:")
+        {
             out.push("script-src uses a wildcard/scheme source (scripts from any origin)");
         }
         if src.split_whitespace().any(|t| t.starts_with("data:")) {

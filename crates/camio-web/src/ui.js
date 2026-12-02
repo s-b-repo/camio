@@ -190,12 +190,16 @@ S.fuzz = {html:`<h2>Automate / Fuzz</h2><p class="hint">Mark insertion points wi
   <label class="chk"><input type="checkbox" id="f_c"> confirm (run the active test)</label>
   <div class="inline"><button class="go" data-action="fuzz.plan">Plan</button>
   <button class="go ghost" data-action="fuzz.run">Run</button></div><div class="out" id="o_fuzz"></div>`,
+  approval: null,
   packs(){ return v("f_p").split(",").map(s=>s.trim()).filter(Boolean); },
   body(){ return {url:v("f_url"),method:v("f_m"),headers:v("f_h"),body:v("f_b"),attack:v("f_a"),payloads:this.packs(),budget:+v("f_budget")}; },
   async plan(){ try{const j=await api("/api/fuzz_plan",this.body());
+    this.approval = j.plan_hash || null;
     out("o_fuzz",'<pre class="out">'+esc(JSON.stringify(j,null,2))+'</pre>'); }catch(e){err("o_fuzz",e);} },
-  async run(){ try{const b=this.body(); b.confirm=ck("f_c"); const j=await api("/api/fuzz_run",b);
-    if(j.status==="confirmation_required"){ out("o_fuzz",'<div class="err">'+esc(j.reason)+'</div><pre class="out">'+esc(JSON.stringify(j.plan,null,2))+'</pre>'); return; }
+  async run(){ try{const b=this.body(); b.confirm=ck("f_c"); if(this.approval) b.approval=this.approval;
+    const j=await api("/api/fuzz_run",b);
+    if(j.status==="confirmation_required"){ this.approval=j.plan_hash||null; out("o_fuzz",'<div class="err">'+esc(j.reason)+'</div><pre class="out">'+esc(JSON.stringify(j.plan,null,2))+'</pre>'); return; }
+    if(j.status==="approval_required"){ this.approval=j.plan_hash||null; out("o_fuzz",'<div class="hint">Plan approval hash ready: <code>'+esc(j.plan_hash)+'</code>. Click <b>Run</b> again (with confirm checked) to execute this approved plan.</div><pre class="out">'+esc(JSON.stringify(j.plan,null,2))+'</pre>'); return; }
     let h='<p class="hint">sent '+j.sent+' request(s)</p><div class="tablewrap"><table><tr><th>Code</th><th>Len</th><th>Flags</th><th>Payload</th></tr>';
     for(const r of j.results){ h+='<tr><td>'+esc(r.status??"-")+'</td><td>'+esc(r.body_len??"-")+'</td><td>'+(r.flags||[]).map(f=>'<span class="pill">'+esc(f)+'</span>').join("")+'</td><td class="mono">'+esc((r.payloads||[]).join(" | "))+'</td></tr>'; }
     out("o_fuzz",h+'</table></div>'); }catch(e){err("o_fuzz",e);} }};
@@ -205,6 +209,7 @@ S.convert = {html:`<h2>Convert</h2><p class="hint">Pipeline runs left→right. e
   <label for="cv_in">Input</label><textarea id="cv_in"></textarea>
   <label for="cv_steps">Steps (comma-separated)</label><input id="cv_steps" placeholder="base64">
   <button class="go" data-action="convert.run">Apply</button><div class="out" id="o_convert"></div>`,
+  enter(){ if(meta && $("tx_hint")) output("tx_hint", "Available steps: " + meta.transforms.join(", ")); },
   async run(){ try{const j=await api("/api/convert",{input:v("cv_in"),steps:v("cv_steps")});
     out("o_convert",'<p class="hint">'+j.output_len+' bytes · '+esc(j.steps.join(" → "))+'</p><pre class="out">'+esc(j.output_text)+'</pre><label>hex</label><pre class="out">'+esc(j.output_hex)+'</pre>'); }catch(e){err("o_convert",e);} }};
 
@@ -1336,14 +1341,20 @@ function showMessage() {
   // A stored body is base64 by construction, but a corrupt or truncated record
   // must not throw an uncaught DOMException and stop the inspector rendering.
   let buffer;
+  let bodyDecoded = true;
   try {
     buffer = Uint8Array.from(atob(message.body || ""), character => character.charCodeAt(0));
   } catch (_error) {
     buffer = new Uint8Array(0);
-    output("message-bytes", "(body could not be decoded)");
+    bodyDecoded = false;
   }
   const count = isRequest ? req_len : resp_len;
-  output("message-bytes", buffer.length < count ? "Showing " + bytes(buffer.length) + " of " + bytes(count) : bytes(count));
+  output(
+    "message-bytes",
+    bodyDecoded
+      ? (buffer.length < count ? "Showing " + bytes(buffer.length) + " of " + bytes(count) : bytes(count))
+      : "(body could not be decoded)"
+  );
   const version = VERSIONS[message.version] || message.version || "";
   const start = isRequest ? message.method + " " + message.url + " " + version : [version, message.status, message.reason].filter(Boolean).join(" ");
   const headers = (message.headers || []).map(({name,value}) => [name, value]);
@@ -1433,7 +1444,7 @@ function show(id, { push = true, focus = true, enter = true } = {}) {
   section.hidden = false;
   if (push && switched) history.pushState(null, "", "#" + id);
   if (switched) {
-    for (const checkbox of [$('r_c'), $('f_c')]) {
+    for (const checkbox of [$('r_c'), $('f_c'), $('ap_c'), $('rt_c'), $('ds_c'), $('as_c'), $('cr_c')]) {
       if (checkbox) checkbox.checked = false;
     }
     window.scrollTo(0, 0);

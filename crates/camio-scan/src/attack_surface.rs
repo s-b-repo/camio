@@ -41,15 +41,17 @@ pub struct AttackSurface {
 
 /// The payload categories always worth trying, regardless of stack: generic
 /// fuzzing, header injection, redirects, SSRF, CRLF.
-const BASELINE_CATEGORIES: &[&str] =
-    &["fuzz", "headers", "open-redirect", "ssrf", "crlf"];
+const BASELINE_CATEGORIES: &[&str] = &["fuzz", "headers", "open-redirect", "ssrf", "crlf"];
 
 /// Analyse a captured exchange into an [`AttackSurface`].
 pub fn analyze(ex: &HttpExchange) -> AttackSurface {
     let (technologies, wafs, takeover, host) = match &ex.response {
         Some(resp) => (
             detect_tech(resp),
-            detect_waf(resp).into_iter().map(String::from).collect::<Vec<_>>(),
+            detect_waf(resp)
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
             detect_takeover(resp).map(String::from),
             ex.request.host(),
         ),
@@ -233,7 +235,10 @@ mod tests {
         assert!(s.suggested_payload_categories.contains(&"lfi".to_string()));
         // Baseline categories are always present.
         assert!(s.suggested_payload_categories.contains(&"fuzz".to_string()));
-        assert_eq!(s.suggested_scope_rule.as_deref(), Some("host:blog.example.test"));
+        assert_eq!(
+            s.suggested_scope_rule.as_deref(),
+            Some("host:blog.example.test")
+        );
         // No WAF → no evasion encodings.
         assert!(s.suggested_encodings.is_empty());
     }
@@ -263,10 +268,16 @@ mod tests {
         let ex = exchange("https://x.test/", &[], "<html></html>");
         let s = analyze(&ex);
         for c in ["fuzz", "headers", "ssrf"] {
-            assert!(s.suggested_payload_categories.contains(&c.to_string()), "{c}");
+            assert!(
+                s.suggested_payload_categories.contains(&c.to_string()),
+                "{c}"
+            );
         }
         // The integrity note is always present.
-        assert!(s.notes.iter().any(|n| n.contains("scope- and policy-gated")));
+        assert!(s
+            .notes
+            .iter()
+            .any(|n| n.contains("scope- and policy-gated")));
     }
 
     #[test]

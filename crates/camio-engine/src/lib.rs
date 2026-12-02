@@ -68,6 +68,7 @@ pub fn unpack(zip_path: &Path, dest: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
 
     let mut total: u64 = 0;
+    let mut actual_total: u64 = 0;
     for i in 0..archive.len() {
         if i >= MAX_UNPACK_ENTRIES {
             bail!("archive has more than {MAX_UNPACK_ENTRIES} entries; refusing to unpack");
@@ -78,7 +79,8 @@ pub fn unpack(zip_path: &Path, dest: &Path) -> Result<PathBuf> {
             continue;
         };
         // The declared size bounds this entry, and the running total bounds the
-        // archive, before anything is written.
+        // archive, before anything is written; the actual copy below also caps
+        // decompressed bytes so a forged zip header cannot bypass the limit.
         let declared = entry.size();
         total = total
             .checked_add(declared)
@@ -95,9 +97,19 @@ pub fn unpack(zip_path: &Path, dest: &Path) -> Result<PathBuf> {
         if let Some(parent) = out.parent() {
             fs::create_dir_all(parent)?;
         }
+        let remaining = MAX_UNPACKED_BYTES.saturating_sub(actual_total);
         let mut out_file =
             fs::File::create(&out).with_context(|| format!("writing {}", out.display()))?;
-        io::copy(&mut entry, &mut out_file)?;
+        let written = io::copy(
+            &mut io::Read::take(&mut entry, remaining + 1),
+            &mut out_file,
+        )?;
+        if written > remaining {
+            drop(out_file);
+            let _ = fs::remove_file(&out); // audit-allow: B5 — best-effort cleanup on bomb abort
+            bail!("archive expanded past the {MAX_UNPACKED_BYTES}-byte limit");
+        }
+        actual_total += written;
 
         // Preserve the executable bit from the archive on unix, but never
         // setuid/setgid: an engine install must not gain privileges the

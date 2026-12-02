@@ -55,19 +55,41 @@ impl Pattern {
                 confidence = c.parse().unwrap_or(100);
             }
         }
-        Some(Pattern { re, version, confidence })
+        Some(Pattern {
+            re,
+            version,
+            confidence,
+        })
     }
 
     /// Test `haystack`; on a match return `(confidence, extracted_version)`.
     fn test(&self, haystack: &str) -> Option<(u8, Option<String>)> {
         let caps = self.re.captures(haystack)?;
-        let version = self.version.as_ref().and_then(|tmpl| render_version(tmpl, &caps));
+        let version = self
+            .version
+            .as_ref()
+            .and_then(|tmpl| render_version(tmpl, &caps));
         Some((self.confidence, version))
     }
 }
 
 /// Substitute `\1`..`\9` in a version template with capture groups. Returns
 /// `None` when the result is empty (no usable version).
+fn cookie_name_matches(actual: &str, rule_name: &str) -> bool {
+    if actual.eq_ignore_ascii_case(rule_name) {
+        return true;
+    }
+    let prefix_rule = rule_name.ends_with('_')
+        || rule_name.eq_ignore_ascii_case("wp-settings")
+        || rule_name.eq_ignore_ascii_case("ASPSESSIONID");
+    if !prefix_rule || actual.len() < rule_name.len() {
+        return false;
+    }
+    actual
+        .get(..rule_name.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(rule_name))
+}
+
 fn render_version(tmpl: &str, caps: &regex::Captures) -> Option<String> {
     let mut out = String::new();
     let bytes = tmpl.as_bytes();
@@ -169,7 +191,10 @@ impl TechDb {
     }
 
     fn empty() -> TechDb {
-        TechDb { rules: Vec::new(), categories: BTreeMap::new() }
+        TechDb {
+            rules: Vec::new(),
+            categories: BTreeMap::new(),
+        }
     }
 
     /// Compile a database from a JSON string in Wappalyzer schema. Accepts both
@@ -202,7 +227,12 @@ impl TechDb {
             let category_names = t
                 .cats
                 .iter()
-                .map(|id| categories.get(id).cloned().unwrap_or_else(|| format!("cat:{id}")))
+                .map(|id| {
+                    categories
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("cat:{id}"))
+                })
                 .collect();
             let compile_map = |m: BTreeMap<String, StrOrVec>| -> Vec<(String, Pattern)> {
                 m.into_iter()
@@ -232,7 +262,10 @@ impl TechDb {
                 implies: t.implies.map(StrOrVec::into_vec).unwrap_or_default(),
             });
         }
-        Ok(TechDb { rules, categories: categories.clone() })
+        Ok(TechDb {
+            rules,
+            categories: categories.clone(),
+        })
     }
 
     /// Number of technology rules loaded.
@@ -262,16 +295,15 @@ impl TechDb {
 
         for rule in &self.rules {
             let mut best: Option<(u8, Option<String>)> = None;
-            let bump = |best: &mut Option<(u8, Option<String>)>, r: (u8, Option<String>)| {
-                match best {
-                    Some((c, v)) => {
-                        *c = (*c).max(r.0);
-                        if v.is_none() {
-                            *v = r.1;
-                        }
+            let bump = |best: &mut Option<(u8, Option<String>)>, r: (u8, Option<String>)| match best
+            {
+                Some((c, v)) => {
+                    *c = (*c).max(r.0);
+                    if v.is_none() {
+                        *v = r.1;
                     }
-                    None => *best = Some(r),
                 }
+                None => *best = Some(r),
             };
 
             for (name, pat) in &rule.headers {
@@ -284,7 +316,8 @@ impl TechDb {
             for (cname, pat) in &rule.cookies {
                 for raw in &cookies {
                     let (ck, cv) = raw.split_once('=').unwrap_or((raw, ""));
-                    if ck.trim().eq_ignore_ascii_case(cname) {
+                    let ck = ck.trim();
+                    if cookie_name_matches(ck, cname) {
                         // An empty value regex means "cookie present is enough".
                         if let Some(r) = pat.test(cv) {
                             bump(&mut best, r);
@@ -335,7 +368,11 @@ impl TechDb {
             }
         }
 
-        let cat_of = |n: &str| rule_by_name(n).map(|r| r.categories.clone()).unwrap_or_default();
+        let cat_of = |n: &str| {
+            rule_by_name(n)
+                .map(|r| r.categories.clone())
+                .unwrap_or_default()
+        };
 
         let mut out: Vec<DetectedTech> = Vec::new();
         for (name, (conf, version)) in &hits {
@@ -374,7 +411,10 @@ fn is_texty(resp: &HttpResponse) -> bool {
         .get("Content-Type")
         .map(|ct| {
             let ct = ct.to_ascii_lowercase();
-            ct.starts_with("text/") || ct.contains("html") || ct.contains("xml") || ct.contains("json")
+            ct.starts_with("text/")
+                || ct.contains("html")
+                || ct.contains("xml")
+                || ct.contains("json")
         })
         .unwrap_or(false)
 }
@@ -440,7 +480,11 @@ mod tests {
     #[test]
     fn default_db_compiles_with_many_rules() {
         let db = TechDb::default_db();
-        assert!(db.len() >= 40, "expected a sizable ruleset, got {}", db.len());
+        assert!(
+            db.len() >= 40,
+            "expected a sizable ruleset, got {}",
+            db.len()
+        );
         assert!(!db.categories().is_empty());
     }
 
@@ -461,7 +505,10 @@ mod tests {
         assert_eq!(next.version.as_deref(), Some("14.1.0"));
         assert!(!next.implied);
         // React + Node.js come in via implies.
-        let react = hits.iter().find(|t| t.name == "React").expect("react implied");
+        let react = hits
+            .iter()
+            .find(|t| t.name == "React")
+            .expect("react implied");
         assert!(react.implied);
         assert!(hits.iter().any(|t| t.name == "Node.js" && t.implied));
     }
@@ -471,7 +518,10 @@ mod tests {
         let db = TechDb::default_db();
         let body = r#"<meta name="generator" content="WordPress 6.4.2" />"#;
         let hits = db.detect(&resp(&[], body));
-        let wp = hits.iter().find(|t| t.name == "WordPress").expect("wordpress");
+        let wp = hits
+            .iter()
+            .find(|t| t.name == "WordPress")
+            .expect("wordpress");
         assert_eq!(wp.version.as_deref(), Some("6.4.2"));
         // WordPress implies PHP + MySQL.
         assert!(hits.iter().any(|t| t.name == "PHP" && t.implied));
@@ -488,7 +538,10 @@ mod tests {
 
     #[test]
     fn version_template_renders_capture_groups() {
-        let caps = Regex::new(r"v(\d+)\.(\d+)").unwrap().captures("v3.6").unwrap();
+        let caps = Regex::new(r"v(\d+)\.(\d+)")
+            .unwrap()
+            .captures("v3.6")
+            .unwrap();
         assert_eq!(render_version(r"\1.\2", &caps).as_deref(), Some("3.6"));
         assert_eq!(render_version(r"MVC \1", &caps).as_deref(), Some("MVC 3"));
     }
@@ -496,7 +549,9 @@ mod tests {
     #[test]
     fn clean_response_detects_nothing() {
         let db = TechDb::default_db();
-        assert!(db.detect(&resp(&[("Server", "unknown-xyz")], "<html></html>")).is_empty());
+        assert!(db
+            .detect(&resp(&[("Server", "unknown-xyz")], "<html></html>"))
+            .is_empty());
     }
 
     #[test]
@@ -508,5 +563,17 @@ mod tests {
         let hits = db.detect(&resp(&[("Server", "acme/2.0")], ""));
         assert_eq!(hits[0].name, "Acme");
         assert_eq!(hits[0].version.as_deref(), Some("2.0"));
+    }
+
+    #[test]
+    fn detects_wordpress_and_shopify_prefix_cookies() {
+        let db = TechDb::default_db();
+        let hits = db.detect(&resp(
+            &[("Set-Cookie", "wordpress_logged_in_abc=1; Path=/")],
+            "",
+        ));
+        assert!(hits.iter().any(|t| t.name == "WordPress"));
+        let shop = db.detect(&resp(&[("Set-Cookie", "_shopify_y=abc; Path=/")], ""));
+        assert!(shop.iter().any(|t| t.name == "Shopify"));
     }
 }

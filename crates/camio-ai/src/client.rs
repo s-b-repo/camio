@@ -172,7 +172,7 @@ impl AiClient {
         // Bound the response by size, not just by the 90 s timeout: a
         // misconfigured or hostile OpenAI-compatible endpoint could otherwise
         // OOM the process with one oversized completion.
-        let mut text = String::new();
+        let mut raw_bytes = Vec::new();
         {
             use futures_util::StreamExt as _;
             if let Some(len) = resp.content_length() {
@@ -186,14 +186,15 @@ impl AiClient {
             while let Some(chunk) = stream.next().await {
                 let chunk =
                     chunk.map_err(|e| AiError::Transport(format!("reading response: {e}")))?;
-                if text.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                if raw_bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                     return Err(AiError::Transport(format!(
                         "response exceeds the {MAX_RESPONSE_BYTES}-byte cap"
                     )));
                 }
-                text.push_str(&String::from_utf8_lossy(&chunk));
+                raw_bytes.extend_from_slice(&chunk);
             }
         }
+        let text = String::from_utf8_lossy(&raw_bytes).into_owned();
 
         if !(200..300).contains(&status) {
             return Err(AiError::Api {

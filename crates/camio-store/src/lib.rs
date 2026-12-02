@@ -409,7 +409,13 @@ impl Store {
 
     /// Add an item to a collection (idempotent). Returns whether it was new.
     pub fn collection_add(&self, id: i64, kind: ItemKind, ref_id: i64) -> Result<bool> {
-        Ok(collection::add_item(&self.conn, id, kind, ref_id, now_ms())?)
+        Ok(collection::add_item(
+            &self.conn,
+            id,
+            kind,
+            ref_id,
+            now_ms(),
+        )?)
     }
 
     /// Remove an item from a collection. Returns whether a row was removed.
@@ -1412,7 +1418,10 @@ mod tests {
         store.insert_finding(&mk("c", Severity::High)).unwrap();
         let counts = store.findings_severity_counts().unwrap();
         // Ranked most-severe first.
-        assert_eq!(counts, vec![("high".to_string(), 2), ("low".to_string(), 1)]);
+        assert_eq!(
+            counts,
+            vec![("high".to_string(), 2), ("low".to_string(), 1)]
+        );
     }
 
     #[test]

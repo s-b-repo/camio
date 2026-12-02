@@ -892,7 +892,12 @@ fn json_as_u64(v: &serde_json::Value) -> Option<u64> {
 
 /// Try each secret in `wordlist` against the HMAC signature; return the first
 /// that verifies. `alg` is one of `hs256`/`hs384`/`hs512`.
-fn crack_hmac(alg: &str, signing_input: &[u8], sig_b64url: &str, wordlist: &[String]) -> Option<String> {
+fn crack_hmac(
+    alg: &str,
+    signing_input: &[u8],
+    sig_b64url: &str,
+    wordlist: &[String],
+) -> Option<String> {
     let want = B64_URL.decode(sig_b64url.as_bytes()).ok()?;
     for secret in wordlist {
         let got = match alg {

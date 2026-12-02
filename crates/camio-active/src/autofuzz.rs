@@ -14,7 +14,9 @@
 
 use crate::params::{with_json_field, with_param, with_xml_input};
 use crate::Sender;
-use camio_automate::{classify, discover_inputs, Baseline, ClassifiedResult, InputKind, PayloadSet};
+use camio_automate::{
+    classify, discover_inputs, Baseline, ClassifiedResult, InputKind, PayloadSet,
+};
 use camio_core::{HttpRequest, Query};
 use serde::{Deserialize, Serialize};
 
@@ -147,7 +149,9 @@ pub fn run_auto_fuzz(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camio_core::{Body, ExchangeId, HeaderList, HttpExchange, HttpResponse, HttpVersion, Source};
+    use camio_core::{
+        Body, ExchangeId, HeaderList, HttpExchange, HttpResponse, HttpVersion, Source,
+    };
     use std::cell::Cell;
 
     fn ok(req: HttpRequest, status: u16, body: &str) -> HttpExchange {
@@ -238,10 +242,7 @@ mod tests {
         };
         let send: &Sender = &sender;
         // 100 payloads × 2 inputs = 200 possible, but the budget caps attempts.
-        let big = PayloadSet::new(
-            "big",
-            (0..100).map(|i| format!("p{i}")).collect::<Vec<_>>(),
-        );
+        let big = PayloadSet::new("big", (0..100).map(|i| format!("p{i}")).collect::<Vec<_>>());
         let sets = vec![("big".to_string(), big)];
         let out = run_auto_fuzz(&base, &cats(&sets), 10, None, None, send);
         assert_eq!(out.attempts, 10, "attempts must not exceed the budget");
@@ -286,7 +287,10 @@ mod tests {
             status: 200,
             body_len: "same".len(),
         };
-        let sets = vec![("x".to_string(), PayloadSet::from_lines("x", "aaaaaa\nbbbbbb"))];
+        let sets = vec![(
+            "x".to_string(),
+            PayloadSet::from_lines("x", "aaaaaa\nbbbbbb"),
+        )];
         let out = run_auto_fuzz(&base, &cats(&sets), 50, Some(&baseline), None, send);
         assert!(out.sent >= 1);
         assert!(out.results.is_empty(), "benign probes must not be reported");

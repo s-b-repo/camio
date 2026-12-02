@@ -63,7 +63,7 @@ use camio_core::{
     PolicyOutcome, RateLimiter, RuleSet, Scope, ScopeDecision, Source,
 };
 use http1::{
-    absolute_url, is_websocket_upgrade, reconstruct_upgrade_request, split_authority,
+    absolute_url, is_websocket_upgrade, reconstruct_edited_upgrade_request, split_authority,
     to_http_request, write_response, Conn, RequestHead,
 };
 use std::io::{self, Read, Write};
@@ -584,6 +584,7 @@ impl ProxyServer {
         let prefixed = PrefixedStream::new(leftover, stream);
         let tls = rustls::StreamOwned::new(server_conn, prefixed);
         let mut conn = Conn::new(tls);
+        camio_core::expected(conn.prime());
         if http1::is_http2_preface(conn.peek()) {
             let resp = synthetic(
                 501,
@@ -646,8 +647,12 @@ impl ProxyServer {
             None => return,
         };
         // Canonical request for scope + capture (hop-by-hop stripped); the raw
-        // upstream bytes below preserve the upgrade headers.
-        let mut request = to_http_request(head, body.clone(), url);
+        // upstream bytes below preserve the upgrade headers while reflecting any
+        // Match & Replace rewrites.
+        let mut request = to_http_request(head, body, url);
+        // Outbound Match & Replace runs before scope so a rewrite cannot smuggle
+        // past the scope gate.
+        self.config.rules.apply_to_request(&mut request);
         let probe = HttpExchange::new(request.clone(), Source::Proxy);
         let decision = self.config.scope.decide(&probe);
         let gate = self.config.policy.gate(
@@ -702,10 +707,6 @@ impl ProxyServer {
             .trim_end_matches(']')
             .to_string();
 
-        // Match & Replace applies to the handshake exactly as it does to an
-        // ordinary request (the documented rules must not silently stop here).
-        self.config.rules.apply_to_request(&mut request);
-
         // Record the handshake as a metadata-only observation.
         let mut ex = HttpExchange::new(request.clone(), Source::Proxy);
         ex.scope = Some(decision);
@@ -749,7 +750,7 @@ impl ProxyServer {
             camio_core::expected(write_response(&mut client, &resp, false));
             return;
         };
-        let raw = reconstruct_upgrade_request(head, &body);
+        let raw = reconstruct_edited_upgrade_request(head, &request);
         if (&upstream).write_all(&raw).is_err() {
             return;
         }
@@ -779,11 +780,6 @@ impl ProxyServer {
         upstream: TcpStream,
         editor: Arc<dyn ws::FrameEditor>,
     ) {
-        // A relay can legitimately idle, so both sides drop the read timeout; the
-        // failure mode (a timeout that stays set) is handled by the relay loop.
-        camio_core::expected(client.set_read_timeout(None));
-        camio_core::expected(upstream.set_read_timeout(None));
-
         let (mut client_r, mut client_w) = match (client.try_clone(), client) {
             (Ok(r), w) => (r, w),
             _ => return,
@@ -795,12 +791,24 @@ impl ProxyServer {
 
         let editor_c2u = editor.clone();
         let c2u = std::thread::spawn(move || {
-            pump_frames(&mut client_r, &mut up_w, editor_c2u.as_ref(), false);
+            pump_frames(
+                &mut client_r,
+                &mut up_w,
+                editor_c2u.as_ref(),
+                false,
+                RELAY_IDLE_TIMEOUT,
+            );
             // Half-close the direction that just ended; the peer closing it
             // first (the usual case) is an expected failure.
             camio_core::expected(up_w.shutdown(std::net::Shutdown::Write));
         });
-        pump_frames(&mut up_r, &mut client_w, editor.as_ref(), true);
+        pump_frames(
+            &mut up_r,
+            &mut client_w,
+            editor.as_ref(),
+            true,
+            RELAY_IDLE_TIMEOUT,
+        );
         // Half-close the direction that just ended; the peer closing it first
         // (the usual case) is an expected failure.
         camio_core::expected(client_w.shutdown(std::net::Shutdown::Write));
@@ -1009,8 +1017,7 @@ fn guarded_connect(
         return upstream.connect(host, port).ok();
     }
     let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
-    let chosen = select_guarded_addr(&addrs, allow_private, allow_metadata)
-        .or_else(|| addrs.first().copied())?;
+    let chosen = select_guarded_addr(&addrs, allow_private, allow_metadata)?;
     TcpStream::connect(chosen).ok()
 }
 
@@ -1033,19 +1040,34 @@ fn blind_relay(
     relay_streams(client, upstream);
 }
 
-/// Copy one direction with WebSocket frame decoding/editing.
+/// Copy one direction with WebSocket frame decoding/editing and an idle deadline.
 fn pump_frames(
     reader: &mut TcpStream,
     writer: &mut TcpStream,
     editor: &dyn ws::FrameEditor,
     from_server: bool,
+    idle_timeout: Duration,
 ) {
+    if reader
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .is_err()
+    {
+        return;
+    }
+    let mut deadline = std::time::Instant::now() + idle_timeout;
     let mut carry: Vec<u8> = Vec::new();
+    let mut passthrough_remaining: u64 = 0;
     let mut buf = [0u8; 16 * 1024];
     loop {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
         let n = match reader.read(&mut buf) {
             Ok(0) => return,
-            Ok(n) => n,
+            Ok(n) => {
+                deadline = std::time::Instant::now() + idle_timeout;
+                n
+            }
             Err(ref e)
                 if matches!(
                     e.kind(),
@@ -1056,13 +1078,41 @@ fn pump_frames(
             }
             Err(_) => return,
         };
-        carry.extend_from_slice(&buf[..n]);
-        let (rewritten, consumed) = ws::rewrite_frames(&carry, from_server, editor);
-        if consumed > 0 {
-            carry.drain(..consumed);
+        let mut slice = &buf[..n];
+        if passthrough_remaining > 0 {
+            let take = (slice.len() as u64).min(passthrough_remaining) as usize;
+            if writer.write_all(&slice[..take]).is_err() {
+                return;
+            }
+            passthrough_remaining -= take as u64;
+            slice = &slice[take..];
         }
-        if !rewritten.is_empty() && writer.write_all(&rewritten).is_err() {
-            return;
+        if !slice.is_empty() {
+            carry.extend_from_slice(slice);
+        }
+        while !carry.is_empty() {
+            let (rewritten, consumed) = ws::rewrite_frames(&carry, from_server, editor);
+            if consumed > 0 {
+                carry.drain(..consumed);
+            }
+            if !rewritten.is_empty() && writer.write_all(&rewritten).is_err() {
+                return;
+            }
+            if let Some(total_wire_len) = ws::oversized_frame_wire_len(&carry) {
+                let take = (carry.len() as u64).min(total_wire_len) as usize;
+                if writer.write_all(&carry[..take]).is_err() {
+                    return;
+                }
+                carry.drain(..take);
+                passthrough_remaining = total_wire_len - take as u64;
+                if passthrough_remaining > 0 {
+                    break;
+                }
+                continue;
+            }
+            if consumed == 0 {
+                break;
+            }
         }
     }
 }
@@ -1579,6 +1629,16 @@ mod guard_tests {
             &upstream::Upstream::Direct
         )
         .is_none());
+    }
+
+    #[test]
+    fn guarded_connect_refuses_loopback_when_allow_private_is_false() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(
+            guarded_connect("127.0.0.1", port, false, false, &upstream::Upstream::Direct).is_none(),
+            "loopback must be refused when allow_private is false"
+        );
     }
 }
 

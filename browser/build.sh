@@ -62,7 +62,8 @@ inject_branding() {
     "$tree/browser/branding/camio/profile/chrome/userChrome.css" 2>/dev/null || \
     install -D -m 0644 branding/userChrome.css "$tree/.camio/chrome/userChrome.css"
   # autoconfig loader so camio.cfg is read at startup.
-  cat > "$tree/browser/app/profile/autoconfig.js.camio" <<'JS'
+  mkdir -p "$tree/browser/app/profile"
+  cat > "$tree/browser/app/profile/autoconfig.js" <<'JS'
 pref("general.config.filename", "camio.cfg");
 pref("general.config.obscure_value", 0);
 JS
@@ -92,7 +93,12 @@ JS
 
 if [ "$BRANDING_ONLY" -eq 1 ]; then
   [ -d "$WORK" ] || { echo "no $WORK/ tree; run a full build first" >&2; exit 1; }
-  inject_branding "$WORK"
+  lwsrc="$(find "$WORK/librewolf" -maxdepth 1 -type d -name 'librewolf-*' 2>/dev/null | head -1)"
+  [ -n "$lwsrc" ] || {
+    echo "no unpacked librewolf-* source tree under $WORK/librewolf/; run 'make dir && make fetch' or --full first" >&2
+    exit 1
+  }
+  inject_branding "$lwsrc"
   echo "done (branding only)."
   exit 0
 fi
@@ -134,7 +140,10 @@ if [ "$FULL" -eq 0 ]; then
     3. ../../build.sh --branding-only                  # stage Camio branding
     4. make build && make package                      # compile + package
 NOTE
-  inject_branding "$WORK/librewolf" || true
+  lwsrc="$(find "$WORK/librewolf" -maxdepth 1 -type d -name 'librewolf-*' 2>/dev/null | head -1)"
+  if [ -n "$lwsrc" ]; then
+    inject_branding "$lwsrc" || true
+  fi
   echo "done: scaffold prepared under $WORK/. See README.md."
   exit 0
 fi

@@ -47,7 +47,12 @@ fn has(present: &BTreeSet<&str>, id: &str) -> bool {
 fn max_severity(findings: &[Finding], rules: &[&str]) -> Severity {
     findings
         .iter()
-        .filter(|f| f.rule.as_deref().map(|r| rules.contains(&r)).unwrap_or(false))
+        .filter(|f| {
+            f.rule
+                .as_deref()
+                .map(|r| rules.contains(&r))
+                .unwrap_or(false)
+        })
         .map(|f| f.severity)
         .max()
         .unwrap_or(Severity::Info)
@@ -93,7 +98,9 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
                  source code, which in turn enable authentication bypass, SSRF, or \
                  code execution against adjacent services."
                 .to_string(),
-            severity: max_severity(findings, &["path-traversal"]).as_str().to_string(),
+            severity: max_severity(findings, &["path-traversal"])
+                .as_str()
+                .to_string(),
         });
     }
 
@@ -113,8 +120,7 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
             steps: vec![
                 "Craft a link that redirects through the trusted origin to an attacker host"
                     .to_string(),
-                "Capture OAuth codes/tokens or credentials leaked in the redirect flow"
-                    .to_string(),
+                "Capture OAuth codes/tokens or credentials leaked in the redirect flow".to_string(),
                 "Replay the stolen token/credential to take over the account".to_string(),
             ],
             rationale: "An open redirect on a trusted origin, unconstrained by CSP or the \
@@ -140,8 +146,7 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
             name: "Reflected XSS → cross-origin data exfiltration / session theft".to_string(),
             steps: vec![
                 "Deliver the reflected-XSS payload to a victim session".to_string(),
-                "Use the CORS/CSP weakness to read cross-origin responses from script"
-                    .to_string(),
+                "Use the CORS/CSP weakness to read cross-origin responses from script".to_string(),
                 "Exfiltrate session tokens or sensitive data to an attacker endpoint".to_string(),
             ],
             rationale: "Script execution combined with a permissive CORS policy or weak CSP \
@@ -157,8 +162,7 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
         chains.push(AttackChain {
             name: "Cross-origin data theft (worse with credentials)".to_string(),
             steps: vec![
-                "Host an attacker page that issues cross-origin requests to the target"
-                    .to_string(),
+                "Host an attacker page that issues cross-origin requests to the target".to_string(),
                 "Read the responses that the misconfigured CORS policy exposes".to_string(),
                 "Escalate to full account data theft when credentials are reflected".to_string(),
             ],
@@ -166,7 +170,9 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
                  credentials) lets any attacker origin read authenticated responses on \
                  behalf of a logged-in victim."
                 .to_string(),
-            severity: max_severity(findings, &["cors-misconfig"]).as_str().to_string(),
+            severity: max_severity(findings, &["cors-misconfig"])
+                .as_str()
+                .to_string(),
         });
     }
 
@@ -175,8 +181,7 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
         chains.push(AttackChain {
             name: "Header injection → cache poisoning → stored XSS".to_string(),
             steps: vec![
-                "Inject CRLF sequences to split the response and forge headers/body"
-                    .to_string(),
+                "Inject CRLF sequences to split the response and forge headers/body".to_string(),
                 "Poison a shared cache with the attacker-controlled response".to_string(),
                 "Serve stored XSS to every user hitting the poisoned cache entry".to_string(),
             ],
@@ -184,7 +189,9 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
                  poisoned cache then distributes the malicious (XSS) response to other \
                  users."
                 .to_string(),
-            severity: max_severity(findings, &["crlf-injection"]).as_str().to_string(),
+            severity: max_severity(findings, &["crlf-injection"])
+                .as_str()
+                .to_string(),
         });
     }
 
@@ -193,12 +200,10 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
         chains.push(AttackChain {
             name: "Host poisoning → password-reset-link hijack".to_string(),
             steps: vec![
-                "Poison the Host header so generated links point at an attacker domain"
-                    .to_string(),
+                "Poison the Host header so generated links point at an attacker domain".to_string(),
                 "Trigger a password-reset (or similar) email containing the poisoned link"
                     .to_string(),
-                "Capture the reset token when the victim follows the redirected link"
-                    .to_string(),
+                "Capture the reset token when the victim follows the redirected link".to_string(),
             ],
             rationale: "When the application builds absolute links from the Host header and \
                  an open redirect masks the destination, a password-reset token can be \
@@ -216,14 +221,15 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
             name: "SQL injection → auth bypass / data exfiltration".to_string(),
             steps: vec![
                 "Confirm the injection via error-based feedback and map the query".to_string(),
-                "Bypass authentication or enumerate the schema through the injection"
-                    .to_string(),
+                "Bypass authentication or enumerate the schema through the injection".to_string(),
                 "Exfiltrate credentials and sensitive records from the database".to_string(),
             ],
             rationale: "An error-based SQL injection gives direct control over the query, \
                  enabling authentication bypass and bulk extraction of database contents."
                 .to_string(),
-            severity: max_severity(findings, &["error-based-sqli"]).as_str().to_string(),
+            severity: max_severity(findings, &["error-based-sqli"])
+                .as_str()
+                .to_string(),
         });
     }
 

@@ -122,11 +122,18 @@ pub fn launch(
     }
     cmd.env("TZ", &profile.persona.timezone);
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("launching {}: {e}", binary.display()))?;
+    let pid = child.id();
+    // Reap the browser child process on a background thread so exiting a
+    // launched browser never leaves a zombie process in long-lived `camio-app`.
+    std::thread::spawn(move || {
+        // audit-allow: B5 — background child reaper, exit status is intentionally ignored
+        let _ = child.wait();
+    });
     Ok(Launched {
-        pid: child.id(),
+        pid,
         binary: binary.to_path_buf(),
         marionette,
     })

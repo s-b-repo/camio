@@ -239,7 +239,7 @@ impl<S: Read + Write> Conn<S> {
                 }
                 break;
             }
-            if out.len() + size > max {
+            if out.len().checked_add(size).is_none_or(|total| total > max) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "chunked body exceeds limit",
@@ -455,9 +455,67 @@ pub fn origin_form_target(head: &RequestHead) -> String {
     }
 }
 
+/// Reconstruct the raw upgrade handshake bytes to replay to the origin from an
+/// edited [`HttpRequest`], preserving `Upgrade`/`Connection` headers from
+/// `head` (unless already overridden by rules) and dropping proxy-only headers.
+pub fn reconstruct_edited_upgrade_request(head: &RequestHead, request: &HttpRequest) -> Vec<u8> {
+    let target = origin_form_target_from_url(&request.url, head);
+    let mut out = String::with_capacity(256);
+    out.push_str(&request.method);
+    out.push(' ');
+    out.push_str(&target);
+    out.push_str(" HTTP/1.1\r\n");
+    for h in request.headers.iter() {
+        if h.name.eq_ignore_ascii_case("proxy-connection")
+            || h.name.eq_ignore_ascii_case("proxy-authorization")
+            || h.name.eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
+        out.push_str(&h.name);
+        out.push_str(": ");
+        out.push_str(&h.value);
+        out.push_str("\r\n");
+    }
+    for name in ["connection", "upgrade"] {
+        if request.headers.get(name).is_none() {
+            for h in head
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case(name))
+            {
+                out.push_str(&h.name);
+                out.push_str(": ");
+                out.push_str(&h.value);
+                out.push_str("\r\n");
+            }
+        }
+    }
+    if !request.body.is_empty() {
+        out.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
+    }
+    out.push_str("\r\n");
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(request.body.as_bytes());
+    bytes
+}
+
+fn origin_form_target_from_url(url: &str, head: &RequestHead) -> String {
+    for scheme in ["http://", "https://", "ws://", "wss://"] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            return match rest.find('/') {
+                Some(i) => rest[i..].to_string(),
+                None => "/".to_string(),
+            };
+        }
+    }
+    origin_form_target(head)
+}
+
 /// Reconstruct the raw upgrade handshake bytes to replay to the origin,
 /// preserving the `Upgrade`/`Connection`/`Sec-WebSocket-*` headers (which the
 /// normal forwarding path strips) and dropping only proxy-specific headers.
+#[cfg(test)]
 pub fn reconstruct_upgrade_request(head: &RequestHead, body: &Body) -> Vec<u8> {
     let mut out = String::with_capacity(256);
     out.push_str(&head.method);

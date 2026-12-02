@@ -242,7 +242,8 @@ fn solve_tesseract(image: &[u8], cfg: &OcrConfig) -> Result<OcrResult, OcrError>
     let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stem = format!("camio-captcha-{}-{seq}", std::process::id());
     let in_path = tmpdir.join(format!("{stem}.img"));
-    std::fs::write(&in_path, image).map_err(|e| OcrError::Io(format!("writing temp image: {e}")))?;
+    std::fs::write(&in_path, image)
+        .map_err(|e| OcrError::Io(format!("writing temp image: {e}")))?;
 
     // Clean the temp file no matter how we exit.
     struct Guard(PathBuf);
@@ -280,18 +281,34 @@ fn solve_tesseract(image: &[u8], cfg: &OcrConfig) -> Result<OcrResult, OcrError>
     // enforcement is needed. 64 KiB is orders of magnitude more than any real
     // CAPTCHA answer or error banner.
     const MAX_PIPE_BYTES: u64 = 64 * 1024;
-    let mut stdout = String::new();
-    if let Some(s) = child.stdout.take() {
-        s.take(MAX_PIPE_BYTES)
-            .read_to_string(&mut stdout)
-            .map_err(|e| OcrError::Io(format!("reading tesseract stdout: {e}")))?;
-    }
-    let mut stderr = String::new();
-    if let Some(s) = child.stderr.take() {
-        s.take(MAX_PIPE_BYTES)
-            .read_to_string(&mut stderr)
-            .map_err(|e| OcrError::Io(format!("reading tesseract stderr: {e}")))?;
-    }
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let (stdout_res, stderr_res) = std::thread::scope(|s| {
+        let err_handle = s.spawn(move || -> Result<Vec<u8>, OcrError> {
+            let mut buf = Vec::new();
+            if let Some(pipe) = err_pipe {
+                pipe.take(MAX_PIPE_BYTES)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| OcrError::Io(format!("reading tesseract stderr: {e}")))?;
+            }
+            Ok(buf)
+        });
+        let mut out_buf = Vec::new();
+        let out_res = if let Some(pipe) = out_pipe {
+            pipe.take(MAX_PIPE_BYTES)
+                .read_to_end(&mut out_buf)
+                .map_err(|e| OcrError::Io(format!("reading tesseract stdout: {e}")))
+                .map(|_| out_buf)
+        } else {
+            Ok(out_buf)
+        };
+        let err_res = err_handle
+            .join()
+            .unwrap_or_else(|_| Err(OcrError::Io("tesseract stderr reader panicked".to_string())));
+        (out_res, err_res)
+    });
+    let stdout = String::from_utf8_lossy(&stdout_res?).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_res?).into_owned();
     let status = child
         .wait()
         .map_err(|e| OcrError::Backend(format!("waiting on tesseract: {e}")))?;
@@ -427,7 +444,11 @@ fn decode_png_grayscale(data: &[u8]) -> Result<Gray, OcrError> {
             .checked_add(len)
             .ok_or_else(|| OcrError::BadImage("PNG chunk length overflows".to_string()))?;
         // +4 for the trailing CRC; guard that addition against overflow too.
-        if body_end.checked_add(4).map(|e| e > data.len()).unwrap_or(true) {
+        if body_end
+            .checked_add(4)
+            .map(|e| e > data.len())
+            .unwrap_or(true)
+        {
             return Err(OcrError::BadImage("PNG chunk truncated".to_string()));
         }
         let body = &data[body_start..body_end];
@@ -458,7 +479,9 @@ fn decode_png_grayscale(data: &[u8]) -> Result<Gray, OcrError> {
         return Err(OcrError::BadImage("PNG has no IHDR".to_string()));
     }
     if interlace != 0 {
-        return Err(OcrError::BadImage("interlaced PNG not supported".to_string()));
+        return Err(OcrError::BadImage(
+            "interlaced PNG not supported".to_string(),
+        ));
     }
     if bit_depth != 8 {
         // Palette PNGs are frequently 1/2/4-bit, but supporting sub-byte
@@ -496,13 +519,16 @@ fn decode_png_grayscale(data: &[u8]) -> Result<Gray, OcrError> {
         )));
     }
     if color_type == 3 && palette.is_empty() {
-        return Err(OcrError::BadImage("indexed PNG missing PLTE chunk".to_string()));
+        return Err(OcrError::BadImage(
+            "indexed PNG missing PLTE chunk".to_string(),
+        ));
     }
     let stride = width * channels;
 
-    // Inflate the IDAT zlib stream with a real DEFLATE decoder.
-    let raw = inflate_zlib(&idat)?;
+    // Inflate the IDAT zlib stream with a real DEFLATE decoder, bounded to the
+    // expected uncompressed scanline size so an IDAT bomb cannot OOM.
     let expected = (stride + 1) * height;
+    let raw = inflate_zlib(&idat, expected)?;
     if raw.len() < expected {
         return Err(OcrError::BadImage(format!(
             "PNG decompressed to {} bytes; expected at least {expected}",
@@ -523,9 +549,9 @@ fn decode_png_grayscale(data: &[u8]) -> Result<Gray, OcrError> {
         apply_png_filter(filter, &mut row, &prev_row, channels)?;
         for px in row.chunks_exact(channels) {
             let g = match color_type {
-                0 => px[0],                                  // grayscale
-                4 => over_white(px[0], px[1]),               // gray + alpha
-                2 => luma_rgb(px[0], px[1], px[2]),          // RGB
+                0 => px[0],                         // grayscale
+                4 => over_white(px[0], px[1]),      // gray + alpha
+                2 => luma_rgb(px[0], px[1], px[2]), // RGB
                 6 => {
                     // RGBA: composite over white BEFORE luma, so a dark glyph on
                     // a transparent background reads as dark-on-white instead of
@@ -641,15 +667,21 @@ fn paeth(a: i32, b: i32, c: i32) -> i32 {
 /// checks the decompressed length against the image's expected raw size before
 /// using it, so a zip-bomb IDAT is caught there (and the per-side/pixel caps in
 /// [`decode_png_grayscale`] bound the expected size itself).
-fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, OcrError> {
+fn inflate_zlib(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, OcrError> {
     use std::io::Read as _;
     if data.len() < 2 {
         return Err(OcrError::BadImage("zlib stream too short".to_string()));
     }
     let mut out = Vec::new();
     flate2::read::ZlibDecoder::new(data)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| OcrError::BadImage(format!("inflating PNG IDAT: {e}")))?;
+    if out.len() > max_bytes {
+        return Err(OcrError::BadImage(format!(
+            "PNG IDAT exceeds expected {max_bytes}-byte uncompressed size"
+        )));
+    }
     Ok(out)
 }
 
@@ -846,86 +878,16 @@ fn classify_component(comp: &Component, bin: &[bool], w: usize) -> Option<char> 
     // CAPTCHA fonts that still live on very old admin panels, where tesseract
     // itself might not even be installed.
     const TEMPLATES: &[(char, [[f32; 3]; 3])] = &[
-        (
-            '0',
-            [
-                [0.8, 0.9, 0.8],
-                [0.9, 0.1, 0.9],
-                [0.8, 0.9, 0.8],
-            ],
-        ),
-        (
-            '1',
-            [
-                [0.2, 0.9, 0.2],
-                [0.2, 0.9, 0.2],
-                [0.5, 0.9, 0.5],
-            ],
-        ),
-        (
-            '2',
-            [
-                [0.7, 0.9, 0.7],
-                [0.2, 0.6, 0.8],
-                [0.9, 0.9, 0.5],
-            ],
-        ),
-        (
-            '3',
-            [
-                [0.7, 0.9, 0.7],
-                [0.2, 0.7, 0.8],
-                [0.7, 0.9, 0.7],
-            ],
-        ),
-        (
-            '4',
-            [
-                [0.7, 0.2, 0.7],
-                [0.9, 0.9, 0.9],
-                [0.2, 0.2, 0.9],
-            ],
-        ),
-        (
-            '5',
-            [
-                [0.9, 0.9, 0.5],
-                [0.9, 0.7, 0.2],
-                [0.2, 0.7, 0.9],
-            ],
-        ),
-        (
-            '6',
-            [
-                [0.7, 0.9, 0.5],
-                [0.9, 0.9, 0.3],
-                [0.8, 0.9, 0.8],
-            ],
-        ),
-        (
-            '7',
-            [
-                [0.9, 0.9, 0.9],
-                [0.2, 0.5, 0.9],
-                [0.2, 0.9, 0.3],
-            ],
-        ),
-        (
-            '8',
-            [
-                [0.8, 0.9, 0.8],
-                [0.7, 0.9, 0.7],
-                [0.8, 0.9, 0.8],
-            ],
-        ),
-        (
-            '9',
-            [
-                [0.8, 0.9, 0.8],
-                [0.3, 0.9, 0.9],
-                [0.5, 0.9, 0.7],
-            ],
-        ),
+        ('0', [[0.8, 0.9, 0.8], [0.9, 0.1, 0.9], [0.8, 0.9, 0.8]]),
+        ('1', [[0.2, 0.9, 0.2], [0.2, 0.9, 0.2], [0.5, 0.9, 0.5]]),
+        ('2', [[0.7, 0.9, 0.7], [0.2, 0.6, 0.8], [0.9, 0.9, 0.5]]),
+        ('3', [[0.7, 0.9, 0.7], [0.2, 0.7, 0.8], [0.7, 0.9, 0.7]]),
+        ('4', [[0.7, 0.2, 0.7], [0.9, 0.9, 0.9], [0.2, 0.2, 0.9]]),
+        ('5', [[0.9, 0.9, 0.5], [0.9, 0.7, 0.2], [0.2, 0.7, 0.9]]),
+        ('6', [[0.7, 0.9, 0.5], [0.9, 0.9, 0.3], [0.8, 0.9, 0.8]]),
+        ('7', [[0.9, 0.9, 0.9], [0.2, 0.5, 0.9], [0.2, 0.9, 0.3]]),
+        ('8', [[0.8, 0.9, 0.8], [0.7, 0.9, 0.7], [0.8, 0.9, 0.8]]),
+        ('9', [[0.8, 0.9, 0.8], [0.3, 0.9, 0.9], [0.5, 0.9, 0.7]]),
     ];
     let mut best = (f32::MAX, '?');
     for (ch, tmpl) in TEMPLATES {
@@ -956,13 +918,13 @@ fn classify_component(comp: &Component, bin: &[bool], w: usize) -> Option<char> 
 fn normalize(raw: &str, max_len: usize) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
+        if out.chars().count() >= max_len {
+            break;
+        }
         if ch.is_whitespace() || ch.is_control() {
             continue;
         }
         out.push(ch);
-        if out.chars().count() >= max_len {
-            break;
-        }
     }
     out
 }
@@ -999,7 +961,10 @@ mod tests {
             ImageFormat::from_bytes(b"\x89PNG\r\n\x1a\nxxx"),
             ImageFormat::Png
         );
-        assert_eq!(ImageFormat::from_bytes(b"\xff\xd8\xff..."), ImageFormat::Jpeg);
+        assert_eq!(
+            ImageFormat::from_bytes(b"\xff\xd8\xff..."),
+            ImageFormat::Jpeg
+        );
         assert_eq!(ImageFormat::from_bytes(b"not an image"), ImageFormat::Auto);
     }
 
@@ -1016,7 +981,10 @@ mod tests {
         // Non-whitelisted characters in the result cut the confidence materially.
         let whitelisted = heuristic_confidence("1234", "0123456789");
         let off_alphabet = heuristic_confidence("abc!", "0123456789");
-        assert!(off_alphabet < whitelisted, "{off_alphabet} vs {whitelisted}");
+        assert!(
+            off_alphabet < whitelisted,
+            "{off_alphabet} vs {whitelisted}"
+        );
         // Very long output is also penalized, no matter the whitelist.
         let runaway = heuristic_confidence("a".repeat(30).as_str(), "");
         assert!(runaway <= 45, "{runaway}");
@@ -1106,7 +1074,10 @@ mod tests {
         let comps = find_components(&bin, w, h);
         assert_eq!(comps.len(), 1);
         let out = classify_component(&comps[0], &bin, w);
-        assert!(out.is_some(), "expected a classification for a vertical bar");
+        assert!(
+            out.is_some(),
+            "expected a classification for a vertical bar"
+        );
     }
 
     #[test]
@@ -1133,10 +1104,7 @@ mod tests {
 
     #[test]
     fn errors_display_their_kind() {
-        assert_eq!(
-            OcrError::NoText.to_string(),
-            "OCR produced no text"
-        );
+        assert_eq!(OcrError::NoText.to_string(), "OCR produced no text");
         assert!(OcrError::BadImage("x".into()).to_string().contains("bad"));
         assert!(OcrError::BackendUnavailable("x".into())
             .to_string()
@@ -1179,8 +1147,7 @@ mod tests {
             raw.push(0);
             raw.extend_from_slice(&pixels[y * width..(y + 1) * width]);
         }
-        let mut enc =
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(&raw).unwrap();
         let idat = enc.finish().unwrap();
         chunk(&mut png, b"IDAT", &idat);
@@ -1234,8 +1201,7 @@ mod tests {
         chunk(&mut png, b"IHDR", &ihdr);
         chunk(&mut png, b"PLTE", &[0, 0, 0, 255, 255, 255]);
         let raw = [0u8, 0u8, 1u8]; // filter byte + index 0 + index 1
-        let mut enc =
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(&raw).unwrap();
         let idat = enc.finish().unwrap();
         chunk(&mut png, b"IDAT", &idat);
@@ -1279,8 +1245,7 @@ mod tests {
         chunk(&mut png, b"IHDR", &ihdr);
         // filter byte 0, then RGBA for two pixels: black/opaque, black/transparent.
         let raw = [0u8, 0, 0, 0, 255, 0, 0, 0, 0];
-        let mut enc =
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(&raw).unwrap();
         let idat = enc.finish().unwrap();
         chunk(&mut png, b"IDAT", &idat);

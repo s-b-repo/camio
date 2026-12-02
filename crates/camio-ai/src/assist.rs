@@ -342,11 +342,13 @@ mod tests {
 
     #[test]
     fn payload_mutations_prompt_is_authorized_and_carries_payload() {
-        let (system, user) =
-            payload_mutations_prompt("<script>alert(1)</script>", None);
+        let (system, user) = payload_mutations_prompt("<script>alert(1)</script>", None);
         let lower = system.to_lowercase();
         assert!(lower.contains("authorized"), "system: {system}");
-        assert!(lower.contains("waf") || lower.contains("bypass"), "system: {system}");
+        assert!(
+            lower.contains("waf") || lower.contains("bypass"),
+            "system: {system}"
+        );
         assert!(user.contains("<script>alert(1)</script>"));
     }
 
@@ -408,10 +410,7 @@ mod tests {
         let reply = "```\n`<img src=x>`\n```\n```python\n- second\n~~~";
         // Fence lines (``` , ```python, ~~~) are dropped; the inline-back-ticked
         // first entry is unwrapped, and the bulleted entry is unmarked.
-        assert_eq!(
-            parse_mutation_list(reply),
-            vec!["<img src=x>", "second"]
-        );
+        assert_eq!(parse_mutation_list(reply), vec!["<img src=x>", "second"]);
     }
 
     #[test]

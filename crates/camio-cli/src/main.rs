@@ -638,7 +638,12 @@ fn main() -> Result<()> {
         Command::Sbom(args) => sbom_cmd(args),
         Command::Workbench(args) => workbench::run(args),
         Command::VerifyBundle { file } => workbench::verify_bundle(&file),
-        Command::Backup { dest, db, encrypt, decrypt } => backup_cmd(dest, db, encrypt, decrypt),
+        Command::Backup {
+            dest,
+            db,
+            encrypt,
+            decrypt,
+        } => backup_cmd(dest, db, encrypt, decrypt),
         Command::Mcp { action } => match action {
             McpCmd::Serve(args) => mcp_serve_cmd(args),
         },
@@ -771,8 +776,13 @@ fn capture_cmd(args: CaptureArgs) -> Result<()> {
 
     let addr = format!("127.0.0.1:{}", args.port);
     eprintln!("connecting to the browser's BiDi agent at ws://{addr}/session …");
-    let mut transport = WebSocketBiDiTransport::connect(&addr, &addr, "/session")
-        .with_context(|| format!("connecting to the BiDi agent on {addr} (launch with --remote-debugging-port {}?)", args.port))?;
+    let mut transport =
+        WebSocketBiDiTransport::connect(&addr, &addr, "/session").with_context(|| {
+            format!(
+                "connecting to the BiDi agent on {addr} (launch with --remote-debugging-port {}?)",
+                args.port
+            )
+        })?;
 
     // Standard BiDi start-up: open a session, then subscribe to network events.
     transport
@@ -922,7 +932,10 @@ fn launch_cmd(args: LaunchArgs) -> Result<()> {
 fn best_effort_audit(db: &std::path::Path, entry: &camio_store::NewAudit) {
     let recorded = Store::open(db).and_then(|s| s.record_audit(entry));
     if let Err(e) = recorded {
-        eprintln!("warning: could not write audit log to {}: {e}", db.display());
+        eprintln!(
+            "warning: could not write audit log to {}: {e}",
+            db.display()
+        );
     }
 }
 
@@ -1033,11 +1046,15 @@ fn send_cmd(args: SendArgs) -> Result<()> {
             let mut hops = 0u32;
             if args.follow_redirects {
                 while hops < args.max_redirects {
-                    let Some(resp) = ex.response.as_ref() else { break };
+                    let Some(resp) = ex.response.as_ref() else {
+                        break;
+                    };
                     if !(300..=399).contains(&resp.status) {
                         break;
                     }
-                    let Some(location) = resp.headers.get("Location") else { break };
+                    let Some(location) = resp.headers.get("Location") else {
+                        break;
+                    };
                     let status = resp.status;
                     let Some(next_url) = resolve_url(&ex.request.url, location) else {
                         eprintln!("redirect: could not resolve Location `{location}`; stopping");
@@ -1062,8 +1079,7 @@ fn send_cmd(args: SendArgs) -> Result<()> {
                     // Content-Type, and auth/session context was lost on same-host
                     // hops.
                     let cross_host = next.host() != ex.request.host();
-                    next.headers =
-                        forward_redirect_headers(&ex.request, cross_host, keeps_body);
+                    next.headers = forward_redirect_headers(&ex.request, cross_host, keeps_body);
                     let hop_decision =
                         scope.decide(&HttpExchange::new(next.clone(), Source::Replay));
                     if !hop_decision.is_sendable() {
@@ -1114,8 +1130,8 @@ fn forward_redirect_headers(
     let mut out = camio_core::HeaderList::new();
     for h in from.headers.iter() {
         let name = h.name.as_str();
-        let is_cred = name.eq_ignore_ascii_case("authorization")
-            || name.eq_ignore_ascii_case("cookie");
+        let is_cred =
+            name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie");
         let is_content = name.eq_ignore_ascii_case("content-type")
             || name.eq_ignore_ascii_case("content-length")
             || name.eq_ignore_ascii_case("content-encoding")
@@ -1463,7 +1479,10 @@ fn jwt_cmd(args: JwtArgs) -> Result<()> {
             println!("  (no weaknesses found)");
         }
         for issue in &a.issues {
-            println!("  [{:?}] {} — {}", issue.severity, issue.title, issue.detail);
+            println!(
+                "  [{:?}] {} — {}",
+                issue.severity, issue.title, issue.detail
+            );
         }
     } else {
         println!(
@@ -1541,8 +1560,8 @@ fn captcha_cmd(cmd: CaptchaCmd) -> Result<()> {
             alphabet,
             backend,
         } => {
-            let bytes = std::fs::read(&image)
-                .with_context(|| format!("reading {}", image.display()))?;
+            let bytes =
+                std::fs::read(&image).with_context(|| format!("reading {}", image.display()))?;
             let mut cfg = match alphabet {
                 OcrAlphabet::Digits => camio_ai::OcrConfig::digits(),
                 OcrAlphabet::Alphanum => camio_ai::OcrConfig::alphanum(),
@@ -1706,7 +1725,6 @@ fn useragent_cmd(args: UseragentArgs) -> Result<()> {
     }
     Ok(())
 }
-
 
 #[derive(Parser)]
 struct CompareArgs {
@@ -1923,9 +1941,14 @@ fn retest_cmd(args: RetestArgs) -> Result<()> {
         .list_findings()?
         .into_iter()
         .find(|f| f.id.0 == args.finding_id)
-        .ok_or_else(|| anyhow::anyhow!("no finding #{} in {}", args.finding_id, args.db.display()))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("no finding #{} in {}", args.finding_id, args.db.display())
+        })?;
     let origin_id = *finding.evidence.first().ok_or_else(|| {
-        anyhow::anyhow!("finding #{} has no evidence exchange to replay", args.finding_id)
+        anyhow::anyhow!(
+            "finding #{} has no evidence exchange to replay",
+            args.finding_id
+        )
     })?;
     let origin = store
         .get(origin_id)?
@@ -2015,7 +2038,10 @@ fn retest_cmd(args: RetestArgs) -> Result<()> {
 
     let label = finding.rule.as_deref().unwrap_or(&finding.title);
     if still_present {
-        println!("finding #{} ({label}) is STILL PRESENT on retest.", args.finding_id);
+        println!(
+            "finding #{} ({label}) is STILL PRESENT on retest.",
+            args.finding_id
+        );
     } else {
         println!(
             "finding #{} ({label}) was NOT reproduced — it appears fixed (verify manually).",
@@ -2029,9 +2055,11 @@ fn retest_cmd(args: RetestArgs) -> Result<()> {
         } else {
             camio_store::FindingStatus::Fixed
         };
-        store
-            .borrow_mut()
-            .set_finding_status(FindingId(args.finding_id), status, Some("set by retest"))?;
+        store.borrow_mut().set_finding_status(
+            FindingId(args.finding_id),
+            status,
+            Some("set by retest"),
+        )?;
         println!("  status → {}", status.as_str());
     }
 
@@ -2041,7 +2069,11 @@ fn retest_cmd(args: RetestArgs) -> Result<()> {
             .detail(format!(
                 "finding #{} {}",
                 args.finding_id,
-                if still_present { "still-present" } else { "not-reproduced" }
+                if still_present {
+                    "still-present"
+                } else {
+                    "not-reproduced"
+                }
             )),
     ) {
         eprintln!("warning: could not write audit log: {e}");
@@ -2281,10 +2313,9 @@ fn attack_surface_cmd(args: AttackSurfaceArgs) -> Result<()> {
     let q =
         Query::compile(args.query.as_deref().unwrap_or("")).map_err(|e| anyhow::anyhow!("{e}"))?;
     let exchanges = store.query_with_bodies(&q, 1)?;
-    let ex = exchanges
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no stored exchange matched (capture traffic first, or widen the query)"))?;
+    let ex = exchanges.into_iter().next().ok_or_else(|| {
+        anyhow!("no stored exchange matched (capture traffic first, or widen the query)")
+    })?;
     let s = camio_scan::analyze_attack_surface(&ex);
     if args.json {
         // Render via a plain serializable view (AttackSurface isn't Serialize;
@@ -2319,7 +2350,11 @@ fn attack_surface_cmd(args: AttackSurfaceArgs) -> Result<()> {
     } else {
         println!();
         for t in &s.technologies {
-            let ver = t.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
+            let ver = t
+                .version
+                .as_deref()
+                .map(|v| format!(" {v}"))
+                .unwrap_or_default();
             let cat = t.categories.first().cloned().unwrap_or_default();
             let imp = if t.implied { " [implied]" } else { "" };
             println!("  - {}{ver} ({cat}){imp}", t.name);
@@ -2331,9 +2366,16 @@ fn attack_surface_cmd(args: AttackSurfaceArgs) -> Result<()> {
     if let Some(service) = &s.takeover {
         println!("takeover candidate: {service}");
     }
-    println!("payload categories: {}", s.suggested_payload_categories.join(", "));
+    println!(
+        "payload categories: {}",
+        s.suggested_payload_categories.join(", ")
+    );
     if !s.suggested_encodings.is_empty() {
-        let encs: Vec<String> = s.suggested_encodings.iter().map(|e| format!("{e:?}")).collect();
+        let encs: Vec<String> = s
+            .suggested_encodings
+            .iter()
+            .map(|e| format!("{e:?}"))
+            .collect();
         println!("evasion encodings: {}", encs.join(", "));
     }
     if let Some(rule) = &s.suggested_scope_rule {
@@ -2977,8 +3019,9 @@ fn payloads_cmd(args: PayloadsArgs) -> Result<()> {
                 serde_json::json!({ "builtin": builtin, "database": database })
             }
             Some(name) => {
-                let set = resolve_pack(name, &db)
-                    .ok_or_else(|| anyhow::anyhow!("unknown pack `{name}` (see `camio payloads`)"))?;
+                let set = resolve_pack(name, &db).ok_or_else(|| {
+                    anyhow::anyhow!("unknown pack `{name}` (see `camio payloads`)")
+                })?;
                 serde_json::json!({
                     "pack": name,
                     "count": set.payloads.len(),
@@ -3243,7 +3286,8 @@ fn encode_cmd(args: EncodeArgs) -> Result<()> {
 
     // Sequential encoding chain (WAF evasion): compose encodings left-to-right.
     if let Some(spec) = &args.chain {
-        let chain = camio_automate::parse_encoding_chain(spec).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let chain =
+            camio_automate::parse_encoding_chain(spec).map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut chained = camio_automate::chain_payload_set(&set, &chain);
         if chained.len() > args.limit {
             chained.truncate(args.limit);
@@ -3252,11 +3296,20 @@ fn encode_cmd(args: EncodeArgs) -> Result<()> {
         match &args.out {
             Some(path) => {
                 let body = chained.join("\n") + "\n";
-                std::fs::write(path, body).with_context(|| format!("writing {}", path.display()))?;
-                eprintln!("wrote {} chained payload(s) [{label}] to {}", chained.len(), path.display());
+                std::fs::write(path, body)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                eprintln!(
+                    "wrote {} chained payload(s) [{label}] to {}",
+                    chained.len(),
+                    path.display()
+                );
             }
             None => {
-                eprintln!("encode chain `{}`: {} payload(s), chain=[{label}]", set.name, chained.len());
+                eprintln!(
+                    "encode chain `{}`: {} payload(s), chain=[{label}]",
+                    set.name,
+                    chained.len()
+                );
                 for p in &chained {
                     println!("{p}");
                 }
@@ -4010,7 +4063,6 @@ fn integrations_cmd() -> Result<()> {
 #[derive(Parser)]
 struct ProbeArgs {
     /// Target URLs to probe (explicit project targets, one or more).
-    #[arg(required_unless_present = "import")]
     targets: Vec<String>,
     /// Import an existing httpx JSONL export instead of running the tool
     /// (import-only path for hosts where execution is unavailable, plan §6).
@@ -4148,7 +4200,7 @@ fn probe_cmd(args: ProbeArgs) -> Result<()> {
     };
     let mut denied = Vec::new();
     let mut unconfirmed = Vec::new();
-    for target in &args.targets {
+    for target in &targets {
         let ex = HttpExchange::new(HttpRequest::get(target), Source::Crawler);
         let decision = scope.decide(&ex);
         match policy.gate_action_with(ActionClass::Active, &scope, decision, args.confirm) {
@@ -4173,7 +4225,7 @@ fn probe_cmd(args: ProbeArgs) -> Result<()> {
         println!(
             "\nWould probe {} target(s) with httpx. Re-run with --confirm and an explicit \
              --scope-include rule (authorized targets only).",
-            args.targets.len()
+            targets.len()
         );
         return Ok(());
     }
@@ -4190,12 +4242,12 @@ fn probe_cmd(args: ProbeArgs) -> Result<()> {
     };
     eprintln!(
         "probing {} target(s) with httpx (rate {:?}, concurrency {:?}, timeout {}s)…",
-        args.targets.len(),
+        targets.len(),
         opts.rate_limit,
         opts.concurrency,
         opts.timeout_secs.unwrap_or(10)
     );
-    let raw = match camio_integrations::run_httpx_raw(&args.targets, &opts, || false) {
+    let raw = match camio_integrations::run_httpx_raw(&targets, &opts, || false) {
         Ok(r) => r,
         Err(camio_integrations::IntegrationError::NotInstalled(t)) => {
             bail!(
@@ -4318,7 +4370,10 @@ fn audit_cmd(args: AuditArgs) -> Result<()> {
     let store = Store::open(&args.db).with_context(|| format!("opening {}", args.db.display()))?;
     if let Some(max) = args.prune_to {
         let removed = store.prune_audit_log(max, i64::MAX)?;
-        println!("pruned {removed} audit entr{} (kept newest {max})", if removed == 1 { "y" } else { "ies" });
+        println!(
+            "pruned {removed} audit entr{} (kept newest {max})",
+            if removed == 1 { "y" } else { "ies" }
+        );
     }
     let rows = match &args.class {
         Some(class) => store.audit_log_by_class(&class.to_uppercase(), args.limit)?,
@@ -4347,7 +4402,11 @@ fn audit_cmd(args: AuditArgs) -> Result<()> {
         println!("no audit entries in {}", args.db.display());
         return Ok(());
     }
-    println!("Audit log in {} ({} total):", args.db.display(), store.audit_log_count()?);
+    println!(
+        "Audit log in {} ({} total):",
+        args.db.display(),
+        store.audit_log_count()?
+    );
     for r in &rows {
         let target = r.target.as_deref().unwrap_or("-");
         let detail = r.detail.as_deref().unwrap_or("");
@@ -4408,9 +4467,9 @@ fn parse_item_kind(s: &str) -> Result<camio_store::ItemKind> {
 }
 
 fn resolve_collection(store: &Store, name: &str) -> Result<i64> {
-    store
-        .collection_id(name)?
-        .ok_or_else(|| anyhow::anyhow!("no collection named `{name}` (create it with `collection new`)"))
+    store.collection_id(name)?.ok_or_else(|| {
+        anyhow::anyhow!("no collection named `{name}` (create it with `collection new`)")
+    })
 }
 
 /// Manage collections (F18): named groups spanning exchanges/findings/tasks.
@@ -4453,8 +4512,15 @@ fn collection_cmd(action: CollectionCmd) -> Result<()> {
                 return Ok(());
             }
             for c in &cols {
-                let note = c.note.as_deref().map(|n| format!(" — {n}")).unwrap_or_default();
-                println!("  #{:<4} {:<24} {} item(s){note}", c.id, c.name, c.item_count);
+                let note = c
+                    .note
+                    .as_deref()
+                    .map(|n| format!(" — {n}"))
+                    .unwrap_or_default();
+                println!(
+                    "  #{:<4} {:<24} {} item(s){note}",
+                    c.id, c.name, c.item_count
+                );
             }
         }
         CollectionCmd::Show { name, db } => {
@@ -4505,7 +4571,10 @@ fn sbom_cmd(args: SbomArgs) -> Result<()> {
         Some(path) => {
             std::fs::write(path, &json)
                 .with_context(|| format!("writing SBOM to {}", path.display()))?;
-            eprintln!("wrote CycloneDX SBOM ({n} components) to {}", path.display());
+            eprintln!(
+                "wrote CycloneDX SBOM ({n} components) to {}",
+                path.display()
+            );
         }
         None => println!("{json}"),
     }
@@ -4551,7 +4620,11 @@ enum BaselineCmd {
 /// Manage response baselines and diff against them (F09 compare-to-baseline).
 fn baseline_cmd(action: BaselineCmd) -> Result<()> {
     match action {
-        BaselineCmd::Set { name, exchange_id, db } => {
+        BaselineCmd::Set {
+            name,
+            exchange_id,
+            db,
+        } => {
             let store = open_store(&db)?;
             let eid = camio_core::ExchangeId(exchange_id);
             if store.get(eid)?.is_none() {
@@ -4571,7 +4644,13 @@ fn baseline_cmd(action: BaselineCmd) -> Result<()> {
                 println!("  {:<24} → exchange #{}", name, id.0);
             }
         }
-        BaselineCmd::Diff { name, exchange_id, request, context, db } => {
+        BaselineCmd::Diff {
+            name,
+            exchange_id,
+            request,
+            context,
+            db,
+        } => {
             let store = open_store(&db)?;
             let base_id = store
                 .baseline(&name)?
@@ -4637,11 +4716,11 @@ fn backup_cmd(dest: PathBuf, db: PathBuf, encrypt: bool, decrypt: Option<PathBuf
             bail!("{} already exists", dest.display());
         }
         let pass = backup_passphrase()?;
-        let data = std::fs::read(&enc_path)
-            .with_context(|| format!("reading {}", enc_path.display()))?;
-        let plain = camio_core::secretbox::open(&data, &pass).map_err(|e| anyhow::anyhow!("{e}"))?;
-        std::fs::write(&dest, &plain)
-            .with_context(|| format!("writing {}", dest.display()))?;
+        let data =
+            std::fs::read(&enc_path).with_context(|| format!("reading {}", enc_path.display()))?;
+        let plain =
+            camio_core::secretbox::open(&data, &pass).map_err(|e| anyhow::anyhow!("{e}"))?;
+        std::fs::write(&dest, &plain).with_context(|| format!("writing {}", dest.display()))?;
         println!("decrypted {} → {}", enc_path.display(), dest.display());
         return Ok(());
     }
@@ -5029,7 +5108,10 @@ fn autopilot_cmd(args: AutopilotArgs) -> Result<()> {
     // Optional throttle across the whole sweep (F11 politeness/rate control).
     let limiter = camio_core::RateLimiter::new(None, args.rate.filter(|r| *r > 0.0));
     if limiter.is_limited() {
-        eprintln!("rate limit: ≤{} request(s)/second", args.rate.unwrap_or(0.0));
+        eprintln!(
+            "rate limit: ≤{} request(s)/second",
+            args.rate.unwrap_or(0.0)
+        );
     }
 
     // The one place scope is re-enforced on every probe (plan §16).
@@ -5063,15 +5145,15 @@ fn autopilot_cmd(args: AutopilotArgs) -> Result<()> {
 
     // 1. Baseline send → attack-surface synthesis (tech/WAF/takeover → payloads).
     let baseline_ex = send(base.clone());
-    let surface = baseline_ex
-        .as_ref()
-        .map(camio_scan::analyze_attack_surface);
+    let surface = baseline_ex.as_ref().map(camio_scan::analyze_attack_surface);
 
     // 2. Active sweep: every default check (incl. the read-only method audit),
     //    plus the opt-in write-method probes when --aggressive.
     let mut findings = camio_active::run_active(&base, &send);
     if args.aggressive {
-        findings.extend(camio_active::HttpMethodAudit::with_write_methods().run_write_probes(&base, &send));
+        findings.extend(
+            camio_active::HttpMethodAudit::with_write_methods().run_write_probes(&base, &send),
+        );
     }
 
     // 2b. Optional crawl: discover more pages (same-origin, scope-gated) and run
@@ -5182,7 +5264,10 @@ fn autopilot_cmd(args: AutopilotArgs) -> Result<()> {
         let collector = camio_oast::Collector::new(base_auth.clone());
         let handle = camio_oast::OastServer::new(collector.clone())
             .on_interaction(|i| {
-                eprintln!("  OAST callback: {} {} from {}", i.method, i.target, i.source);
+                eprintln!(
+                    "  OAST callback: {} {} from {}",
+                    i.method, i.target, i.source
+                );
             })
             .spawn(listener)
             .context("starting OAST collector")?;
@@ -5314,8 +5399,11 @@ fn autopilot_cmd(args: AutopilotArgs) -> Result<()> {
                 }
             }
             if !s.suggested_encodings.is_empty() {
-                let encs: Vec<String> =
-                    s.suggested_encodings.iter().map(|e| format!("{e:?}")).collect();
+                let encs: Vec<String> = s
+                    .suggested_encodings
+                    .iter()
+                    .map(|e| format!("{e:?}"))
+                    .collect();
                 println!("evasion encodings (WAF present): {}", encs.join(", "));
             }
         }
@@ -5487,7 +5575,10 @@ fn dast_cmd(args: DastArgs) -> Result<()> {
                 args.method,
                 args.url,
                 threshold
-                    .map(|t| format!(" and exit {DAST_EXIT_FINDINGS} if any finding is ≥ {}", t.as_str()))
+                    .map(|t| format!(
+                        " and exit {DAST_EXIT_FINDINGS} if any finding is ≥ {}",
+                        t.as_str()
+                    ))
                     .unwrap_or_default()
             );
             return Ok(());
@@ -5495,7 +5586,22 @@ fn dast_cmd(args: DastArgs) -> Result<()> {
         PolicyOutcome::Allow => {}
     }
 
-    let eng = matched_engine(&profile).context("building matched request engine")?;
+    let exit_code = dast_execute(args, &profile, &scope, &base, decision, threshold)?;
+    if exit_code != DAST_EXIT_CLEAN {
+        std::process::exit(exit_code);
+    }
+    Ok(())
+}
+
+fn dast_execute(
+    args: DastArgs,
+    profile: &camio_core::FingerprintProfile,
+    scope: &Scope,
+    base: &HttpRequest,
+    decision: ScopeDecision,
+    threshold: Option<Severity>,
+) -> Result<i32> {
+    let eng = matched_engine(profile).context("building matched request engine")?;
     let store = RefCell::new(
         Store::open(&args.db).with_context(|| format!("opening {}", args.db.display()))?,
     );
@@ -5526,7 +5632,7 @@ fn dast_cmd(args: DastArgs) -> Result<()> {
 
     // Baseline → active sweep → passive scan of the baseline response.
     let baseline_ex = send(base.clone());
-    let mut findings = camio_active::run_active(&base, &send);
+    let mut findings = camio_active::run_active(base, &send);
     if let Some(ex) = &baseline_ex {
         findings.extend(camio_scan::scan_exchange(ex));
     }
@@ -5538,7 +5644,21 @@ fn dast_cmd(args: DastArgs) -> Result<()> {
         }
     }
 
-    let over = threshold.map(|t| dast_gate_count(&findings, t)).unwrap_or(0);
+    let exchanges_sent = *sent.borrow();
+    let passive_ran = if baseline_ex.is_some() {
+        camio_scan::default_checks().len()
+    } else {
+        0
+    };
+    let active_ran = if exchanges_sent > 0 {
+        camio_active::default_active_checks().len()
+    } else {
+        0
+    };
+    let over = threshold
+        .map(|t| dast_gate_count(&findings, t))
+        .unwrap_or(0);
+    let passed = exchanges_sent > 0 && over == 0;
     let run = DastRun {
         tool: "camio",
         version: env!("CARGO_PKG_VERSION"),
@@ -5546,14 +5666,14 @@ fn dast_cmd(args: DastArgs) -> Result<()> {
         scope_decision: decision.as_str().to_string(),
         engine: eng.label().to_string(),
         fingerprint_matched: eng.is_fingerprint_matched(),
-        checks_run: camio_active::default_active_checks().len() + camio_scan::default_checks().len(),
-        exchanges_sent: *sent.borrow(),
+        checks_run: active_ran + passive_ran,
+        exchanges_sent,
         total_findings: findings.len(),
         severity_breakdown: dast_severity_breakdown(&findings),
         gate: DastGate {
             threshold: threshold.map(|t| t.as_str().to_string()),
             over_threshold: over,
-            passed: over == 0,
+            passed,
         },
     };
     // Durable audit (plan §F02): the DAST sweep ran. One row summarizes it
@@ -5584,11 +5704,14 @@ fn dast_cmd(args: DastArgs) -> Result<()> {
     // Stable, documented exit code so CI can gate without parsing stdout.
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
-    std::process::exit(if over > 0 {
+    if exchanges_sent == 0 {
+        bail!("no probes reached {} (all sends failed)", args.url);
+    }
+    Ok(if over > 0 {
         DAST_EXIT_FINDINGS
     } else {
         DAST_EXIT_CLEAN
-    });
+    })
 }
 
 // ===========================================================================
@@ -5688,7 +5811,11 @@ fn workflow_cmd(args: WorkflowCmdArgs) -> Result<()> {
         )
     });
     if args.check || (has_network && !args.confirm) {
-        println!("workflow `{}` — {} step(s), valid.", doc.name, doc.steps.len());
+        println!(
+            "workflow `{}` — {} step(s), valid.",
+            doc.name,
+            doc.steps.len()
+        );
         for step in &doc.steps {
             println!("  - {:<12} {}", step.action.kind(), step.id);
         }
@@ -5734,9 +5861,14 @@ fn workflow_cmd(args: WorkflowCmdArgs) -> Result<()> {
         }
     };
 
-    let mut outputs: std::collections::HashMap<String, StepOutput> = std::collections::HashMap::new();
+    let mut outputs: std::collections::HashMap<String, StepOutput> =
+        std::collections::HashMap::new();
     let mut findings: Vec<Finding> = Vec::new();
-    println!("running workflow `{}` ({} steps)…", doc.name, doc.steps.len());
+    println!(
+        "running workflow `{}` ({} steps)…",
+        doc.name,
+        doc.steps.len()
+    );
     for step in &doc.steps {
         let line = match &step.action {
             WorkflowAction::Request {
@@ -5750,9 +5882,18 @@ fn workflow_cmd(args: WorkflowCmdArgs) -> Result<()> {
                     Some(ex) => {
                         let status = ex.response.as_ref().map(|r| r.status);
                         outputs.insert(step.id.clone(), StepOutput::Exchange(Box::new(ex)));
-                        format!("request  `{}` → {}", step.id, status.map(|s| s.to_string()).unwrap_or_else(|| "no response".into()))
+                        format!(
+                            "request  `{}` → {}",
+                            step.id,
+                            status
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "no response".into())
+                        )
                     }
-                    None => format!("request  `{}` → skipped (out of scope or send failed)", step.id),
+                    None => format!(
+                        "request  `{}` → skipped (out of scope or send failed)",
+                        step.id
+                    ),
                 }
             }
             WorkflowAction::PassiveScan { on } => match outputs.get(on) {
@@ -6170,6 +6311,15 @@ fn save_key(dir: &std::path::Path, session_id: &str, key_bytes: &[u8; 32]) -> Re
 }
 
 fn load_key(dir: &std::path::Path, session_id: &str) -> Result<camio_core::SessionKey> {
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        bail!("invalid session_id `{session_id}` (must be [A-Za-z0-9_-]+)");
+    }
     let path = dir.join(format!("{session_id}.key"));
     let text = std::fs::read_to_string(&path).with_context(|| {
         format!(
@@ -6503,8 +6653,7 @@ mod tests {
         ];
         let b = dast_severity_breakdown(&fs);
         // Critical first, then low, then info; no medium/high buckets.
-        let pairs: Vec<(&str, usize)> =
-            b.iter().map(|c| (c.severity.as_str(), c.count)).collect();
+        let pairs: Vec<(&str, usize)> = b.iter().map(|c| (c.severity.as_str(), c.count)).collect();
         assert_eq!(
             pairs,
             vec![("critical", 1), ("low", 2), ("info", 1)],
@@ -6539,7 +6688,8 @@ mod tests {
         req.headers.push("Authorization", "Bearer secret");
         req.headers.push("Cookie", "sid=abc");
         req.headers.push("Host", "host.test");
-        let out = forward_redirect_headers(&req, /*cross_host=*/ false, /*keeps_body=*/ true);
+        let out =
+            forward_redirect_headers(&req, /*cross_host=*/ false, /*keeps_body=*/ true);
         assert_eq!(out.get("Content-Type"), Some("application/json"));
         assert_eq!(out.get("Authorization"), Some("Bearer secret"));
         assert_eq!(out.get("Cookie"), Some("sid=abc"));
@@ -6553,7 +6703,8 @@ mod tests {
         req.headers.push("Authorization", "Bearer secret");
         req.headers.push("Cookie", "sid=abc");
         req.headers.push("Accept", "text/html");
-        let out = forward_redirect_headers(&req, /*cross_host=*/ true, /*keeps_body=*/ true);
+        let out =
+            forward_redirect_headers(&req, /*cross_host=*/ true, /*keeps_body=*/ true);
         // No credential leak to another origin...
         assert_eq!(out.get("Authorization"), None);
         assert_eq!(out.get("Cookie"), None);
@@ -6568,7 +6719,8 @@ mod tests {
         req.headers.push("Content-Type", "application/json");
         req.headers.push("Content-Length", "42");
         req.headers.push("Accept", "application/json");
-        let out = forward_redirect_headers(&req, /*cross_host=*/ false, /*keeps_body=*/ false);
+        let out =
+            forward_redirect_headers(&req, /*cross_host=*/ false, /*keeps_body=*/ false);
         assert_eq!(out.get("Content-Type"), None);
         assert_eq!(out.get("Content-Length"), None);
         assert_eq!(out.get("Accept"), Some("application/json"));

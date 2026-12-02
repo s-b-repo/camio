@@ -40,18 +40,36 @@ pub fn parse(url: Option<&str>) -> Option<Upstream> {
     }
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split('/').next().unwrap_or(rest);
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(default_port(scheme))),
-        None => (authority.to_string(), default_port(scheme)),
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let h = &rest[..end];
+        let after = &rest[end + 1..];
+        let p = if after.is_empty() {
+            default_port(scheme)
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            port_str.parse().ok()?
+        };
+        (h.to_string(), p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            // Unbracketed IPv6 literal without a port.
+            (authority.to_string(), default_port(scheme))
+        } else {
+            (h.to_string(), p.parse().ok()?)
+        }
+    } else {
+        (authority.to_string(), default_port(scheme))
     };
     if host.is_empty() {
         return None;
     }
     match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" => Some(Upstream::Http { host, port }),
+        "http" => Some(Upstream::Http { host, port }),
         "socks5" | "socks5h" | "socks" => Some(Upstream::Socks5 { host, port }),
-        // An unknown scheme must not silently become a direct connection.
-        _ => Some(Upstream::Socks5 { host, port }),
+        // Refuse TLS or unknown schemes rather than silently downgrading `https://`
+        // to plaintext TCP or guessing a protocol.
+        _ => None,
     }
 }
 
@@ -212,6 +230,26 @@ mod tests {
         );
         assert!(parse(None).is_none());
         assert!(parse(Some("   ")).is_none());
+    }
+
+    #[test]
+    fn parses_ipv6_and_refuses_unsupported_schemes() {
+        assert_eq!(
+            parse(Some("http://[::1]:8080")).unwrap(),
+            Upstream::Http {
+                host: "::1".into(),
+                port: 8080
+            }
+        );
+        assert_eq!(
+            parse(Some("socks5://[::1]")).unwrap(),
+            Upstream::Socks5 {
+                host: "::1".into(),
+                port: 1080
+            }
+        );
+        assert!(parse(Some("https://proxy.test:443")).is_none());
+        assert!(parse(Some("ftp://proxy.test:21")).is_none());
     }
 
     /// A local "HTTP proxy" that answers CONNECT with a fixed status line.

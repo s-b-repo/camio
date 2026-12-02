@@ -31,9 +31,7 @@ pub fn run_oast_ssrf(
     collector: &Collector,
     settle: Duration,
 ) -> Vec<Finding> {
-    let mut out = Vec::new();
-    // One settle window for the whole run, set on the first successful send.
-    let mut deadline: Option<std::time::Instant> = None;
+    let mut sent = Vec::new();
     for (kind, name) in dedup_params(discovered_params(base)) {
         // Without a token there is nothing to correlate, so stop the run rather
         // than probing with a guessable one.
@@ -50,17 +48,18 @@ pub fn run_oast_ssrf(
         let Some(exchange) = send(probe) else {
             continue; // refused / out of budget / transport error
         };
+        sent.push((name, token, before, exchange.id));
+    }
 
-        if !settle.is_zero() {
-            // One global deadline instead of a per-probe sleep: waiting
-            // `settle` after *each* send is N× settle of uninterruptible
-            // blocking, so the whole run waits at most once.
-            let until = *deadline.get_or_insert_with(|| std::time::Instant::now() + settle);
-            let now = std::time::Instant::now();
-            if now < until {
-                std::thread::sleep(until - now);
-            }
-        }
+    if !sent.is_empty() && !settle.is_zero() {
+        // Wait once after all probes have been dispatched so every parameter
+        // gets the full settle window for asynchronous callbacks without
+        // multiplying total wait time by N.
+        std::thread::sleep(settle);
+    }
+
+    let mut out = Vec::new();
+    for (name, token, before, exchange_id) in sent {
         let hits = collector.for_token(&token).len();
         if hits > before {
             out.push(finding(
@@ -74,7 +73,7 @@ pub fn run_oast_ssrf(
                      server-side request forgery. Re-plant the token to reproduce.",
                     hits - before
                 ),
-                exchange.id,
+                exchange_id,
             ));
         }
     }

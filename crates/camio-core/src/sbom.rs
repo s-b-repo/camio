@@ -199,6 +199,8 @@ checksum = "deadbeef"
         assert!(pkgs.len() > 100, "parsed only {} packages", pkgs.len());
         assert!(pkgs.iter().any(|p| p.name == "camio-cli"));
         // Every parsed package has a non-empty name and version.
-        assert!(pkgs.iter().all(|p| !p.name.is_empty() && !p.version.is_empty()));
+        assert!(pkgs
+            .iter()
+            .all(|p| !p.name.is_empty() && !p.version.is_empty()));
     }
 }

@@ -27,9 +27,12 @@ const METHODS: &[&str] = &[
 /// exchanges. `base_override`, when given, replaces the spec's server/host as the
 /// origin every request is built against (useful when the spec omits it or lists
 /// a relative/placeholder URL).
-pub fn import_openapi(json: &str, base_override: Option<&str>) -> Result<ImportResult, ImportError> {
-    let spec: Value =
-        serde_json::from_str(json).map_err(|e| ImportError::Parse(format!("not valid JSON: {e}")))?;
+pub fn import_openapi(
+    json: &str,
+    base_override: Option<&str>,
+) -> Result<ImportResult, ImportError> {
+    let spec: Value = serde_json::from_str(json)
+        .map_err(|e| ImportError::Parse(format!("not valid JSON: {e}")))?;
 
     let mut warnings = Vec::new();
     let base = match base_override {
@@ -345,8 +348,16 @@ fn percent_encode(s: &str) -> String {
             }
             _ => {
                 out.push('%');
-                out.push(char::from_digit((b >> 4) as u32, 16).unwrap_or('0').to_ascii_uppercase());
-                out.push(char::from_digit((b & 0xf) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+                out.push(
+                    char::from_digit((b >> 4) as u32, 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
+                out.push(
+                    char::from_digit((b & 0xf) as u32, 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
             }
         }
     }
@@ -433,8 +444,7 @@ mod tests {
         }"##;
         let result = import_openapi(spec, None).unwrap();
         let post = &result.exchanges[0];
-        let body: serde_json::Value =
-            serde_json::from_str(&post.request.body.as_text()).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&post.request.body.as_text()).unwrap();
         // The referenced schema's fields are materialized...
         assert_eq!(body["label"], "string");
         // ...and the self-reference terminates (an object, not an infinite loop).

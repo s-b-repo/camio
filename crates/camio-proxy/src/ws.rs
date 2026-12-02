@@ -25,6 +25,8 @@ pub struct Frame {
     pub payload: Vec<u8>,
     /// Whether this frame carries the FIN bit.
     pub fin: bool,
+    /// Preserved RSV1..RSV3 bits (`first_byte & 0x70`).
+    pub rsv: u8,
 }
 
 impl Frame {
@@ -46,12 +48,20 @@ impl Frame {
 
     /// Whether this frame's payload may be edited as text.
     pub fn is_editable(&self) -> bool {
-        matches!(self.opcode, 0x1 | 0x0) && self.payload.len() <= MAX_EDITABLE_PAYLOAD
+        matches!(self.opcode, 0x1 | 0x0)
+            && self.rsv == 0
+            && self.payload.len() <= MAX_EDITABLE_PAYLOAD
     }
 
     /// Re-frame the payload for the wire (server-side frames are unmasked).
     pub fn encode(&self) -> Vec<u8> {
-        encode_frame(self.opcode, &self.payload, !self.from_server)
+        encode_frame_with_flags(
+            self.fin,
+            self.rsv,
+            self.opcode,
+            &self.payload,
+            !self.from_server,
+        )
     }
 }
 
@@ -82,26 +92,56 @@ pub fn incomplete_frame_len(bytes: &[u8]) -> Option<usize> {
     }
     let mut need = 2usize;
     let payload_len = match len7 {
-        126 => u16::from_be_bytes(<[u8; 2]>::try_from(bytes.get(2..4)?).ok()?) as usize,
+        126 => {
+            need += 2;
+            let Some(wide) = bytes.get(2..4) else {
+                return Some(need - bytes.len());
+            };
+            u16::from_be_bytes(<[u8; 2]>::try_from(wide).ok()?) as usize
+        }
         127 => {
-            let n = u64::from_be_bytes(<[u8; 8]>::try_from(bytes.get(2..10)?).ok()?);
+            need += 8;
+            let Some(wide) = bytes.get(2..10) else {
+                return Some(need - bytes.len());
+            };
+            let n = u64::from_be_bytes(<[u8; 8]>::try_from(wide).ok()?);
             if n > MAX_EDITABLE_PAYLOAD as u64 {
-                return None; // not decodable: not ours to hold
+                return None; // handled as oversized passthrough
             }
             n as usize
         }
         other => other,
     };
-    need += if len7 == 126 {
-        2
-    } else if len7 == 127 {
-        8
-    } else {
-        0
-    };
     need += if masked { 4 } else { 0 };
     need += payload_len;
     Some(need.saturating_sub(bytes.len()))
+}
+
+/// If `bytes` begins with a valid WebSocket frame header whose declared payload
+/// exceeds [`MAX_EDITABLE_PAYLOAD`], return the total wire byte count of that
+/// frame (`header_len + payload_len`) so the relay can stream it verbatim
+/// without misinterpreting the remaining payload bytes as new frame headers.
+pub fn oversized_frame_wire_len(bytes: &[u8]) -> Option<u64> {
+    let (&b0, &b1) = (bytes.first()?, bytes.get(1)?);
+    let opcode = b0 & 0x0f;
+    let known_opcode = matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xA);
+    if !known_opcode {
+        return None;
+    }
+    let masked = b1 & 0x80 != 0;
+    let len7 = b1 & 0x7f;
+    if len7 != 127 {
+        return None;
+    }
+    let wide = <[u8; 8]>::try_from(bytes.get(2..10)?).ok()?;
+    let payload_len = u64::from_be_bytes(wide);
+    // RFC 6455 §5.2: MSB of 64-bit extended payload length MUST be 0.
+    if payload_len > MAX_EDITABLE_PAYLOAD as u64 && (payload_len >> 63) == 0 {
+        let header_len = 2u64 + 8 + if masked { 4 } else { 0 };
+        payload_len.checked_add(header_len)
+    } else {
+        None
+    }
 }
 
 /// Decode frames out of `bytes`, returning the frames and how many bytes were
@@ -117,6 +157,7 @@ pub fn decode_frames(bytes: &[u8], from_server: bool) -> (Vec<Frame>, usize) {
             break;
         };
         let fin = first & 0x80 != 0;
+        let rsv = first & 0x70;
         let opcode = first & 0x0f;
         let masked = second & 0x80 != 0;
         let len7 = (second & 0x7f) as usize;
@@ -165,6 +206,7 @@ pub fn decode_frames(bytes: &[u8], from_server: bool) -> (Vec<Frame>, usize) {
             opcode,
             payload,
             fin,
+            rsv,
         });
     }
     (out, offset)
@@ -173,8 +215,20 @@ pub fn decode_frames(bytes: &[u8], from_server: bool) -> (Vec<Frame>, usize) {
 /// Encode a frame for the wire. Client→server frames are masked, as the
 /// protocol requires.
 pub fn encode_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
+    encode_frame_with_flags(true, 0, opcode, payload, mask)
+}
+
+/// Encode a frame for the wire with explicit `FIN` and `RSV` (`& 0x70`) bits.
+pub fn encode_frame_with_flags(
+    fin: bool,
+    rsv: u8,
+    opcode: u8,
+    payload: &[u8],
+    mask: bool,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 14);
-    out.push(0x80 | (opcode & 0x0f)); // FIN + opcode
+    let fin_bit = if fin { 0x80 } else { 0 };
+    out.push(fin_bit | (rsv & 0x70) | (opcode & 0x0f));
     let len = payload.len();
     if len < 126 {
         out.push((len as u8) | if mask { 0x80 } else { 0 });
@@ -231,15 +285,26 @@ pub fn rewrite_frames(
     for frame in &frames {
         if frame.is_editable() {
             if let Some(payload) = editor.edit(frame) {
-                out.extend_from_slice(&encode_frame(frame.opcode, &payload, !frame.from_server));
+                out.extend_from_slice(&encode_frame_with_flags(
+                    frame.fin,
+                    frame.rsv,
+                    frame.opcode,
+                    &payload,
+                    !frame.from_server,
+                ));
                 continue;
             }
         }
         out.extend_from_slice(&frame.encode());
     }
     // Bytes that are not frame data (a probe, garbage after the upgrade) are
-    // forwarded verbatim instead of being buffered forever.
-    if consumed == 0 && frames.is_empty() && incomplete_frame_len(bytes).is_none() {
+    // forwarded verbatim instead of being buffered forever — EXCEPT an oversized
+    // frame header, which the caller streams verbatim via `oversized_frame_wire_len`.
+    if consumed == 0
+        && frames.is_empty()
+        && oversized_frame_wire_len(bytes).is_none()
+        && incomplete_frame_len(bytes).is_none()
+    {
         out.extend_from_slice(bytes);
         return (out, bytes.len());
     }
@@ -348,6 +413,7 @@ mod tests {
             opcode: 0x1,
             payload: b"line one\nline two\tend".to_vec(),
             fin: true,
+            rsv: 0,
         };
         let preview = frame.preview(40);
         assert!(!preview.contains('\n'), "preview was {preview:?}");
@@ -408,5 +474,21 @@ mod non_frame_tests {
         assert_eq!(frames[0].payload, b"HELLO");
         // The re-encoded frame is a valid masked client frame.
         assert!(!frames[0].from_server);
+    }
+
+    #[test]
+    fn preserves_fin_and_rsv_bits_on_passthrough_and_oversized_wire_len() {
+        let non_final_compressed = encode_frame_with_flags(false, 0x40, 0x1, b"part", true);
+        let (out, consumed) = rewrite_frames(&non_final_compressed, false, &PassthroughEditor);
+        assert_eq!(consumed, non_final_compressed.len());
+        assert_eq!(out[0], non_final_compressed[0]);
+
+        let mut oversized = vec![0x82, 0x80 | 127];
+        oversized.extend_from_slice(&(MAX_EDITABLE_PAYLOAD as u64 + 100).to_be_bytes());
+        oversized.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            oversized_frame_wire_len(&oversized),
+            Some(2 + 8 + 4 + MAX_EDITABLE_PAYLOAD as u64 + 100)
+        );
     }
 }

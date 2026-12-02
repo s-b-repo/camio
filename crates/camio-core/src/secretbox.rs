@@ -57,7 +57,10 @@ impl std::fmt::Display for SecretboxError {
             SecretboxError::Random => write!(f, "no secure random bytes available"),
             SecretboxError::Encrypt => write!(f, "encryption failed"),
             SecretboxError::Decrypt => {
-                write!(f, "could not decrypt: wrong passphrase or the data was altered")
+                write!(
+                    f,
+                    "could not decrypt: wrong passphrase or the data was altered"
+                )
             }
             SecretboxError::Format => write!(f, "not a Camio encrypted container"),
             SecretboxError::Version(v) => write!(f, "unsupported container version {v}"),

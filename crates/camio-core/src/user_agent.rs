@@ -245,6 +245,7 @@ impl UserAgentRotator {
     /// Next UA, freshly chosen (for per-request rotation across many hosts).
     // Not an iterator: this is a deliberate rotation API, so the `next` name reads
     // naturally and renaming it would churn the crate's public surface.
+    // audit-allow: C1
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> UserAgent {
         self.pick_now()

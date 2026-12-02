@@ -53,21 +53,17 @@ impl DiscoveredInput {
     /// Smart-detect the [`InputContext`] for this input given its containing
     /// request. Used by the dynamic encoded-payload expander to pick the right
     /// encoding set.
-    ///
-    /// Heuristics:
-    /// * `QueryParam` → `UrlQuery`
-    /// * `BodyParam` → `FormUrlencoded`
-    /// * `Cookie` → `HttpCookie`
-    /// * `Header` → `HttpHeaderValue`
-    /// * `JsonField` → `JsonString`, unless the value parses as a number →
-    ///   `JsonNumber`
-    // The request is not needed to classify the input position, and the
-    // signature is fixed by the campaign API.
-    // audit-allow: B13
-    pub fn detect_context(&self, _req: &HttpRequest) -> InputContext {
+    pub fn detect_context(&self, req: &HttpRequest) -> InputContext {
         match self.kind {
             InputKind::QueryParam => InputContext::UrlQuery,
-            InputKind::BodyParam => InputContext::FormUrlencoded,
+            InputKind::BodyParam => {
+                let ct = req.headers.get("Content-Type").unwrap_or("");
+                if content_type_is(ct, "multipart/form-data") {
+                    InputContext::Multipart
+                } else {
+                    InputContext::FormUrlencoded
+                }
+            }
             InputKind::Cookie => InputContext::HttpCookie,
             InputKind::Header => InputContext::HttpHeaderValue,
             InputKind::JsonField => {
@@ -235,20 +231,43 @@ fn collect_xml_inputs(body: &str, out: &mut Vec<DiscoveredInput>) {
 
     // Compute the addressable segment for an element at the current depth and
     // advance the sibling counter.
-    fn next_segment(
-        seen: &mut [std::collections::HashMap<String, usize>],
-        name: String,
-    ) -> String {
-        let depth_seen = seen.last_mut().expect("a depth frame is always present");
-        let n = depth_seen.entry(name.clone()).or_insert(0);
-        let seg = if *n == 0 {
-            name
-        } else {
-            format!("{name}.{n}")
+    fn next_segment(seen: &mut [std::collections::HashMap<String, usize>], name: String) -> String {
+        let Some(depth_seen) = seen.last_mut() else {
+            return name;
         };
+        let n = depth_seen.entry(name.clone()).or_insert(0);
+        let seg = if *n == 0 { name } else { format!("{name}.{n}") };
         *n += 1;
         seg
     }
+
+    fn resolve_general_ref(g: &quick_xml::events::BytesRef<'_>) -> String {
+        if let Ok(Some(ch)) = g.resolve_char_ref() {
+            return ch.to_string();
+        }
+        let name = String::from_utf8_lossy(g.as_ref());
+        match name.as_ref() {
+            "amp" => "&".to_string(),
+            "lt" => "<".to_string(),
+            "gt" => ">".to_string(),
+            "quot" => "\"".to_string(),
+            "apos" => "'".to_string(),
+            other => format!("&{other};"),
+        }
+    }
+
+    let mut pending_text = String::new();
+    let flush_text =
+        |pending_text: &mut String, path: &[String], out: &mut Vec<DiscoveredInput>| {
+            let text = std::mem::take(pending_text);
+            if !text.trim().is_empty() && !path.is_empty() {
+                out.push(DiscoveredInput::new(
+                    InputKind::XmlText,
+                    path.join("."),
+                    text,
+                ));
+            }
+        };
 
     // Emit every attribute of an element as an `XmlAttr` input at `elem_path`.
     fn emit_attrs(
@@ -257,11 +276,7 @@ fn collect_xml_inputs(body: &str, out: &mut Vec<DiscoveredInput>) {
         out: &mut Vec<DiscoveredInput>,
     ) {
         for attr in e.attributes().flatten() {
-            let attr_name =
-                String::from_utf8_lossy(attr.key.local_name().as_ref()).to_string();
-            // Raw attribute value (charset-lossy). Attribute values rarely carry
-            // entities and are used here as a current-value label, so a lossy
-            // decode is sufficient and avoids borrowing the reader's decoder.
+            let attr_name = String::from_utf8_lossy(attr.key.local_name().as_ref()).to_string();
             let value = String::from_utf8_lossy(attr.value.as_ref()).to_string();
             out.push(DiscoveredInput::new(
                 InputKind::XmlAttr,
@@ -274,6 +289,7 @@ fn collect_xml_inputs(body: &str, out: &mut Vec<DiscoveredInput>) {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                flush_text(&mut pending_text, &path, out);
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 let seg = next_segment(&mut seen, name);
                 let elem_path = join_path(&path.join("."), &seg);
@@ -283,6 +299,7 @@ fn collect_xml_inputs(body: &str, out: &mut Vec<DiscoveredInput>) {
                 seen.push(Default::default());
             }
             Ok(Event::Empty(e)) => {
+                flush_text(&mut pending_text, &path, out);
                 // Self-closing `<x a="1"/>`: attributes only, no text, and it
                 // does NOT open a frame (there is no matching End).
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
@@ -291,24 +308,32 @@ fn collect_xml_inputs(body: &str, out: &mut Vec<DiscoveredInput>) {
                 emit_attrs(&e, &elem_path, out);
             }
             Ok(Event::Text(t)) => {
-                // `xml10_content` decodes the charset and resolves XML entities
-                // (quick-xml 0.41 replaced `BytesText::unescape` with this).
                 let text = t.xml10_content().map(|v| v.to_string()).unwrap_or_default();
-                if !text.trim().is_empty() && !path.is_empty() {
-                    out.push(DiscoveredInput::new(InputKind::XmlText, path.join("."), text));
-                }
+                pending_text.push_str(&text);
+            }
+            Ok(Event::GeneralRef(g)) => {
+                pending_text.push_str(&resolve_general_ref(&g));
             }
             Ok(Event::CData(c)) => {
+                flush_text(&mut pending_text, &path, out);
                 let text = String::from_utf8_lossy(c.as_ref()).to_string();
                 if !text.trim().is_empty() && !path.is_empty() {
-                    out.push(DiscoveredInput::new(InputKind::XmlText, path.join("."), text));
+                    out.push(DiscoveredInput::new(
+                        InputKind::XmlText,
+                        path.join("."),
+                        text,
+                    ));
                 }
             }
             Ok(Event::End(_)) => {
+                flush_text(&mut pending_text, &path, out);
                 path.pop();
                 seen.pop();
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                flush_text(&mut pending_text, &path, out);
+                break;
+            }
             Err(_) => break, // tolerant: stop enumerating on malformed XML
             _ => {}
         }
@@ -340,14 +365,15 @@ pub fn set_xml_input(body: &str, name: &str, value: &str) -> Option<String> {
     let mut seen: Vec<std::collections::HashMap<String, usize>> = vec![Default::default()];
     let mut buf = Vec::new();
     let mut replaced = false;
+    let mut pending_text = String::new();
+    let mut pending_events: Vec<Event<'static>> = Vec::new();
 
     // The addressable segment for an element at the current depth (advances the
     // sibling counter) — must match `collect_xml_inputs` exactly.
-    fn next_segment(
-        seen: &mut [std::collections::HashMap<String, usize>],
-        name: String,
-    ) -> String {
-        let depth_seen = seen.last_mut().expect("a depth frame is always present");
+    fn next_segment(seen: &mut [std::collections::HashMap<String, usize>], name: String) -> String {
+        let Some(depth_seen) = seen.last_mut() else {
+            return name;
+        };
         let n = depth_seen.entry(name.clone()).or_insert(0);
         let seg = if *n == 0 { name } else { format!("{name}.{n}") };
         *n += 1;
@@ -366,19 +392,61 @@ pub fn set_xml_input(body: &str, name: &str, value: &str) -> Option<String> {
                 let local = String::from_utf8_lossy(a.key.local_name().as_ref()).to_string();
                 let key = String::from_utf8_lossy(a.key.as_ref()).to_string();
                 if local == attr {
+                    // `Attribute::from((&str, &str))` escapes special XML chars once.
                     owned.push_attribute((key.as_str(), value));
                     hit = true;
                 } else {
-                    let v = String::from_utf8_lossy(a.value.as_ref()).to_string();
-                    owned.push_attribute((key.as_str(), v.as_str()));
+                    // `a` already holds raw/escaped attribute bytes; push verbatim.
+                    owned.push_attribute(a.clone());
                 }
             }
             hit.then_some(owned)
         };
 
+    let flush_pending = |writer: &mut Writer<Vec<u8>>,
+                         pending_text: &mut String,
+                         pending_events: &mut Vec<Event<'static>>,
+                         path: &[String],
+                         target_attr: &Option<String>,
+                         target_path: &str,
+                         value: &str,
+                         replaced: &mut bool|
+     -> Option<()> {
+        let text = std::mem::take(pending_text);
+        let events = std::mem::take(pending_events);
+        if events.is_empty() {
+            return Some(());
+        }
+        if !*replaced
+            && target_attr.is_none()
+            && !text.trim().is_empty()
+            && path.join(".") == target_path
+        {
+            writer
+                .write_event(Event::Text(BytesText::new(value)))
+                .ok()?;
+            *replaced = true;
+        } else {
+            for ev in events {
+                writer.write_event(ev).ok()?;
+            }
+        }
+        Some(())
+    };
+
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 let seg = next_segment(&mut seen, tag);
                 let elem_path = join_path(&path.join("."), &seg);
@@ -401,54 +469,116 @@ pub fn set_xml_input(body: &str, name: &str, value: &str) -> Option<String> {
                 seen.push(Default::default());
             }
             Ok(Event::Empty(e)) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 let seg = next_segment(&mut seen, tag);
                 let elem_path = join_path(&path.join("."), &seg);
-                if !replaced && target_attr.is_some() && elem_path == target_path {
-                    if let Some(rebuilt) =
-                        rebuild_with_attr(&e, target_attr.as_deref().unwrap(), value)
-                    {
-                        writer.write_event(Event::Empty(rebuilt)).ok()?;
-                        replaced = true;
-                        buf.clear();
-                        continue;
+                if !replaced && elem_path == target_path {
+                    if let Some(attr) = target_attr.as_deref() {
+                        if let Some(rebuilt) = rebuild_with_attr(&e, attr, value) {
+                            writer.write_event(Event::Empty(rebuilt)).ok()?;
+                            replaced = true;
+                            buf.clear();
+                            continue;
+                        }
                     }
                 }
                 writer.write_event(Event::Empty(e.into_owned())).ok()?;
             }
             Ok(Event::Text(t)) => {
                 let raw = t.xml10_content().map(|v| v.to_string()).unwrap_or_default();
-                if !replaced
-                    && target_attr.is_none()
-                    && !raw.trim().is_empty()
-                    && path.join(".") == target_path
-                {
-                    writer.write_event(Event::Text(BytesText::new(value))).ok()?;
-                    replaced = true;
+                pending_text.push_str(&raw);
+                pending_events.push(Event::Text(t.into_owned()));
+            }
+            Ok(Event::GeneralRef(g)) => {
+                let decoded = if let Ok(Some(ch)) = g.resolve_char_ref() {
+                    ch.to_string()
                 } else {
-                    writer.write_event(Event::Text(t.into_owned())).ok()?;
-                }
+                    match String::from_utf8_lossy(g.as_ref()).as_ref() {
+                        "amp" => "&".to_string(),
+                        "lt" => "<".to_string(),
+                        "gt" => ">".to_string(),
+                        "quot" => "\"".to_string(),
+                        "apos" => "'".to_string(),
+                        other => format!("&{other};"),
+                    }
+                };
+                pending_text.push_str(&decoded);
+                pending_events.push(Event::GeneralRef(g.into_owned()));
             }
             Ok(Event::CData(c)) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
                 let raw = String::from_utf8_lossy(c.as_ref());
                 if !replaced
                     && target_attr.is_none()
                     && !raw.trim().is_empty()
                     && path.join(".") == target_path
                 {
-                    writer.write_event(Event::CData(BytesCData::new(value))).ok()?;
+                    writer
+                        .write_event(Event::CData(BytesCData::new(value)))
+                        .ok()?;
                     replaced = true;
                 } else {
                     writer.write_event(Event::CData(c.into_owned())).ok()?;
                 }
             }
             Ok(Event::End(e)) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
                 path.pop();
                 seen.pop();
                 writer.write_event(Event::End(e.into_owned())).ok()?;
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
+                break;
+            }
             Ok(other) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
                 writer.write_event(other.into_owned()).ok()?;
             }
             Err(_) => return None, // malformed XML: don't ship a half-rewritten body
@@ -514,7 +644,7 @@ fn join_path(prefix: &str, key: &str) -> String {
 /// Match a `Content-Type` header value against a bare media type, ignoring any
 /// `; charset=…` parameters and case.
 /// Extract the `boundary` parameter from a `multipart/form-data` Content-Type.
-fn multipart_boundary(content_type: &str) -> Option<String> {
+pub fn multipart_boundary(content_type: &str) -> Option<String> {
     for param in content_type.split(';').skip(1) {
         let Some((key, value)) = param.split_once('=') else {
             continue;
@@ -527,6 +657,117 @@ fn multipart_boundary(content_type: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Replace the value (or `filename` for file-upload parts) of the first
+/// `multipart/form-data` part named `name` with `value`, preserving all other
+/// parts, headers, and boundaries verbatim. Returns `None` if `name` is not
+/// found.
+pub fn set_multipart_param(body: &str, boundary: &str, name: &str, value: &str) -> Option<String> {
+    let delimiter = format!("--{boundary}");
+    let mut out = String::with_capacity(body.len() + value.len());
+    let mut pos = 0usize;
+    let mut replaced = false;
+
+    while let Some(rel) = body[pos..].find(&delimiter) {
+        let d_start = pos + rel;
+        let d_end = d_start + delimiter.len();
+        out.push_str(&body[pos..d_end]);
+        pos = d_end;
+
+        if body[pos..].starts_with("--") {
+            out.push_str(&body[pos..]);
+            pos = body.len();
+            break;
+        }
+        if body[pos..].starts_with("\r\n") {
+            out.push_str("\r\n");
+            pos += 2;
+        }
+        let next_delim = body[pos..].find(&delimiter)?;
+        let part = &body[pos..pos + next_delim];
+        if !replaced {
+            if let Some((head, part_body)) = part.split_once("\r\n\r\n") {
+                if let Some((part_name, has_filename)) = multipart_part_meta(head) {
+                    if part_name == name {
+                        if has_filename {
+                            let safe = value.replace(['\r', '\n', '"'], "");
+                            out.push_str(&rewrite_cd_filename(head, &safe));
+                            out.push_str("\r\n\r\n");
+                            out.push_str(part_body);
+                        } else {
+                            out.push_str(head);
+                            out.push_str("\r\n\r\n");
+                            out.push_str(value);
+                            if part_body.ends_with("\r\n") {
+                                out.push_str("\r\n");
+                            }
+                        }
+                        replaced = true;
+                        pos += next_delim;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(part);
+        pos += next_delim;
+    }
+    if pos < body.len() {
+        out.push_str(&body[pos..]);
+    }
+    replaced.then_some(out)
+}
+
+fn multipart_part_meta(head: &str) -> Option<(String, bool)> {
+    for line in head.split("\r\n") {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        let mut name = None;
+        let mut has_filename = false;
+        for param in val.split(';') {
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "name" => name = Some(v.trim().trim_matches('"').to_string()),
+                "filename" => has_filename = true,
+                _ => {}
+            }
+        }
+        if let Some(n) = name {
+            return Some((n, has_filename));
+        }
+    }
+    None
+}
+
+fn rewrite_cd_filename(head: &str, new_filename: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in head.split("\r\n") {
+        if let Some((key, val)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case("content-disposition") {
+                let mut params: Vec<String> = Vec::new();
+                for param in val.split(';') {
+                    if let Some((k, _)) = param.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("filename") {
+                            params.push(format!(" filename=\"{new_filename}\""));
+                            continue;
+                        }
+                    }
+                    params.push(param.to_string());
+                }
+                lines.push(format!("{key}:{}", params.join(";")));
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+    lines.join("\r\n")
 }
 
 /// Parse `multipart/form-data` parts into `(name, value)` pairs.
@@ -771,18 +1012,27 @@ mod tests {
         let inputs = discover_inputs(&req);
         // Attributes addressed as path@attr, with repeated siblings disambiguated.
         assert_eq!(find(&inputs, InputKind::XmlAttr, "order@id").value, "7");
-        assert_eq!(find(&inputs, InputKind::XmlAttr, "order.item@sku").value, "A1");
+        assert_eq!(
+            find(&inputs, InputKind::XmlAttr, "order.item@sku").value,
+            "A1"
+        );
         assert_eq!(
             find(&inputs, InputKind::XmlAttr, "order.item.1@sku").value,
             "B2"
         );
         // Element text addressed by its element path.
-        assert_eq!(find(&inputs, InputKind::XmlText, "order.item").value, "Widget");
+        assert_eq!(
+            find(&inputs, InputKind::XmlText, "order.item").value,
+            "Widget"
+        );
         assert_eq!(
             find(&inputs, InputKind::XmlText, "order.item.1").value,
             "Gadget"
         );
-        assert_eq!(find(&inputs, InputKind::XmlText, "order.note").value, "see notes");
+        assert_eq!(
+            find(&inputs, InputKind::XmlText, "order.note").value,
+            "see notes"
+        );
         // XML text picks the XmlText encoding context; attrs pick XmlAttribute.
         assert_eq!(
             find(&inputs, InputKind::XmlText, "order.item").detect_context(&req),
@@ -808,7 +1058,10 @@ mod tests {
             "alert(1)"
         );
         // A self-closing element contributes only its attribute, no stray frame.
-        assert_eq!(find(&inputs, InputKind::XmlAttr, "root.flag@on").value, "yes");
+        assert_eq!(
+            find(&inputs, InputKind::XmlAttr, "root.flag@on").value,
+            "yes"
+        );
         assert!(!inputs.iter().any(|i| i.name == "root.flag.anything"));
     }
 
@@ -820,7 +1073,7 @@ mod tests {
         let out = set_xml_input(body, "order.item.1", "PAYLOAD").unwrap();
         assert!(out.contains(">PAYLOAD<"));
         assert!(out.contains(">Widget<")); // the first item is untouched
-        // Replace an attribute value by path.
+                                           // Replace an attribute value by path.
         let out2 = set_xml_input(body, "order@id", "99").unwrap();
         assert!(out2.contains("id=\"99\""));
         // The rewritten body re-parses and now carries the injected value at the
@@ -1036,5 +1289,26 @@ mod multipart_tests {
             multipart_boundary("multipart/form-data; boundary=\"q u o t e d\"").as_deref(),
             Some("q u o t e d")
         );
+    }
+
+    #[test]
+    fn xml_general_ref_and_attribute_escaping_work() {
+        let mut r = HttpRequest::get("https://ex.test/xml");
+        r.headers.push("Content-Type", "application/xml");
+        r.body = Body::from_text("<root><item sku=\"1\">a&amp;b</item></root>");
+        let inputs = discover_inputs(&r);
+        let item = inputs
+            .iter()
+            .find(|i| i.kind == InputKind::XmlText && i.name == "root.item")
+            .unwrap();
+        assert_eq!(item.value, "a&b");
+
+        let updated_text = set_xml_input(&r.body.as_text(), "root.item", "REPL").unwrap();
+        assert_eq!(updated_text, "<root><item sku=\"1\">REPL</item></root>");
+
+        let updated_attr =
+            set_xml_input(&r.body.as_text(), "root.item@sku", "x\" onclick=\"1").unwrap();
+        assert!(updated_attr.contains("&quot;"), "got: {updated_attr}");
+        assert!(!updated_attr.contains("sku=\"x\""));
     }
 }

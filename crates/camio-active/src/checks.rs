@@ -1042,7 +1042,9 @@ mod tests {
             None // out of scope / refused
         };
         let send: &Sender = &sender;
-        assert!(HttpMethodAudit::with_write_methods().run(&base, send).is_empty());
+        assert!(HttpMethodAudit::with_write_methods()
+            .run(&base, send)
+            .is_empty());
         assert_eq!(calls.get(), 1, "stops after the baseline is refused");
     }
 

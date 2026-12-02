@@ -33,7 +33,10 @@ struct TakeoverSig {
 static SIGS: &[TakeoverSig] = &[
     TakeoverSig {
         service: "GitHub Pages",
-        body: &["There isn't a GitHub Pages site here.", "For root URLs (like http://example.com/) you must provide an index.html file"],
+        body: &[
+            "There isn't a GitHub Pages site here.",
+            "For root URLs (like http://example.com/) you must provide an index.html file",
+        ],
         server: Some("GitHub.com"),
     },
     TakeoverSig {
@@ -48,7 +51,10 @@ static SIGS: &[TakeoverSig] = &[
     },
     TakeoverSig {
         service: "Shopify",
-        body: &["Sorry, this shop is currently unavailable", "Only one step left!"],
+        body: &[
+            "Sorry, this shop is currently unavailable",
+            "Only one step left!",
+        ],
         server: None,
     },
     TakeoverSig {
@@ -58,7 +64,10 @@ static SIGS: &[TakeoverSig] = &[
     },
     TakeoverSig {
         service: "Bitbucket",
-        body: &["Repository not found", "The page you have requested does not exist"],
+        body: &[
+            "Repository not found",
+            "The page you have requested does not exist",
+        ],
         server: None,
     },
     TakeoverSig {
@@ -93,12 +102,18 @@ static SIGS: &[TakeoverSig] = &[
     },
     TakeoverSig {
         service: "Unbounce",
-        body: &["The requested URL was not found on this server", "The requested URL / was not found"],
+        body: &[
+            "The requested URL was not found on this server",
+            "The requested URL / was not found",
+        ],
         server: None,
     },
     TakeoverSig {
         service: "Cargo Collective",
-        body: &["<title>404 &mdash; File not found</title>", "If you're moving your domain away from Cargo"],
+        body: &[
+            "<title>404 &mdash; File not found</title>",
+            "If you're moving your domain away from Cargo",
+        ],
         server: None,
     },
 ];
@@ -187,7 +202,10 @@ mod tests {
 
     #[test]
     fn detects_github_pages_takeover() {
-        let r = resp(Some("GitHub.com"), "<html><body>There isn't a GitHub Pages site here.</body></html>");
+        let r = resp(
+            Some("GitHub.com"),
+            "<html><body>There isn't a GitHub Pages site here.</body></html>",
+        );
         assert_eq!(detect(&r), Some("GitHub Pages"));
     }
 

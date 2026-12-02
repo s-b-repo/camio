@@ -343,8 +343,14 @@ impl OastServer {
                     let counter = inflight.clone();
                     counter.fetch_add(1, Ordering::AcqRel);
                     std::thread::spawn(move || {
+                        struct InflightGuard(Arc<AtomicUsize>);
+                        impl Drop for InflightGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _guard = InflightGuard(counter);
                         server.handle(stream, peer);
-                        counter.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
                 Err(ref e) if polling && e.kind() == io::ErrorKind::WouldBlock => {

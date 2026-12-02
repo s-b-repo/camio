@@ -54,7 +54,8 @@ pub use chain::{
 pub use classify::{classify, Baseline, ClassifiedResult, StatusSummary};
 pub use combo::{combo, ComboMode};
 pub use discover::{
-    detect_body_context, discover_inputs, set_xml_input, DiscoveredInput, InputKind,
+    detect_body_context, discover_inputs, multipart_boundary, set_multipart_param, set_xml_input,
+    DiscoveredInput, InputKind,
 };
 pub use encoding::{
     apply_encoding_chain, chain_payload_set, compatible_encodings, expand_for_context,
@@ -64,10 +65,13 @@ pub use encoding::{
 pub use payload_db::{load_default as load_payload_db, scan_for_signatures, PayloadDb, Signature};
 pub use payloads::{builtin_pack, builtin_packs, PayloadSet};
 pub use positions::{find_positions, strip_markers, Position, DEFAULT_MARKER};
-pub use workflow::{parse_reference, Action as WorkflowAction, Step as WorkflowStep, WorkflowDoc, KNOWN_TRANSFORM_OPS};
 pub use pow::{
     parse_anubis, solve as solve_pow, verify as verify_pow, NonceFormat, PowAlgorithm,
     PowChallenge, PowError, PowSolution,
+};
+pub use workflow::{
+    parse_reference, Action as WorkflowAction, Step as WorkflowStep, WorkflowDoc,
+    KNOWN_TRANSFORM_OPS,
 };
 
 use std::fmt;

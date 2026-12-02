@@ -218,7 +218,8 @@ impl Theme {
             v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(231, 238, 251)); // --text
             v.extreme_bg_color = Color32::from_rgb(11, 20, 35); // --ink-2
             v.faint_bg_color = Color32::from_rgb(23, 38, 60); // --surface-2
-            v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(59, 88, 119)); // --line
+            v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(59, 88, 119));
+            // --line
         }
 
         let r = Rounding::same(self.rounding);

@@ -159,6 +159,31 @@ impl HeaderList {
         self.0.push(Header::new(name, value));
     }
 
+    /// Replace every existing header matching `name` (case-insensitively) with
+    /// a single entry `(name, value)`, or append if none was present.
+    pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        let value = value.into();
+        let mut replaced = false;
+        self.0.retain_mut(|h| {
+            if h.name.eq_ignore_ascii_case(&name) {
+                if !replaced {
+                    h.name = name.clone();
+                    h.value = value.clone();
+                    replaced = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+        if !replaced {
+            self.0.push(Header::new(name, value));
+        }
+    }
+
     /// First value for `name`, matched case-insensitively (HTTP header names are
     /// case-insensitive even though we preserve the original casing).
     pub fn get(&self, name: &str) -> Option<&str> {

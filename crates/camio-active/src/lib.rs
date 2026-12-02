@@ -323,13 +323,21 @@ mod tests {
 
         // only = reflected-xss → just the XSS finding, no open-redirect.
         let only = run_active_filtered(&base, send, &["reflected-xss".into()], &[]);
-        assert!(only.iter().all(|f| f.rule.as_deref() == Some("reflected-xss")));
-        assert!(only.iter().any(|f| f.title.contains("cross-site scripting")));
+        assert!(only
+            .iter()
+            .all(|f| f.rule.as_deref() == Some("reflected-xss")));
+        assert!(only
+            .iter()
+            .any(|f| f.title.contains("cross-site scripting")));
 
         // exclude = reflected-xss → the XSS finding is gone, open-redirect stays.
         let excl = run_active_filtered(&base, send, &[], &["reflected-xss".into()]);
-        assert!(excl.iter().all(|f| f.rule.as_deref() != Some("reflected-xss")));
-        assert!(excl.iter().any(|f| f.rule.as_deref() == Some("open-redirect")));
+        assert!(excl
+            .iter()
+            .all(|f| f.rule.as_deref() != Some("reflected-xss")));
+        assert!(excl
+            .iter()
+            .any(|f| f.rule.as_deref() == Some("open-redirect")));
     }
 
     #[test]

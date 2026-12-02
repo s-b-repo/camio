@@ -89,10 +89,7 @@ impl PassiveCheck for DomXssSinks {
             let (sink_start, sink_end, sink_text) = sink;
             let lo = sink_start.saturating_sub(WINDOW_BEFORE);
             let hi = sink_end + WINDOW_AFTER;
-            if let Some((_, _, src)) = source_spans
-                .iter()
-                .find(|(s, e, _)| *e > lo && *s < hi)
-            {
+            if let Some((_, _, src)) = source_spans.iter().find(|(s, e, _)| *e > lo && *s < hi) {
                 let pair = (normalize(src), normalize(sink_text));
                 if !pairs.contains(&pair) {
                     pairs.push(pair);

@@ -845,7 +845,11 @@ impl CamioApp {
         } else {
             out.push_str("technologies:\n");
             for t in &s.technologies {
-                let ver = t.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
+                let ver = t
+                    .version
+                    .as_deref()
+                    .map(|v| format!(" {v}"))
+                    .unwrap_or_default();
                 let imp = if t.implied { " [implied]" } else { "" };
                 out.push_str(&format!("  - {}{ver}{imp}\n", t.name));
             }
@@ -861,8 +865,11 @@ impl CamioApp {
             s.suggested_payload_categories.join(", ")
         ));
         if !s.suggested_encodings.is_empty() {
-            let encs: Vec<String> =
-                s.suggested_encodings.iter().map(|e| format!("{e:?}")).collect();
+            let encs: Vec<String> = s
+                .suggested_encodings
+                .iter()
+                .map(|e| format!("{e:?}"))
+                .collect();
             out.push_str(&format!("evasion encodings: {}\n", encs.join(", ")));
         }
         if let Some(rule) = &s.suggested_scope_rule {
