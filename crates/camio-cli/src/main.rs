@@ -207,6 +207,13 @@ enum Command {
         #[command(subcommand)]
         action: McpCmd,
     },
+    /// LAN P2P Team Sync (Camio Pro encrypted collaboration).
+    Team {
+        #[command(subcommand)]
+        action: TeamCmd,
+    },
+    /// Run a multi-step authentication/session macro JSON file through the matched engine.
+    Macro(MacroArgs),
 }
 
 #[derive(Subcommand)]
@@ -647,6 +654,8 @@ fn main() -> Result<()> {
         Command::Mcp { action } => match action {
             McpCmd::Serve(args) => mcp_serve_cmd(args),
         },
+        Command::Team { action } => team_cmd(action),
+        Command::Macro(args) => macro_cmd(args),
     }
 }
 
@@ -2087,6 +2096,8 @@ enum ReportFmt {
     Json,
     Html,
     Sarif,
+    /// Executive Management PDF report (paid Camio Pro extension).
+    Pdf,
 }
 
 impl ReportFmt {
@@ -2096,6 +2107,7 @@ impl ReportFmt {
             ReportFmt::Json => camio_store::ReportFormat::Json,
             ReportFmt::Html => camio_store::ReportFormat::Html,
             ReportFmt::Sarif => camio_store::ReportFormat::Sarif,
+            ReportFmt::Pdf => camio_store::ReportFormat::Markdown,
         }
     }
 }
@@ -2138,10 +2150,66 @@ struct ReportArgs {
     /// (info|low|medium|high|critical). The report is still written first.
     #[arg(long)]
     fail_on: Option<String>,
+    /// License key for paid Pro reports (`--format pdf`). Falls back to CAMIO_PRO_LICENSE.
+    #[arg(long)]
+    license_key: Option<String>,
+    /// Optional executive summary note for `--format pdf`.
+    #[arg(long, default_value = "")]
+    executive_note: String,
 }
 
 fn report_cmd(args: ReportArgs) -> Result<()> {
     let store = open_store(&args.db)?;
+    if matches!(args.format, ReportFmt::Pdf) {
+        let ws = store.workspace()?;
+        let reviews = store.finding_reviews(args.status.to_state(), 0, 500)?;
+        let raw: Vec<Finding> = reviews.iter().map(|r| r.finding.clone()).collect();
+        let chains = camio_automate::suggest_attack_chains(&raw);
+        let req = camio_core::ManagementPdfRequest {
+            project_name: ws.project.name,
+            generated_at_ms: camio_core::approval::now_ms(),
+            scope_summary: "CLI export".to_string(),
+            executive_note: args.executive_note.clone(),
+            findings: reviews
+                .iter()
+                .map(|r| camio_core::PdfFindingItem {
+                    id: r.finding.id.0,
+                    title: r.finding.title.clone(),
+                    rule: r.finding.rule.clone(),
+                    severity: r.finding.severity,
+                    confidence: r.finding.confidence,
+                    review_state: r.state.as_str().to_string(),
+                    detail: r.finding.detail.clone(),
+                    evidence_count: r.finding.evidence.len(),
+                })
+                .collect(),
+            attack_chains: chains
+                .into_iter()
+                .map(|c| camio_core::PdfChainItem {
+                    name: c.name,
+                    severity: c.severity,
+                    rationale: c.rationale,
+                    steps: c.steps,
+                })
+                .collect(),
+        };
+        let bytes = camio_core::generate_management_pdf(args.license_key.as_deref(), &req)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let dest = args
+            .out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("camio-management-report.pdf"));
+        std::fs::write(&dest, &bytes)
+            .with_context(|| format!("writing PDF report to {}", dest.display()))?;
+        eprintln!(
+            "wrote Management PDF report ({} finding(s), {} chain(s), {} bytes) to {}",
+            req.findings.len(),
+            req.attack_chains.len(),
+            bytes.len(),
+            dest.display()
+        );
+        return Ok(());
+    }
     let report = store
         .finding_report(args.status.to_state())
         .context("building findings report")?;
@@ -5993,6 +6061,8 @@ enum AiTaskArg {
     AttackPlan,
     PayloadMutations,
     Triage,
+    Copilot,
+    WafBypass,
 }
 
 fn ai_cmd(args: AiArgs) -> Result<()> {
@@ -6054,6 +6124,19 @@ fn ai_cmd(args: AiArgs) -> Result<()> {
                 let triage =
                     camio_ai::run_triage(&client, &prompt).map_err(|e| anyhow::anyhow!("{e}"))?;
                 println!("{triage}");
+            }
+            AiTaskArg::Copilot => {
+                let answer = camio_ai::run_copilot(&client, "", "", &prompt)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!("{answer}");
+            }
+            AiTaskArg::WafBypass => {
+                let variants =
+                    camio_ai::run_waf_bypass(&client, "WAF", &prompt, 403, args.context.as_deref())
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                for v in &variants {
+                    println!("{v}");
+                }
             }
         }
         return Ok(());
@@ -6604,6 +6687,267 @@ fn ai_authorize_chain(args: AiAuthorizeChainArgs) -> Result<()> {
     }
 }
 
+// ===========================================================================
+// LAN P2P Team Sync (Camio Pro) & Auth Macros
+// ===========================================================================
+
+#[derive(Subcommand)]
+enum TeamCmd {
+    /// Inspect camio-pro availability and Ed25519 license entitlements.
+    Status {
+        #[arg(long)]
+        license_key: Option<String>,
+    },
+    /// Discover LAN peers broadcasting Camio team beacons.
+    Discover {
+        #[arg(long)]
+        license_key: Option<String>,
+        #[arg(long, default_value_t = 1500)]
+        timeout_ms: u64,
+    },
+    /// Host an encrypted LAN P2P sync node for the workspace.
+    Host {
+        #[arg(long, default_value = "camio.db")]
+        db: PathBuf,
+        #[arg(long, default_value = "0.0.0.0:47892")]
+        bind: String,
+        #[arg(long)]
+        team_secret: String,
+        #[arg(long)]
+        license_key: Option<String>,
+        #[arg(long, default_value = "camio-team-snapshot.json")]
+        snapshot: PathBuf,
+    },
+    /// Encrypted sync with a LAN peer (merges findings, reviews, scope).
+    Sync {
+        #[arg(long, default_value = "camio.db")]
+        db: PathBuf,
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        team_secret: String,
+        #[arg(long)]
+        license_key: Option<String>,
+    },
+}
+
+fn build_team_snapshot(
+    store: &Store,
+    peer_id: String,
+) -> Result<(
+    String,
+    camio_core::TeamSnapshot,
+    Vec<camio_store::FindingReview>,
+)> {
+    let ws = store.workspace()?;
+    let reviews = store.finding_reviews(None, 0, 500)?;
+    let snap = camio_core::TeamSnapshot {
+        project_name: ws.project.name.clone(),
+        peer_id,
+        updated_at_ms: camio_core::approval::now_ms(),
+        findings: reviews
+            .iter()
+            .map(|r| camio_core::SyncedFinding {
+                sync_key: format!(
+                    "{}:{}",
+                    r.finding.rule.as_deref().unwrap_or("finding"),
+                    r.finding.title
+                ),
+                title: r.finding.title.clone(),
+                rule: r.finding.rule.clone(),
+                severity: r.finding.severity,
+                confidence: r.finding.confidence,
+                detail: r.finding.detail.clone(),
+                updated_at_ms: r.last_seen_at_ms,
+            })
+            .collect(),
+        reviews: reviews
+            .iter()
+            .map(|r| camio_core::SyncedReview {
+                sync_key: format!(
+                    "{}:{}",
+                    r.finding.rule.as_deref().unwrap_or("finding"),
+                    r.finding.title
+                ),
+                state: r.state.as_str().to_string(),
+                note: r.note.clone(),
+                updated_at_ms: r.last_seen_at_ms,
+            })
+            .collect(),
+        scope_includes: Vec::new(),
+        scope_excludes: Vec::new(),
+        shared_exchanges: Vec::new(),
+    };
+    Ok((ws.project.name, snap, reviews))
+}
+
+fn team_cmd(action: TeamCmd) -> Result<()> {
+    match action {
+        TeamCmd::Status { license_key } => {
+            let st = camio_core::pro_status(license_key.as_deref());
+            println!("{}", serde_json::to_string_pretty(&st)?);
+            Ok(())
+        }
+        TeamCmd::Discover {
+            license_key,
+            timeout_ms,
+        } => {
+            let peers = camio_core::team_discover(license_key.as_deref(), timeout_ms)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&peers)?);
+            Ok(())
+        }
+        TeamCmd::Host {
+            db,
+            bind,
+            team_secret,
+            license_key,
+            snapshot,
+        } => {
+            if team_secret.trim().len() < 8 {
+                bail!("--team-secret must be at least 8 characters");
+            }
+            let store = open_store(&db)?;
+            let (project, snap, _) =
+                build_team_snapshot(&store, format!("cli-host-{}", std::process::id()))?;
+            camio_core::run_team_host(
+                license_key.as_deref(),
+                &bind,
+                &project,
+                &team_secret,
+                &snap,
+                &snapshot,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+        TeamCmd::Sync {
+            db,
+            peer,
+            team_secret,
+            license_key,
+        } => {
+            if team_secret.trim().len() < 8 {
+                bail!("--team-secret must be at least 8 characters");
+            }
+            let mut store = open_store(&db)?;
+            let (_, snap, reviews) =
+                build_team_snapshot(&store, format!("cli-{}", std::process::id()))?;
+            let outcome = camio_core::team_sync(license_key.as_deref(), &peer, &team_secret, &snap)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let existing: std::collections::HashSet<String> = reviews
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}:{}",
+                        r.finding.rule.as_deref().unwrap_or("finding"),
+                        r.finding.title
+                    )
+                })
+                .collect();
+            let now_ms = camio_core::approval::now_ms();
+            let mut imported = 0usize;
+            for sf in &outcome.merged.findings {
+                if !existing.contains(&sf.sync_key) {
+                    let f = Finding {
+                        id: FindingId(0),
+                        title: sf.title.clone(),
+                        severity: sf.severity,
+                        confidence: sf.confidence,
+                        detail: sf.detail.clone(),
+                        evidence: Vec::new(),
+                        created_at_ms: now_ms,
+                        rule: sf.rule.clone(),
+                    };
+                    if store.insert_finding(&f).is_ok() {
+                        imported += 1;
+                    }
+                }
+            }
+            println!(
+                "synced with peer `{}`: sent={}, received={}, imported={}, merged={}",
+                outcome.peer_id,
+                outcome.sent_items,
+                outcome.received_items,
+                imported,
+                outcome.merged.findings.len()
+            );
+            Ok(())
+        }
+    }
+}
+
+#[derive(Parser)]
+struct MacroArgs {
+    /// Path to an AuthMacro JSON definition.
+    file: PathBuf,
+    #[arg(long, value_enum, default_value_t = Preset::Balanced)]
+    preset: Preset,
+    #[arg(long = "scope-include")]
+    scope_include: Vec<String>,
+    #[arg(long = "scope-exclude")]
+    scope_exclude: Vec<String>,
+    #[arg(long)]
+    allow_private: bool,
+    #[arg(long)]
+    allow_metadata: bool,
+    /// Actually execute the macro requests. Without --confirm, prints the plan.
+    #[arg(long)]
+    confirm: bool,
+}
+
+fn macro_cmd(args: MacroArgs) -> Result<()> {
+    let raw = std::fs::read_to_string(&args.file)
+        .with_context(|| format!("reading macro file {}", args.file.display()))?;
+    let mac: camio_automate::AuthMacro =
+        serde_json::from_str(&raw).context("parsing AuthMacro JSON")?;
+    if mac.steps.is_empty() {
+        bail!("auth macro has no steps");
+    }
+    let scope = build_scope_full(
+        &args.scope_include,
+        &args.scope_exclude,
+        args.allow_private,
+        args.allow_metadata,
+    )?;
+    let policy = Policy {
+        allow_active: true,
+        allow_destructive: false,
+        require_confirmation: true,
+    };
+    for step in &mac.steps {
+        let d = scope.decide(&HttpExchange::new(
+            HttpRequest::get(&step.url),
+            Source::Automate,
+        ));
+        match policy.gate_action_with(ActionClass::Active, &scope, d, args.confirm) {
+            PolicyOutcome::Deny(r) => bail!("step `{}` refused: {r}", step.name),
+            PolicyOutcome::NeedsConfirmation(r) => {
+                println!(
+                    "dry-run: {r} — would run {} step(s) for `{}`. Re-run with --confirm.",
+                    mac.steps.len(),
+                    mac.name
+                );
+                return Ok(());
+            }
+            PolicyOutcome::Allow => {}
+        }
+    }
+    let profile = profile_for_persona(args.preset, None, None);
+    let engine = matched_engine(&profile).context("building matched engine")?;
+    let session = camio_automate::run_auth_macro(&mac, &|req| {
+        if !scope
+            .decide(&HttpExchange::new(req.clone(), Source::Automate))
+            .is_sendable()
+        {
+            return None;
+        }
+        engine.send(req, Source::Automate).ok()
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("{}", serde_json::to_string_pretty(&session)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -6751,5 +7095,22 @@ mod tests {
         );
         // Unparseable base → None (chain stops).
         assert_eq!(resolve_url("not a url", "/x"), None);
+    }
+
+    #[test]
+    fn cli_parses_pro_report_pdf_team_and_macro_commands() {
+        use super::{Cli, Command};
+        use clap::Parser as _;
+        let pdf_cli = Cli::try_parse_from(["camio", "report", "--format", "pdf", "--out", "r.pdf"])
+            .expect("report --format pdf parses");
+        assert!(matches!(pdf_cli.command, Command::Report(_)));
+
+        let team_cli =
+            Cli::try_parse_from(["camio", "team", "status"]).expect("team status parses");
+        assert!(matches!(team_cli.command, Command::Team { .. }));
+
+        let macro_cli = Cli::try_parse_from(["camio", "macro", "login.json", "--confirm"])
+            .expect("macro parses");
+        assert!(matches!(macro_cli.command, Command::Macro(_)));
     }
 }

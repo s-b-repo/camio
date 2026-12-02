@@ -22,9 +22,9 @@ const stateOptions = (selected, all = false) => (all ? '<option value="">All sta
   + statuses.map(state => '<option value="' + state + '"' + (selected === state ? " selected" : "") + ">" + titleCase(state) + "</option>").join("");
 
 const NAV = [
-  ["Workspace", [["status", "Overview", "▦"], ["workflows", "Review workflows", "⊚"], ["tasks", "Review tasks", "◷"], ["library", "Library", "◇"], ["collection", "Collections", "▣"], ["baseline", "Baselines", "≈"], ["label", "Labels", "⌗"], ["audit", "Audit log", "⊟"]]],
-  ["Traffic", [["history", "History", "≡"], ["query", "CamioQL", "⌕"], ["sitemap", "Site map", "┬"], ["inventory", "Asset inventory", "⊞"], ["replay", "Replay", "↻"], ["discover", "Discover inputs", "⊞"], ["diff", "Diff", "Δ"], ["crawl", "Crawl", "⇲"]]],
-  ["Review", [["scan", "Passive review", "◎"], ["surface", "Attack surface", "◈"], ["findings", "Findings", "△"], ["chains", "Attack chains", "⛓"], ["retest", "Retest finding", "♺"], ["report", "Report export", "⎙"], ["import", "Import traffic", "↓"], ["integrations", "Integration evidence", "⇥"], ["fuzz", "Automate / Fuzz", "⋮"], ["activescan", "Active scan", "⚡"], ["dast", "Headless DAST", "⎈"], ["wfbuilder", "Workflow builder", "⊶"], ["autopilot", "Autopilot", "✦"]]],
+  ["Workspace", [["status", "Overview", "▦"], ["workflows", "Review workflows", "⊚"], ["tasks", "Review tasks", "◷"], ["library", "Library", "◇"], ["collection", "Collections", "▣"], ["baseline", "Baselines", "≈"], ["label", "Labels", "⌗"], ["audit", "Audit log", "⊟"], ["team", "Team P2P Sync", "⇄"]]],
+  ["Traffic", [["history", "History", "≡"], ["query", "CamioQL", "⌕"], ["sitemap", "Site map", "┬"], ["inventory", "Asset inventory", "⊞"], ["replay", "Repeater", "↻"], ["discover", "Discover inputs", "⊞"], ["diff", "Diff", "Δ"], ["crawl", "Crawl", "⇲"]]],
+  ["Review", [["scan", "Passive review", "◎"], ["surface", "Attack surface", "◈"], ["findings", "Findings", "△"], ["chains", "Attack chains", "⛓"], ["retest", "Retest finding", "♺"], ["report", "Report export", "⎙"], ["import", "Import traffic", "↓"], ["integrations", "Integration evidence", "⇥"], ["fuzz", "Automate / Fuzz", "⋮"], ["activescan", "Active scan", "⚡"], ["dast", "Headless DAST", "⎈"], ["wfbuilder", "Workflow builder", "⊶"], ["macro", "Auth Macros", "⚿"], ["autopilot", "Autopilot", "✦"], ["copilot", "AI Copilot", "★"]]],
   ["Utilities", [["convert", "Convert", "⇄"], ["comparer", "Comparer", "≠"], ["jwt", "JWT decode", "{}"], ["sequencer", "Sequencer", "∿"], ["analyze", "Analyze JS", "⌁"], ["scope", "Scope check", "⊙"], ["payloads", "Payloads", "▤"], ["combo", "Combo", "⧉"], ["encode", "Encode", "⊕"], ["encodechain", "Encode chain", "⛓"], ["faviconhash", "Favicon hash", "✶"], ["useragent", "User-Agent", "⚇"], ["captcha", "CAPTCHA detect", "⊠"], ["pow", "PoW detect", "⛏"]]],
   ["Settings", [["fingerprint", "Transport", "◉"], ["sbom", "SBOM", "⊡"], ["settings", "Workspace settings", "⚙"]]]
 ];
@@ -114,19 +114,110 @@ S.sitemap = {html:`<h2>Site map</h2><p class="hint">Origin → path tree built f
   async run(){ try{const j=await api("/api/sitemap",{query:v("sm_q")}); out("o_sitemap",esc(j.tree||"(empty)")+"\n— "+j.origin_count+" origin(s), "+j.url_count+" URL(s)"); }catch(e){err("o_sitemap",e);} }};
 
 
-S.replay = {html:`<h2>Replay / Send</h2><p class="hint">Send through the fingerprint-matched engine. Policy-gated: in-scope + confirm to send.</p>
-  <div class="row"><div class="narrow"><label for="r_m">Method</label><input id="r_m" value="GET"></div>
-  <div class="wide"><label for="r_url">URL</label><input id="r_url" placeholder="https://example.org/"></div></div>
-  <label for="r_h">Headers (one per line, Name: Value)</label><textarea id="r_h"></textarea>
-  <label for="r_b">Body</label><textarea id="r_b"></textarea>
-  <label class="chk"><input type="checkbox" id="r_follow"> follow redirects (each hop re-checked against scope)</label>
-  <label class="chk"><input type="checkbox" id="r_c"> confirm (actually send)</label>
-  <button class="go" data-action="replay.run">Send</button><div class="out" id="o_replay"></div>`,
-  async run(){ try{const j=await api("/api/send",{url:v("r_url"),method:v("r_m"),headers:v("r_h"),body:v("r_b"),confirm:ck("r_c"),follow_redirects:ck("r_follow")});
-    if(j.status==="confirmation_required"){ out("o_replay",'<div class="err">'+esc(j.reason)+'</div><pre class="out">'+esc(JSON.stringify(j.preview,null,2))+'</pre>'); return; }
-    let h='<p class="hint">'+esc(j.method)+' '+esc(j.url)+' → '+esc(j.status)+' ('+esc(j.resp_len)+' bytes, '+esc(j.roundtrip_ms)+' ms, stored #'+esc(j.stored_id)+')'+(j.redirects_followed?' · '+esc(j.redirects_followed)+' redirect(s) followed':'')+'</p>';
+S.replay = {
+  html: `<h2>Repeater <span class="hint" style="font-size:13px;font-weight:400">(multi-tab · Ctrl+Enter to send)</span></h2>
+  <div class="tab-bar" id="replay-tabs"></div>
+  <div class="split-pane">
+    <div class="pane-box">
+      <h3>Request <span class="inline"><button class="ghost small" data-action="replay.toActive">→ Active Scan</button><button class="ghost small" data-action="replay.toFuzz">→ Fuzz</button><button class="ghost small" data-action="replay.toCopilot">→ Copilot</button></span></h3>
+      <div class="row"><div class="narrow"><label for="r_m">Method</label><input id="r_m" value="GET"></div>
+      <div class="wide"><label for="r_url">URL</label><input id="r_url" placeholder="https://example.org/"></div></div>
+      <label for="r_h">Headers (one per line, Name: Value)</label><textarea id="r_h" rows="6" class="mono" spellcheck="false"></textarea>
+      <label for="r_b">Body</label><textarea id="r_b" rows="8" class="mono" spellcheck="false"></textarea>
+      <label class="chk"><input type="checkbox" id="r_follow"> follow redirects (each hop re-checked against scope)</label>
+      <label class="chk"><input type="checkbox" id="r_c"> confirm (actually send)</label>
+      <div class="toolbar"><button class="go" data-action="replay.run">Send</button><button class="ghost" data-action="replay.newTab">+ New tab</button></div>
+    </div>
+    <div class="pane-box">
+      <h3>Response</h3>
+      <div class="out" id="o_replay"><p class="hint">Send a request to inspect its response headers, timing, and body side-by-side.</p></div>
+    </div>
+  </div>`,
+  tabs: [{ title: "Tab 1", method: "GET", url: "", headers: "", body: "", follow: false, html: '<p class="hint">Send a request to inspect its response headers, timing, and body side-by-side.</p>' }],
+  active: 0,
+  _saveActive() {
+    const t = this.tabs[this.active];
+    if (!t || !$("r_m")) return;
+    t.method = v("r_m");
+    t.url = v("r_url");
+    t.headers = v("r_h");
+    t.body = v("r_b");
+    t.follow = ck("r_follow");
+    if ($("o_replay")) t.html = $("o_replay").innerHTML;
+  },
+  _loadActive() {
+    const t = this.tabs[this.active];
+    if (!t || !$("r_m")) return;
+    $("r_m").value = t.method || "GET";
+    $("r_url").value = t.url || "";
+    $("r_h").value = t.headers || "";
+    $("r_b").value = t.body || "";
+    $("r_follow").checked = Boolean(t.follow);
+    out("o_replay", t.html || '<p class="hint">Send a request to inspect its response side-by-side.</p>');
+    this._renderTabs();
+  },
+  _renderTabs() {
+    if (!$("replay-tabs")) return;
+    out("replay-tabs", this.tabs.map((t, i) =>
+      '<span class="tab-pill" role="tab" aria-selected="' + (i === this.active ? "true" : "false") + '">'
+      + button(t.title, 'data-replay-tab="' + i + '"', "text-button")
+      + (this.tabs.length > 1 ? '<button type="button" class="tab-close" aria-label="Close tab" data-replay-close="' + i + '">×</button>' : "")
+      + '</span>'
+    ).join("") + button("+ Tab", 'data-action="replay.newTab"', "ghost small"));
+  },
+  enter() { this._loadActive(); },
+  newTab(prefill) {
+    this._saveActive();
+    const n = this.tabs.length + 1;
+    this.tabs.push(Object.assign({ title: "Tab " + n, method: "GET", url: "", headers: "", body: "", follow: false, html: '<p class="hint">Ready.</p>' }, prefill || {}));
+    this.active = this.tabs.length - 1;
+    if (current === "replay") this._loadActive();
+  },
+  switchTab(i) {
+    if (i < 0 || i >= this.tabs.length) return;
+    this._saveActive();
+    this.active = i;
+    this._loadActive();
+  },
+  closeTab(i) {
+    if (this.tabs.length <= 1) return;
+    this.tabs.splice(i, 1);
+    if (this.active >= this.tabs.length) this.active = this.tabs.length - 1;
+    this._loadActive();
+  },
+  sendFromExchange(ex) {
+    const hdrs = (ex.request.headers || []).map(h => h.name + ": " + h.value).join("\n");
+    let bodyText = "";
+    try { bodyText = new TextDecoder().decode(Uint8Array.from(atob(ex.request.body || ""), c => c.charCodeAt(0))); } catch (_) {}
+    const shortUrl = String(ex.request.url || "").replace(/^https?:\/\/[^/]+/, "").slice(0, 18) || "Req";
+    this.newTab({ title: ex.request.method + " " + shortUrl, method: ex.request.method, url: ex.request.url, headers: hdrs, body: bodyText });
+    show("replay");
+  },
+  toActive() {
+    this._saveActive();
+    show("activescan");
+    if ($("as_url")) $("as_url").value = v("r_url");
+  },
+  toFuzz() {
+    this._saveActive();
+    show("fuzz");
+    if ($("f_m")) $("f_m").value = v("r_m");
+    if ($("f_url")) $("f_url").value = v("r_url");
+    if ($("f_h")) $("f_h").value = v("r_h");
+    if ($("f_b")) $("f_b").value = v("r_b");
+  },
+  toCopilot() {
+    this._saveActive();
+    show("copilot");
+    if ($("cp_ctx")) $("cp_ctx").value = v("r_m") + " " + v("r_url") + "\n" + v("r_h") + "\n\n" + v("r_b").slice(0, 800);
+  },
+  async run(){ try{
+    this._saveActive();
+    const j=await api("/api/send",{url:v("r_url"),method:v("r_m"),headers:v("r_h"),body:v("r_b"),confirm:ck("r_c"),follow_redirects:ck("r_follow")});
+    if(j.status==="confirmation_required"){ out("o_replay",'<div class="err">'+esc(j.reason)+'</div><pre class="out">'+esc(JSON.stringify(j.preview,null,2))+'</pre>'); this._saveActive(); return; }
+    let h='<p class="hint">'+esc(j.method)+' '+esc(j.url)+' → <b>'+esc(j.status)+'</b> ('+esc(j.resp_len)+' bytes, '+esc(j.roundtrip_ms)+' ms, stored #'+esc(j.stored_id)+')'+(j.redirects_followed?' · '+esc(j.redirects_followed)+' redirect(s) followed':'')+'</p>';
     if(j.response_headers&&j.response_headers.length){ h+='<pre class="out">'+j.response_headers.map(x=>esc(x[0]+": "+x[1])).join("\n")+'</pre>'; }
-    h+='<pre class="out">'+esc(j.response_body||"")+'</pre>'; out("o_replay",h);
+    h+='<pre class="out">'+esc(j.response_body||"")+'</pre>'; out("o_replay",h); this._saveActive();
   }catch(e){err("o_replay",e);} }};
 
 
@@ -257,17 +348,135 @@ S.surface = {html:`<h2>Attack surface</h2><p class="hint">Fuse tech + WAF + take
     out("o_surface",h); }catch(e){err("o_surface",e);} }};
 
 
-S.report = {html:`<h2>Report export</h2><p class="hint">Export stored findings as a redacted, shareable report (no titles/detail/raw evidence) — safe for CI or a ticket.</p>
-  <div class="row"><div><label for="rp_format">Format</label><select id="rp_format"><option value="markdown">Markdown</option><option value="json">JSON</option><option value="html">HTML</option><option value="sarif">SARIF</option></select></div>
-  <div><label for="rp_status">Status</label><select id="rp_status">${stateOptions("", true)}</select></div></div>
-  <button class="go" data-action="report.run">Build report</button> <button class="ghost" data-action="report.download">Download</button><div class="out" id="o_report"></div>`,
+S.report = {html:`<h2>Report export</h2>
+  <div class="split-pane">
+    <div class="pane-box">
+      <h3>Docs &amp; Technical Reports <span class="badge state-confirmed">Free · Open Source</span></h3>
+      <p class="hint">Export technical/documentation reports in Markdown (<code>.md</code>), JSON, HTML, or SARIF locally.</p>
+      <div class="row"><div><label for="rp_format">Format</label><select id="rp_format"><option value="markdown">Markdown (.md)</option><option value="json">JSON</option><option value="html">HTML</option><option value="sarif">SARIF</option></select></div>
+      <div><label for="rp_status">Status</label><select id="rp_status">${stateOptions("", true)}</select></div></div>
+      <div class="toolbar"><button class="go" data-action="report.run">Build report</button> <button class="ghost" data-action="report.download">Download</button></div>
+      <div class="out" id="o_report"></div>
+    </div>
+    <div class="pane-box">
+      <h3>Management PDF Report <span class="badge pro">Pro · Licensed</span></h3>
+      <p class="hint">Executive risk posture, attack-chain impact narratives, and prioritized remediation PDF via the separate <code>camio-pro</code> extension.</p>
+      <div id="pro-license-status" class="statusline">Checking camio-pro status…</div>
+      <label for="rp_license">License key (optional if CAMIO_PRO_LICENSE / ~/.config/camio/license.key is set)</label>
+      <input id="rp_license" class="mono" placeholder="CAMIO-PRO.…">
+      <label for="rp_exec_note">Executive note (optional)</label>
+      <textarea id="rp_exec_note" rows="3" placeholder="Assessment scope &amp; executive takeaways…"></textarea>
+      <div class="toolbar"><button class="go" data-action="report.pdf">Export Management PDF</button><button class="ghost" data-action="report.checkPro">Check license</button></div>
+      <div class="out" id="o_report_pdf"></div>
+    </div>
+  </div>`,
   last:null,
+  async enter(){ await this.checkPro(); },
+  async checkPro(){
+    try{
+      const j=await api("/api/pro_status",{license_key:v("rp_license")||null});
+      output("pro-license-status", j.licensed ? ("Licensed to " + (j.licensee||"Pro") + " · " + (j.entitlements||[]).join(", ")) : (j.note || "Not licensed"));
+    }catch(e){ output("pro-license-status", e.message || String(e)); }
+  },
   async run(){ const fmt=v("rp_format"); const j=await api("/api/report",{format:fmt,status:v("rp_status")});
     this.last={text:j.report,format:fmt};
-    out("o_report",'<p class="hint">'+esc(j.format)+' · '+j.count+' finding(s)</p><pre class="mono" style="max-height:60vh;overflow:auto;white-space:pre-wrap">'+esc(j.report)+'</pre>'); },
+    out("o_report",'<p class="hint">'+esc(j.format)+' · '+j.count+' finding(s)</p><pre class="mono" style="max-height:55vh;overflow:auto;white-space:pre-wrap">'+esc(j.report)+'</pre>'); },
   async download(){ if(!this.last){ throw new Error("Build the report first."); }
     const ext={markdown:"md",json:"json",html:"html",sarif:"sarif"}[this.last.format]||"txt";
-    download("camio-findings."+ext, this.last.text); } };
+    download("camio-findings."+ext, this.last.text); },
+  async pdf(){
+    try{
+      const j=await api("/api/report_pdf",{license_key:v("rp_license")||null,status:v("rp_status"),executive_note:v("rp_exec_note")});
+      const raw=Uint8Array.from(atob(j.pdf_base64),c=>c.charCodeAt(0));
+      const link=document.createElement("a");
+      const url=URL.createObjectURL(new Blob([raw],{type:"application/pdf"}));
+      link.href=url; link.download=j.filename||"camio-management-report.pdf"; link.click();
+      window.setTimeout(()=>URL.revokeObjectURL(url),2000);
+      out("o_report_pdf",'<p class="hint">Downloaded <code>'+esc(j.filename)+'</code> ('+j.count+' finding(s)).</p>');
+    }catch(e){ err("o_report_pdf",e); }
+  } };
+
+S.team = {html:`<h2>LAN P2P Team Sync <span class="badge pro">Pro · Encrypted X25519/ChaCha20</span></h2>
+  <p class="hint">Share findings, review states, notes, and scope rules across your LAN team over authenticated encrypted peer-to-peer sync (<code>camio-pro</code>).</p>
+  <div class="card">
+    <div id="team-pro-status" class="statusline">Checking camio-pro status…</div>
+    <div class="row">
+      <div><label for="tm_license">Pro license key (optional override)</label><input id="tm_license" class="mono" placeholder="CAMIO-PRO.…"></div>
+      <div><label for="tm_secret">Shared team secret (≥8 chars)</label><input id="tm_secret" type="password" placeholder="shared-engagement-secret"></div>
+    </div>
+    <div class="row">
+      <div><label for="tm_peer">Peer address (host:port)</label><input id="tm_peer" class="mono" placeholder="192.168.1.42:47892"></div>
+      <div style="display:flex;align-items:flex-end;gap:8px"><button class="ghost" data-action="team.discover">Discover LAN peers</button><button class="go" data-action="team.sync">Sync with peer</button></div>
+    </div>
+  </div>
+  <div class="out" id="o_team"></div>`,
+  async enter(){
+    try{
+      const j=await api("/api/pro_status",{license_key:v("tm_license")||null});
+      output("team-pro-status", j.licensed ? ("Licensed to " + (j.licensee||"Pro")) : (j.note || "Unlicensed"));
+    }catch(e){ output("team-pro-status", e.message||String(e)); }
+  },
+  async discover(){
+    try{
+      const j=await api("/api/team_discover",{license_key:v("tm_license")||null,timeout_ms:1500});
+      if(!(j.peers||[]).length){ out("o_team",'<p class="hint">No LAN peers announced in the last 1.5s. Ensure a teammate is running <code>camio-pro host</code> or enter their IP:port directly.</p>'); return; }
+      out("o_team",'<div class="tablewrap"><table><tr><th>Peer</th><th>Project</th><th>Address</th><th>Action</th></tr>'
+        + j.peers.map(p=>'<tr><td class="mono">'+esc(p.peer_id)+'</td><td>'+esc(p.project_name)+'</td><td class="mono">'+esc(p.addr)+'</td><td>'+button("Select",'data-team-addr="'+esc(p.addr)+'"',"ghost small")+'</td></tr>').join("")
+        + '</table></div>');
+    }catch(e){ err("o_team",e); }
+  },
+  async sync(){
+    try{
+      const j=await api("/api/team_sync",{license_key:v("tm_license")||null,peer_addr:v("tm_peer"),team_secret:v("tm_secret")});
+      out("o_team",'<div class="card"><p>Synced with peer <code>'+esc(j.peer_id)+'</code>: sent '+j.sent_items+' item(s), received '+j.received_items+', imported <b>'+j.imported_findings+'</b> new finding(s) (merged total '+j.merged_findings+').</p></div>');
+    }catch(e){ err("o_team",e); }
+  }};
+
+S.copilot = {html:`<h2>AI Copilot</h2>
+  <p class="hint">Context-aware assistant wired to your active exchange and stored findings. Uses BYO-key LLM when configured, with deterministic offline guidance otherwise.</p>
+  <div class="split-pane">
+    <div class="pane-box">
+      <h3>Context</h3>
+      <label for="cp_ex">Exchange ID (optional)</label><input id="cp_ex" type="number" min="1" placeholder="e.g. 42">
+      <label for="cp_ctx">Or inline request / context snippet</label><textarea id="cp_ctx" rows="6" class="mono"></textarea>
+      <label for="cp_q">Goal / Question</label><textarea id="cp_q" rows="4" placeholder="What high-signal tests, auth bypasses, or payload mutations should I try next?"></textarea>
+      <button class="go" data-action="copilot.run">Ask Copilot</button>
+    </div>
+    <div class="pane-box">
+      <h3>Guidance</h3>
+      <div class="out" id="o_copilot"><p class="hint">Submit context + a goal to get prioritized vectors and next actions.</p></div>
+    </div>
+  </div>`,
+  async run(){
+    try{
+      const eid = v("cp_ex").trim() ? Number(v("cp_ex")) : null;
+      const j = await api("/api/copilot",{exchange_id:eid,request_summary:v("cp_ctx"),question:v("cp_q")});
+      out("o_copilot",'<p class="hint">Mode: <span class="badge">'+esc(j.mode)+'</span></p><pre class="out" style="white-space:pre-wrap">'+esc(j.answer)+'</pre>');
+    }catch(e){ err("o_copilot",e); }
+  }};
+
+S.macro = {html:`<h2>Auth &amp; Session Macros</h2>
+  <p class="hint">Multi-step login/CSRF macro runner: extract tokens from JSON/headers/cookies/regex and inject them into later steps. Every step is scope- &amp; policy-gated.</p>
+  <div class="toolbar"><button class="ghost small" data-action="macro.starter">Load starter macro</button></div>
+  <label for="mc_doc">Macro definition (JSON)</label>
+  <textarea id="mc_doc" rows="15" class="mono" spellcheck="false"></textarea>
+  <label class="chk"><input type="checkbox" id="mc_c"> confirm (actually send macro steps)</label>
+  <button class="go" data-action="macro.run">Run macro</button><div class="out" id="o_macro"></div>`,
+  starter(){
+    if($("mc_doc")) $("mc_doc").value = JSON.stringify({
+      name: "login-macro",
+      steps: [{ name: "csrf", method: "GET", url: "https://example.org/login", headers: [], body: "", extract: [{ kind: "set_cookie", var: "sid", cookie: "session" }] }],
+      inject: [{ kind: "cookie", var: "sid", cookie: "session" }]
+    }, null, 2);
+  },
+  async run(){
+    try{
+      let doc; try{ doc = JSON.parse(v("mc_doc")||"{}"); }catch(_){ throw new Error("Macro JSON is invalid"); }
+      const j = await api("/api/macro_run",{macro:doc,confirm:ck("mc_c")});
+      if(j.status==="confirmation_required"){ out("o_macro",'<div class="err">'+esc(j.reason)+'</div>'); return; }
+      out("o_macro",'<p class="hint">Ran '+j.steps_run+' step(s) · extracted vars: '+esc((j.extracted_vars||[]).join(", ")||"none")+'</p><pre class="out">'+esc(JSON.stringify(j.session,null,2))+'</pre>');
+    }catch(e){ err("o_macro",e); }
+  }};
 
 
 S.autopilot = {html:`<h2>Autopilot</h2><p class="hint">One-shot recon + active sweep: fingerprint the stack, run every active check (incl. the HTTP method audit), optionally fuzz the suggested payload categories, and bucket responses by status. Active · in-scope · confirm to send.</p>
@@ -1400,7 +1609,11 @@ async function inspect(id) {
     if (inspector !== selection) return;
     Object.assign(inspector, result);
     const {exchange} = result.preview;
-    out("inspector-content", '<p class="mono inspector-subtitle">' + esc(exchange.request.method) + " " + esc(exchange.request.url) + '</p>'
+    out("inspector-content", '<div class="quick-bar">'
+      + button("→ Send to Repeater", 'data-send-repeater="' + esc(id) + '"', "go small")
+      + button("→ Active Scan", 'data-send-activescan="' + esc(exchange.request.url) + '"', "ghost small")
+      + button("→ Ask Copilot", 'data-send-copilot="' + esc(id) + '"', "ghost small")
+      + '</div><p class="mono inspector-subtitle">' + esc(exchange.request.method) + " " + esc(exchange.request.url) + '</p>'
       + '<div class="row"><div><label for="message-side">Message</label><select id="message-side"><option value="request">Request</option>'
       + (exchange.response ? '<option value="response">Response</option>' : "") + '</select></div>'
       + '<div><label for="message-view">View</label><select id="message-view"><option value="structured">Structured</option><option value="raw">Reconstructed raw</option>'
@@ -1436,7 +1649,7 @@ function show(id, { push = true, focus = true, enter = true } = {}) {
   let section = $("sec_" + id);
   if (!section) {
     section = document.createElement("section");
-    section.className = "surface section-shell" + (["status", "history", "query", "tasks", "findings", "inventory"].includes(id) ? " wide-view" : "");
+    section.className = "surface section-shell" + (["status", "history", "query", "tasks", "findings", "inventory", "replay", "report", "copilot", "team", "macro"].includes(id) ? " wide-view" : "");
     section.id = "sec_" + id;
     section.innerHTML = S[id].html;
     $("panels").appendChild(section);
@@ -1444,7 +1657,7 @@ function show(id, { push = true, focus = true, enter = true } = {}) {
   section.hidden = false;
   if (push && switched) history.pushState(null, "", "#" + id);
   if (switched) {
-    for (const checkbox of [$('r_c'), $('f_c'), $('ap_c'), $('rt_c'), $('ds_c'), $('as_c'), $('cr_c')]) {
+    for (const checkbox of [$('r_c'), $('f_c'), $('ap_c'), $('rt_c'), $('ds_c'), $('as_c'), $('cr_c'), $('mc_c')]) {
       if (checkbox) checkbox.checked = false;
     }
     window.scrollTo(0, 0);
@@ -1524,6 +1737,19 @@ document.addEventListener("click", event => {
     S.query.loadSaved();
   } else if (data.deleteQuery) {
     act(target, () => S.library.remove(data.deleteQuery), "o_library");
+  } else if (data.replayTab !== undefined) {
+    S.replay.switchTab(Number(data.replayTab));
+  } else if (data.replayClose !== undefined) {
+    S.replay.closeTab(Number(data.replayClose));
+  } else if (data.teamAddr) {
+    if ($("tm_peer")) $("tm_peer").value = data.teamAddr;
+  } else if (data.sendRepeater) {
+    const ex = inspector?.preview?.exchange;
+    if (ex) { $("inspector").close(); S.replay.sendFromExchange(ex); }
+  } else if (data.sendActivescan) {
+    $("inspector").close(); show("activescan"); if ($("as_url")) $("as_url").value = data.sendActivescan;
+  } else if (data.sendCopilot) {
+    $("inspector").close(); show("copilot"); if ($("cp_ex")) $("cp_ex").value = data.sendCopilot;
   }
 });
 document.addEventListener("change", event => {
@@ -1556,6 +1782,9 @@ document.addEventListener("keydown", event => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
     openSearch();
+  } else if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && current === "replay") {
+    event.preventDefault();
+    S.replay.run();
   } else if (event.key === "Enter" && event.target.id === "tool-search") {
     $("tool-results").querySelector("button")?.click();
   } else if (event.key === "Enter" && ["history_q", "query_q"].includes(event.target.id)) {

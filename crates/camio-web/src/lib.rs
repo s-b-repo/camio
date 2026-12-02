@@ -240,6 +240,12 @@ fn route(
         "/api/crawl" => api_crawl(cfg, engine, &args),
         "/api/encode_chain" => api_encode_chain(&args),
         "/api/attack_chains" => api_attack_chains(cfg, &args),
+        "/api/pro_status" => Ok(api_pro_status(&args)),
+        "/api/report_pdf" => api_report_pdf(cfg, &args),
+        "/api/team_discover" => api_team_discover(&args),
+        "/api/team_sync" => api_team_sync(cfg, &args),
+        "/api/copilot" => api_copilot(cfg, &args),
+        "/api/macro_run" => api_macro_run(cfg, engine, &args),
         other => match workbench::dispatch(cfg, other, &args) {
             Some(result) => result,
             None => return error_response(404, "unknown endpoint"),
@@ -2008,6 +2014,369 @@ fn api_attack_chains(cfg: &WebConfig, _args: &Value) -> Result<Value, String> {
     Ok(json!({ "finding_count": findings.len(), "chains": chains }))
 }
 
+// --- Pro extension: status, Management PDF (paid), LAN P2P team sync (paid) ---
+
+fn api_pro_status(args: &Value) -> Value {
+    let license = args.get("license_key").and_then(Value::as_str);
+    let st = camio_core::pro_status(license);
+    json!(st)
+}
+
+fn api_report_pdf(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
+    use base64::Engine as _;
+    let license = args.get("license_key").and_then(Value::as_str);
+    let executive_note = args
+        .get("executive_note")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state = match args.get("status").and_then(Value::as_str) {
+        None | Some("") | Some("all") => None,
+        Some("open") => Some(camio_store::ReviewState::Open),
+        Some("confirmed") => Some(camio_store::ReviewState::Confirmed),
+        Some("resolved") => Some(camio_store::ReviewState::Resolved),
+        Some("dismissed") => Some(camio_store::ReviewState::Dismissed),
+        Some(other) => return Err(format!("unknown status `{other}`")),
+    };
+    let store = open(cfg)?;
+    let ws = store.workspace().map_err(|e| e.to_string())?;
+    let reviews = store
+        .finding_reviews(state, 0, 500)
+        .map_err(|e| e.to_string())?;
+    let findings_raw: Vec<camio_core::Finding> =
+        reviews.iter().map(|r| r.finding.clone()).collect();
+    let chains = camio_automate::suggest_attack_chains(&findings_raw);
+
+    let scope_includes: Vec<String> = cfg
+        .scope
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.include)
+        .map(|r| r.query.source().to_string())
+        .collect();
+    let req = camio_core::ManagementPdfRequest {
+        project_name: ws.project.name,
+        generated_at_ms: camio_core::approval::now_ms(),
+        scope_summary: if scope_includes.is_empty() {
+            "Default scope".to_string()
+        } else {
+            scope_includes.join(", ")
+        },
+        executive_note,
+        findings: reviews
+            .iter()
+            .map(|r| camio_core::PdfFindingItem {
+                id: r.finding.id.0,
+                title: r.finding.title.clone(),
+                rule: r.finding.rule.clone(),
+                severity: r.finding.severity,
+                confidence: r.finding.confidence,
+                review_state: r.state.as_str().to_string(),
+                detail: r.finding.detail.clone(),
+                evidence_count: r.finding.evidence.len(),
+            })
+            .collect(),
+        attack_chains: chains
+            .into_iter()
+            .map(|c| camio_core::PdfChainItem {
+                name: c.name,
+                severity: c.severity,
+                rationale: c.rationale,
+                steps: c.steps,
+            })
+            .collect(),
+    };
+    let pdf_bytes = camio_core::generate_management_pdf(license, &req)?;
+    Ok(json!({
+        "filename": "camio-management-report.pdf",
+        "count": req.findings.len(),
+        "pdf_base64": base64::engine::general_purpose::STANDARD.encode(&pdf_bytes),
+    }))
+}
+
+fn api_team_discover(args: &Value) -> Result<Value, String> {
+    let license = args.get("license_key").and_then(Value::as_str);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(1500);
+    let peers = camio_core::team_discover(license, timeout_ms)?;
+    Ok(json!({ "peers": peers }))
+}
+
+fn api_team_sync(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
+    let license = args.get("license_key").and_then(Value::as_str);
+    let peer_addr = args
+        .get("peer_addr")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing peer_addr (host:port)")?;
+    let team_secret = args
+        .get("team_secret")
+        .and_then(Value::as_str)
+        .filter(|s| s.trim().len() >= 8)
+        .ok_or("team_secret must be at least 8 characters")?;
+
+    let mut store = open(cfg)?;
+    let ws = store.workspace().map_err(|e| e.to_string())?;
+    let reviews = store
+        .finding_reviews(None, 0, 500)
+        .map_err(|e| e.to_string())?;
+    let scope_includes: Vec<String> = cfg
+        .scope
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.include)
+        .map(|r| r.query.source().to_string())
+        .collect();
+    let scope_excludes: Vec<String> = cfg
+        .scope
+        .rules
+        .iter()
+        .filter(|r| r.enabled && !r.include)
+        .map(|r| r.query.source().to_string())
+        .collect();
+    let snapshot = camio_core::TeamSnapshot {
+        project_name: ws.project.name.clone(),
+        peer_id: format!("web-{}", std::process::id()),
+        updated_at_ms: camio_core::approval::now_ms(),
+        findings: reviews
+            .iter()
+            .map(|r| camio_core::SyncedFinding {
+                sync_key: format!(
+                    "{}:{}",
+                    r.finding.rule.as_deref().unwrap_or("finding"),
+                    r.finding.title
+                ),
+                title: r.finding.title.clone(),
+                rule: r.finding.rule.clone(),
+                severity: r.finding.severity,
+                confidence: r.finding.confidence,
+                detail: r.finding.detail.clone(),
+                updated_at_ms: r.last_seen_at_ms,
+            })
+            .collect(),
+        reviews: reviews
+            .iter()
+            .map(|r| camio_core::SyncedReview {
+                sync_key: format!(
+                    "{}:{}",
+                    r.finding.rule.as_deref().unwrap_or("finding"),
+                    r.finding.title
+                ),
+                state: r.state.as_str().to_string(),
+                note: r.note.clone(),
+                updated_at_ms: r.last_seen_at_ms,
+            })
+            .collect(),
+        scope_includes,
+        scope_excludes,
+        shared_exchanges: Vec::new(),
+    };
+
+    let outcome = camio_core::team_sync(license, peer_addr, team_secret, &snapshot)?;
+
+    // Import any newly received findings that aren't already in local store.
+    let existing_keys: std::collections::HashSet<String> = reviews
+        .iter()
+        .map(|r| {
+            format!(
+                "{}:{}",
+                r.finding.rule.as_deref().unwrap_or("finding"),
+                r.finding.title
+            )
+        })
+        .collect();
+    let mut imported_findings = 0usize;
+    let now_ms = camio_core::approval::now_ms();
+    for sf in &outcome.merged.findings {
+        if !existing_keys.contains(&sf.sync_key) {
+            let f = Finding {
+                id: camio_core::FindingId(0),
+                title: sf.title.clone(),
+                severity: sf.severity,
+                confidence: sf.confidence,
+                detail: sf.detail.clone(),
+                evidence: Vec::new(),
+                created_at_ms: now_ms,
+                rule: sf.rule.clone(),
+            };
+            if store.insert_finding(&f).is_ok() {
+                imported_findings += 1;
+            }
+        }
+    }
+
+    Ok(json!({
+        "peer_id": outcome.peer_id,
+        "sent_items": outcome.sent_items,
+        "received_items": outcome.received_items,
+        "imported_findings": imported_findings,
+        "merged_findings": outcome.merged.findings.len(),
+        "scope_includes": outcome.merged.scope_includes,
+    }))
+}
+
+// --- AI Copilot & Auth Macro runner -----------------------------------------
+
+fn api_copilot(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
+    let question = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("enter a question or testing goal for Copilot")?;
+    let exchange_id = args.get("exchange_id").and_then(Value::as_i64);
+    let inline_req = args
+        .get("request_summary")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let store = open(cfg)?;
+    let exchange_summary = if let Some(id) = exchange_id {
+        if let Some(ex) = store
+            .get(camio_core::ExchangeId(id))
+            .map_err(|e| e.to_string())?
+        {
+            let status = ex
+                .response
+                .as_ref()
+                .map(|r| r.status.to_string())
+                .unwrap_or_else(|| "no response".to_string());
+            let body = ex
+                .response
+                .as_ref()
+                .map(|r| r.body.as_text())
+                .unwrap_or_default();
+            format!(
+                "{} {} -> {status}\nBody snippet:\n{}",
+                ex.request.method,
+                ex.request.url,
+                body.chars().take(1500).collect::<String>()
+            )
+        } else {
+            inline_req.to_string()
+        }
+    } else {
+        inline_req.to_string()
+    };
+
+    let findings = store.list_findings().map_err(|e| e.to_string())?;
+    let findings_summary: String = findings
+        .iter()
+        .take(20)
+        .map(|f| {
+            format!(
+                "- [{}] {} ({})",
+                f.severity.as_str(),
+                f.title,
+                f.rule.as_deref().unwrap_or("check")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let ai_cfg = camio_ai::AiConfig::from_env();
+    let mut ai_note: Option<String> = None;
+    if ai_cfg.is_ready() {
+        match camio_ai::AiClient::new(ai_cfg)
+            .map_err(|e| e.to_string())
+            .and_then(|client| {
+                camio_ai::run_copilot(&client, &exchange_summary, &findings_summary, question)
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(answer) => return Ok(json!({ "mode": "ai", "answer": answer })),
+            Err(e) => {
+                ai_note = Some(e);
+            }
+        }
+    }
+
+    // Deterministic offline guidance when no external/local LLM is reachable.
+    let mut offline = String::from(
+        "AI provider is not reachable (set NVIDIA_API_KEY, OPENAI_API_KEY, or start Ollama). \
+         Offline Copilot analysis:\n",
+    );
+    if let Some(reason) = ai_note {
+        offline.push_str(&format!("(Fallback reason: {reason})\n"));
+    }
+    if !exchange_summary.is_empty() {
+        offline.push_str("\n• Active exchange detected: run `Discover inputs` + `Active scan` (or `Fuzz`) on query/JSON/XML/multipart inputs.");
+    }
+    if findings.is_empty() {
+        offline.push_str("\n• No stored findings yet: run Passive Review or Headless DAST on your primary target.");
+    } else {
+        let chains = camio_automate::suggest_attack_chains(&findings);
+        offline.push_str(&format!(
+            "\n• {} stored finding(s), {} attack chain(s) identified.",
+            findings.len(),
+            chains.len()
+        ));
+        for ch in chains.iter().take(3) {
+            offline.push_str(&format!("\n  - Chain [{}]: {}", ch.severity, ch.name));
+        }
+    }
+    Ok(json!({ "mode": "offline", "answer": offline }))
+}
+
+fn api_macro_run(
+    cfg: &WebConfig,
+    engine: &dyn RequestEngine,
+    args: &Value,
+) -> Result<Value, String> {
+    let confirm = args
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let doc_val = args.get("macro").ok_or("missing `macro` object")?;
+    let mac: camio_automate::AuthMacro =
+        serde_json::from_value(doc_val.clone()).map_err(|e| format!("invalid macro JSON: {e}"))?;
+    if mac.steps.is_empty() {
+        return Err("auth macro has no steps".into());
+    }
+    for step in &mac.steps {
+        let decision = cfg.scope.decide(&HttpExchange::new(
+            HttpRequest::get(&step.url),
+            Source::Automate,
+        ));
+        match cfg
+            .policy
+            .gate_action_with(ActionClass::Active, &cfg.scope, decision, confirm)
+        {
+            PolicyOutcome::Deny(reason) => {
+                return Err(format!("step `{}` refused: {reason}", step.name));
+            }
+            PolicyOutcome::NeedsConfirmation(reason) => {
+                return Ok(json!({
+                    "status": "confirmation_required",
+                    "reason": reason,
+                    "steps": mac.steps.len(),
+                }));
+            }
+            PolicyOutcome::Allow => {}
+        }
+    }
+
+    let session = camio_automate::run_auth_macro(&mac, &|req| {
+        if !cfg
+            .scope
+            .decide(&HttpExchange::new(req.clone(), Source::Automate))
+            .is_sendable()
+        {
+            return None;
+        }
+        engine.send(req, Source::Automate).ok()
+    })?;
+
+    Ok(json!({
+        "status": "ok",
+        "steps_run": session.steps_run,
+        "extracted_vars": session.vars.keys().cloned().collect::<Vec<_>>(),
+        "session": session,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2058,5 +2427,81 @@ mod tests {
     fn workflow_validate_rejects_malformed_json() {
         let out = api_workflow_validate(&json!({ "doc": "{not json" }));
         assert!(out.is_err());
+    }
+
+    fn temp_cfg(label: &str) -> WebConfig {
+        let dir = std::env::temp_dir().join(format!(
+            "camio-web-test-{label}-{}",
+            camio_core::approval::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        WebConfig {
+            addr: "127.0.0.1:0".to_string(),
+            db: dir.join("test.db"),
+            profile: FingerprintProfile::new("test", "135.0"),
+            scope: Scope::new(),
+            policy: Policy::default(),
+        }
+    }
+
+    #[test]
+    fn pro_status_reports_entitlements_and_pdf_requires_license() {
+        let cfg = temp_cfg("pro");
+        let status = api_pro_status(&json!({ "license_key": "invalid-token" }));
+        assert_eq!(status["licensed"], false);
+        assert!(status["note"].is_string());
+
+        let pdf_res = api_report_pdf(&cfg, &json!({ "license_key": "invalid-token" }));
+        assert!(
+            pdf_res.is_err(),
+            "unlicensed/invalid token must not mint PDF"
+        );
+        if let Some(dir) = cfg.db.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn copilot_offline_guidance_and_macro_confirmation_gate() {
+        let mut cfg = temp_cfg("copilot");
+        cfg.policy.allow_active = true;
+        if let Ok(rule) = camio_core::ScopeRule::include("req.host:app.example.com") {
+            cfg.scope = cfg.scope.with_rule(rule);
+        }
+        let out = api_copilot(
+            &cfg,
+            &json!({
+                "question": "Suggest IDOR tests",
+                "request_summary": "GET https://app.example.com/api/users/42"
+            }),
+        )
+        .expect("copilot offline ok");
+        assert!(out["answer"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Offline Copilot"));
+
+        let engine = DryRunEngine::new(FingerprintSpec::from_profile(&cfg.profile));
+        let macro_doc = json!({
+            "confirm": false,
+            "macro": {
+                "name": "login",
+                "steps": [{
+                    "name": "auth",
+                    "method": "POST",
+                    "url": "https://app.example.com/login",
+                    "headers": [],
+                    "body": "",
+                    "extract": []
+                }],
+                "inject": []
+            }
+        });
+        let gated =
+            api_macro_run(&cfg, &engine, &macro_doc).expect("gate returns confirmation object");
+        assert_eq!(gated["status"], "confirmation_required");
+        if let Some(dir) = cfg.db.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

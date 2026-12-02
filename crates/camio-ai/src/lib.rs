@@ -50,8 +50,9 @@ pub mod message;
 pub mod prompt;
 
 pub use assist::{
-    attack_plan_prompt, parse_mutation_list, payload_mutations_prompt, redact_untrusted,
-    run_attack_plan, run_payload_mutations, run_triage, triage_prompt,
+    attack_plan_prompt, copilot_prompt, parse_mutation_list, payload_mutations_prompt,
+    redact_untrusted, run_attack_plan, run_copilot, run_payload_mutations, run_triage,
+    run_waf_bypass, triage_prompt, waf_bypass_prompt,
 };
 pub use captcha_ocr::{
     solve as solve_captcha, tesseract_available, ImageFormat, OcrBackend, OcrConfig, OcrError,

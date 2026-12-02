@@ -22,6 +22,7 @@ pub mod fingerprint;
 pub mod matchreplace;
 pub mod model;
 pub mod policy;
+pub mod pro_bridge;
 pub mod rate;
 pub mod rng;
 pub mod sbom;
@@ -62,6 +63,11 @@ pub use model::{
     Severity, Source, Target, Task, TaskId, TaskState, Timings,
 };
 pub use policy::{ActionClass, Policy, PolicyOutcome};
+pub use pro_bridge::{
+    find_pro_binary, generate_management_pdf, merge_snapshots, pro_status, resolve_license_key,
+    run_team_host, team_discover, team_sync, ManagementPdfRequest, PdfChainItem, PdfFindingItem,
+    ProStatus, SyncedFinding, SyncedReview, TeamPeer, TeamSnapshot, TeamSyncOutcome,
+};
 pub use rate::RateLimiter;
 pub use scope::{Scope, ScopeRule};
 pub use secretbox::{SecretboxError, DEFAULT_PBKDF2_ITERS};

@@ -271,6 +271,87 @@ pub fn run_triage(client: &AiClient, findings_summary: &str) -> Result<String, A
     client.complete(&system, &user)
 }
 
+// --- 4. Interactive Copilot & WAF-bypass assist -----------------------------
+
+/// Build the `(system, user)` prompt pair for the interactive **Copilot**
+/// panel (exchange context + findings + operator question).
+pub fn copilot_prompt(
+    exchange_summary: &str,
+    findings_summary: &str,
+    question: &str,
+) -> (String, String) {
+    let system = "You are Camio Copilot, an interactive penetration-testing assistant supporting \
+an AUTHORIZED, scoped security assessment. Given the active HTTP exchange, current workspace \
+findings, and the operator's question, propose concrete, surgical next tests: exact parameter/header \
+mutations, CamioQL queries, auth/session checks, or active/OAST verification steps. Keep all advice \
+concise, structured, and strictly within authorized scope."
+        .to_string();
+
+    let mut user = String::new();
+    if !exchange_summary.trim().is_empty() {
+        user.push_str("Active exchange:\n");
+        user.push_str(&redact_untrusted(exchange_summary, UNTRUSTED_MAX));
+        user.push_str("\n\n");
+    }
+    if !findings_summary.trim().is_empty() {
+        user.push_str("Current findings:\n");
+        user.push_str(&redact_untrusted(findings_summary, UNTRUSTED_MAX));
+        user.push_str("\n\n");
+    }
+    user.push_str("Operator request:\n");
+    user.push_str(&redact_untrusted(question, UNTRUSTED_MAX));
+    (system, user)
+}
+
+/// Run the interactive **Copilot** assistant against `client`.
+pub fn run_copilot(
+    client: &AiClient,
+    exchange_summary: &str,
+    findings_summary: &str,
+    question: &str,
+) -> Result<String, AiError> {
+    let (system, user) = copilot_prompt(exchange_summary, findings_summary, question);
+    client.complete(&system, &user)
+}
+
+/// Build the `(system, user)` prompt pair for targeted **WAF-bypass** mutation
+/// generation when an observed probe was blocked (403/406/429).
+pub fn waf_bypass_prompt(
+    waf_vendor: &str,
+    base_payload: &str,
+    blocked_status: u16,
+    context_hint: Option<&str>,
+) -> (String, String) {
+    let system = "You are a WAF-evasion testing assistant supporting AUTHORIZED penetration testing. \
+Given the detected WAF, blocked payload, HTTP status, and injection context, return up to 8 \
+bypass variants using distinct techniques (encoding chains, parser differentials, whitespace/comment \
+obfuscation, Unicode normalization, chunking/HPP hints). Output ONE payload variant per line with \
+no commentary or code fences."
+        .to_string();
+    let mut user = format!(
+        "WAF: {}\nBlocked HTTP status: {blocked_status}\nBase payload:\n{}\n",
+        redact_untrusted(waf_vendor, 200),
+        redact_untrusted(base_payload, 2000),
+    );
+    if let Some(hint) = context_hint {
+        user.push_str(&format!("\nContext: {}\n", redact_untrusted(hint, 2000)));
+    }
+    (system, user)
+}
+
+/// Run **WAF-bypass** mutation generation against `client`.
+pub fn run_waf_bypass(
+    client: &AiClient,
+    waf_vendor: &str,
+    base_payload: &str,
+    blocked_status: u16,
+    context_hint: Option<&str>,
+) -> Result<Vec<String>, AiError> {
+    let (system, user) = waf_bypass_prompt(waf_vendor, base_payload, blocked_status, context_hint);
+    let reply = client.complete(&system, &user)?;
+    Ok(parse_mutation_list(&reply))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

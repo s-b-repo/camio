@@ -47,6 +47,7 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
         &[
             (Surface::Replay, "Repeater"),
             (Surface::Fuzz, "Intruder"),
+            (Surface::Macro, "Auth macros"),
             (Surface::Sequencer, "Sequencer"),
         ],
     ),
@@ -59,6 +60,7 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Autopilot, "Autopilot"),
             (Surface::Findings, "Findings"),
             (Surface::Report, "Report"),
+            (Surface::Team, "Team sync (Pro)"),
             (Surface::Import, "Import"),
             (Surface::Integrations, "Integrations"),
         ],
@@ -128,6 +130,14 @@ pub(super) struct Workbench {
     saved_exchanges: Vec<SavedExchange>,
     library_offset: usize,
     review_limit: usize,
+    report_path: String,
+    pdf_path: String,
+    pdf_exec_note: String,
+    pro_license: String,
+    pro_status_cache: Option<camio_core::ProStatus>,
+    team_peer_addr: String,
+    team_secret: String,
+    team_peers: Vec<camio_core::TeamPeer>,
 }
 
 impl Default for Workbench {
@@ -166,6 +176,14 @@ impl Default for Workbench {
             saved_exchanges: Vec::new(),
             library_offset: 0,
             review_limit: 200,
+            report_path: "camio-report.md".to_string(),
+            pdf_path: "camio-management-report.pdf".to_string(),
+            pdf_exec_note: String::new(),
+            pro_license: String::new(),
+            pro_status_cache: None,
+            team_peer_addr: "127.0.0.1:47892".to_string(),
+            team_secret: String::new(),
+            team_peers: Vec::new(),
         }
     }
 }
@@ -219,6 +237,12 @@ impl CamioApp {
             Surface::Library => {
                 self.reload_queries();
                 self.reload_saved_exchanges();
+            }
+            Surface::Report | Surface::Team => {
+                if self.workbench.pro_status_cache.is_none() {
+                    let key = self.pro_license_opt();
+                    self.workbench.pro_status_cache = Some(camio_core::pro_status(key.as_deref()));
+                }
             }
             Surface::Settings if self.workbench.summary.is_none() => self.refresh_overview(),
             _ => {}
@@ -683,6 +707,7 @@ impl CamioApp {
         };
         let mut open = true;
         let mut bookmark = None;
+        let mut handoff: Option<Surface> = None;
         let id = inspector.preview.exchange.id;
         egui::Window::new(format!("Exchange #{id}"))
             .id(egui::Id::new("exchange-inspector"))
@@ -692,6 +717,21 @@ impl CamioApp {
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.label(RichText::new(&inspector.preview.exchange.request.url).monospace());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("→ Repeater").clicked() {
+                        handoff = Some(Surface::Replay);
+                    }
+                    if ui.button("→ Intruder").clicked() {
+                        handoff = Some(Surface::Fuzz);
+                    }
+                    if ui.button("→ Active scan").clicked() {
+                        handoff = Some(Surface::ActiveScan);
+                    }
+                    if ui.button("→ Ask AI Copilot").clicked() {
+                        handoff = Some(Surface::Ai);
+                    }
+                });
+                ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut inspector.response, false, "Request");
                     if inspector.preview.exchange.response.is_some() {
@@ -764,6 +804,14 @@ impl CamioApp {
                         "Removed from the library.".into()
                     }
                 }));
+            }
+        }
+        if let Some(target) = handoff {
+            if let Some(insp) = &self.workbench.inspector {
+                let ex = insp.preview.exchange.clone();
+                self.load_exchange_into_workbench(&ex);
+                self.ai_exchange_id = Some(ex.id.0);
+                self.navigate(target);
             }
         }
     }
@@ -878,39 +926,373 @@ impl CamioApp {
         Ok(out)
     }
 
+    fn pro_license_opt(&self) -> Option<String> {
+        let trimmed = self.workbench.pro_license.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
     pub(super) fn report_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Report export");
         ui.label(
-            "Export stored findings as a redacted, shareable report (no titles/detail/raw \
-             evidence) — safe for CI or a ticket.",
+            "Free local documentation & technical reports (Markdown, JSON, HTML, SARIF) — safe \
+             for repositories, documentation, and CI.",
         );
-        const FORMATS: [(&str, camio_store::ReportFormat); 4] = [
-            ("Markdown", camio_store::ReportFormat::Markdown),
-            ("JSON", camio_store::ReportFormat::Json),
-            ("HTML", camio_store::ReportFormat::Html),
-            ("SARIF", camio_store::ReportFormat::Sarif),
+        const FORMATS: [(&str, camio_store::ReportFormat, &str); 4] = [
+            (
+                "Markdown (.md)",
+                camio_store::ReportFormat::Markdown,
+                "camio-report.md",
+            ),
+            ("JSON", camio_store::ReportFormat::Json, "camio-report.json"),
+            ("HTML", camio_store::ReportFormat::Html, "camio-report.html"),
+            (
+                "SARIF",
+                camio_store::ReportFormat::Sarif,
+                "camio-report.sarif.json",
+            ),
         ];
         ui.horizontal_wrapped(|ui| {
             ui.label("Format");
-            for (i, (label, _)) in FORMATS.iter().enumerate() {
-                ui.selectable_value(&mut self.report_fmt, i, *label);
+            for (i, (label, _, default_name)) in FORMATS.iter().enumerate() {
+                if ui
+                    .selectable_value(&mut self.report_fmt, i, *label)
+                    .clicked()
+                {
+                    self.workbench.report_path = (*default_name).to_string();
+                }
             }
         });
-        if ui.button("Build report").clicked() {
-            let fmt = FORMATS
-                .get(self.report_fmt)
-                .map(|(_, f)| *f)
-                .unwrap_or(camio_store::ReportFormat::Markdown);
-            self.out = match self.open().and_then(|store| {
-                store
-                    .finding_report(None)
-                    .and_then(|r| r.render(fmt))
-                    .map_err(message)
-            }) {
-                Ok(text) => Output::Text(text),
-                Err(error) => Output::Error(error),
-            };
+        ui.horizontal(|ui| {
+            ui.label("Output file:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workbench.report_path).desired_width(240.0),
+            );
+            if ui.button("Preview report").clicked() {
+                let fmt = FORMATS
+                    .get(self.report_fmt)
+                    .map(|(_, f, _)| *f)
+                    .unwrap_or(camio_store::ReportFormat::Markdown);
+                self.out = match self.open().and_then(|store| {
+                    store
+                        .finding_report(None)
+                        .and_then(|r| r.render(fmt))
+                        .map_err(message)
+                }) {
+                    Ok(text) => Output::Text(text),
+                    Err(error) => Output::Error(error),
+                };
+            }
+            if ui.button("Save file").clicked() {
+                let fmt = FORMATS
+                    .get(self.report_fmt)
+                    .map(|(_, f, _)| *f)
+                    .unwrap_or(camio_store::ReportFormat::Markdown);
+                let dest = self.workbench.report_path.trim().to_string();
+                let res = self.open().and_then(|store| {
+                    let rendered = store
+                        .finding_report(None)
+                        .and_then(|r| r.render(fmt))
+                        .map_err(message)?;
+                    std::fs::write(&dest, rendered.as_bytes()).map_err(message)?;
+                    Ok(format!("Wrote {} bytes to {}", rendered.len(), dest))
+                });
+                self.out = match res {
+                    Ok(msg) => Output::Text(msg),
+                    Err(error) => Output::Error(error),
+                };
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.heading("Management PDF Report (Camio Pro)");
+        ui.label(
+            "Executive risk posture, compound attack chains, and prioritized remediation register \
+             rendered by the private hardened camio-pro extension.",
+        );
+        self.pro_license_bar(ui);
+        ui.horizontal(|ui| {
+            ui.label("PDF output path:");
+            ui.add(egui::TextEdit::singleline(&mut self.workbench.pdf_path).desired_width(260.0));
+        });
+        ui.label("Executive note (optional)");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.workbench.pdf_exec_note)
+                .desired_width(f32::INFINITY)
+                .desired_rows(2),
+        );
+        if ui.button("Generate Management PDF (Pro)").clicked() {
+            self.run_management_pdf();
         }
+    }
+
+    fn pro_license_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("License key:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workbench.pro_license)
+                    .hint_text("CAMIO-PRO.<payload>.<sig> (or CAMIO_PRO_LICENSE)")
+                    .desired_width(300.0),
+            );
+            if ui.button("Verify license").clicked() {
+                let key = self.pro_license_opt();
+                self.workbench.pro_status_cache = Some(camio_core::pro_status(key.as_deref()));
+            }
+        });
+        if let Some(st) = &self.workbench.pro_status_cache {
+            let color = if st.licensed {
+                Color32::from_rgb(63, 185, 80)
+            } else {
+                Color32::from_rgb(210, 153, 34)
+            };
+            ui.colored_label(
+                color,
+                format!(
+                    "camio-pro: {} · licensed: {} · {}",
+                    if st.available { "detected" } else { "missing" },
+                    st.licensed,
+                    st.note
+                ),
+            );
+        }
+    }
+
+    fn run_management_pdf(&mut self) {
+        let key = self.pro_license_opt();
+        let dest = self.workbench.pdf_path.trim().to_string();
+        if dest.is_empty() {
+            self.out = Output::Error("specify a PDF output path".into());
+            return;
+        }
+        let res = self.open().and_then(|store| {
+            let ws = store.workspace().map_err(message)?;
+            let reviews = store.finding_reviews(None, 0, 500).map_err(message)?;
+            let raw: Vec<Finding> = reviews.iter().map(|r| r.finding.clone()).collect();
+            let chains = camio_automate::suggest_attack_chains(&raw);
+            let scope_includes: Vec<String> = self
+                .cfg
+                .scope
+                .rules
+                .iter()
+                .filter(|r| r.enabled && r.include)
+                .map(|r| r.query.source().to_string())
+                .collect();
+            let req = camio_core::ManagementPdfRequest {
+                project_name: ws.project.name,
+                generated_at_ms: camio_core::approval::now_ms(),
+                scope_summary: if scope_includes.is_empty() {
+                    "Default scope".to_string()
+                } else {
+                    scope_includes.join(", ")
+                },
+                executive_note: self.workbench.pdf_exec_note.clone(),
+                findings: reviews
+                    .iter()
+                    .map(|r| camio_core::PdfFindingItem {
+                        id: r.finding.id.0,
+                        title: r.finding.title.clone(),
+                        rule: r.finding.rule.clone(),
+                        severity: r.finding.severity,
+                        confidence: r.finding.confidence,
+                        review_state: r.state.as_str().to_string(),
+                        detail: r.finding.detail.clone(),
+                        evidence_count: r.finding.evidence.len(),
+                    })
+                    .collect(),
+                attack_chains: chains
+                    .into_iter()
+                    .map(|c| camio_core::PdfChainItem {
+                        name: c.name,
+                        severity: c.severity,
+                        rationale: c.rationale,
+                        steps: c.steps,
+                    })
+                    .collect(),
+            };
+            let bytes = camio_core::generate_management_pdf(key.as_deref(), &req)?;
+            std::fs::write(&dest, &bytes).map_err(message)?;
+            self.workbench.pro_status_cache = Some(camio_core::pro_status(key.as_deref()));
+            Ok(format!(
+                "Generated Management PDF ({} bytes, {} finding(s), {} attack chain(s)) -> {}",
+                bytes.len(),
+                req.findings.len(),
+                req.attack_chains.len(),
+                dest
+            ))
+        });
+        self.out = match res {
+            Ok(msg) => Output::Text(msg),
+            Err(error) => Output::Error(error),
+        };
+    }
+
+    pub(super) fn team_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("LAN P2P Team Sync (Camio Pro)");
+        ui.label(
+            "Share findings, triage notes, review states, and scope rules across teammates over \
+             encrypted LAN TCP (X25519 + PSK + ChaCha20-Poly1305).",
+        );
+        self.pro_license_bar(ui);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Peer address:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workbench.team_peer_addr).desired_width(210.0),
+            );
+            ui.label("Team secret:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workbench.team_secret)
+                    .password(true)
+                    .hint_text("min 8 chars")
+                    .desired_width(180.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Discover LAN peers").clicked() {
+                let key = self.pro_license_opt();
+                match camio_core::team_discover(key.as_deref(), 1500) {
+                    Ok(peers) => {
+                        let count = peers.len();
+                        self.workbench.team_peers = peers;
+                        self.out = Output::Text(format!("Discovered {count} LAN peer(s)."));
+                    }
+                    Err(e) => self.out = Output::Error(e),
+                }
+            }
+            if ui.button("Sync findings & reviews").clicked() {
+                self.run_team_sync();
+            }
+        });
+        if !self.workbench.team_peers.is_empty() {
+            ui.separator();
+            ui.label("Discovered peers (click to select):");
+            let mut chosen = None;
+            for p in &self.workbench.team_peers {
+                let label = format!("{} @ {} ({})", p.peer_id, p.addr, p.project_name);
+                if ui.selectable_label(false, label).clicked() {
+                    chosen = Some(p.addr.clone());
+                }
+            }
+            if let Some(addr) = chosen {
+                self.workbench.team_peer_addr = addr;
+            }
+        }
+    }
+
+    fn run_team_sync(&mut self) {
+        let key = self.pro_license_opt();
+        let peer_addr = self.workbench.team_peer_addr.trim().to_string();
+        let secret = self.workbench.team_secret.trim().to_string();
+        if peer_addr.is_empty() || secret.len() < 8 {
+            self.out = Output::Error(
+                "enter peer address (host:port) and team secret (min 8 chars)".into(),
+            );
+            return;
+        }
+        let res = self.open().and_then(|mut store| {
+            let ws = store.workspace().map_err(message)?;
+            let reviews = store.finding_reviews(None, 0, 500).map_err(message)?;
+            let scope_includes: Vec<String> = self
+                .cfg
+                .scope
+                .rules
+                .iter()
+                .filter(|r| r.enabled && r.include)
+                .map(|r| r.query.source().to_string())
+                .collect();
+            let scope_excludes: Vec<String> = self
+                .cfg
+                .scope
+                .rules
+                .iter()
+                .filter(|r| r.enabled && !r.include)
+                .map(|r| r.query.source().to_string())
+                .collect();
+            let snap = camio_core::TeamSnapshot {
+                project_name: ws.project.name.clone(),
+                peer_id: format!("desktop-{}", std::process::id()),
+                updated_at_ms: camio_core::approval::now_ms(),
+                findings: reviews
+                    .iter()
+                    .map(|r| camio_core::SyncedFinding {
+                        sync_key: format!(
+                            "{}:{}",
+                            r.finding.rule.as_deref().unwrap_or("finding"),
+                            r.finding.title
+                        ),
+                        title: r.finding.title.clone(),
+                        rule: r.finding.rule.clone(),
+                        severity: r.finding.severity,
+                        confidence: r.finding.confidence,
+                        detail: r.finding.detail.clone(),
+                        updated_at_ms: r.last_seen_at_ms,
+                    })
+                    .collect(),
+                reviews: reviews
+                    .iter()
+                    .map(|r| camio_core::SyncedReview {
+                        sync_key: format!(
+                            "{}:{}",
+                            r.finding.rule.as_deref().unwrap_or("finding"),
+                            r.finding.title
+                        ),
+                        state: r.state.as_str().to_string(),
+                        note: r.note.clone(),
+                        updated_at_ms: r.last_seen_at_ms,
+                    })
+                    .collect(),
+                scope_includes,
+                scope_excludes,
+                shared_exchanges: Vec::new(),
+            };
+            let outcome = camio_core::team_sync(key.as_deref(), &peer_addr, &secret, &snap)?;
+            let existing: std::collections::HashSet<String> = reviews
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}:{}",
+                        r.finding.rule.as_deref().unwrap_or("finding"),
+                        r.finding.title
+                    )
+                })
+                .collect();
+            let now_ms = camio_core::approval::now_ms();
+            let mut imported = 0usize;
+            for sf in &outcome.merged.findings {
+                if !existing.contains(&sf.sync_key) {
+                    let f = Finding {
+                        id: FindingId(0),
+                        title: sf.title.clone(),
+                        severity: sf.severity,
+                        confidence: sf.confidence,
+                        detail: sf.detail.clone(),
+                        evidence: Vec::new(),
+                        created_at_ms: now_ms,
+                        rule: sf.rule.clone(),
+                    };
+                    if store.insert_finding(&f).is_ok() {
+                        imported += 1;
+                    }
+                }
+            }
+            Ok(format!(
+                "Synced with peer `{}`: sent {}, received {}, imported {} new finding(s), merged total {}.",
+                outcome.peer_id,
+                outcome.sent_items,
+                outcome.received_items,
+                imported,
+                outcome.merged.findings.len()
+            ))
+        });
+        self.out = match res {
+            Ok(msg) => Output::Text(msg),
+            Err(error) => Output::Error(error),
+        };
     }
 
     pub(super) fn open_review(&mut self, id: TaskId) {

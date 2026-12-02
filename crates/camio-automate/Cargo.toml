@@ -17,3 +17,4 @@ sha2.workspace = true
 # Hardened XML reader for enumerating XML-body injection points (F10). Same
 # pinned 0.41 the importer uses (RUSTSEC-2026-0194/0195 fixed).
 quick-xml.workspace = true
+regex.workspace = true

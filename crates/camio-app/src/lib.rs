@@ -162,10 +162,12 @@ enum Surface {
     Replay,
     Discover,
     Fuzz,
+    Macro,
     Scan,
     Recon,
     Findings,
     Report,
+    Team,
     Convert,
     Comparer,
     Jwt,
@@ -249,6 +251,29 @@ pub(crate) fn pretty_json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|e| format!("could not render: {e}"))
 }
 
+#[derive(Clone)]
+struct ReplayTab {
+    name: String,
+    method: String,
+    url: String,
+    headers: String,
+    body: String,
+    response: String,
+}
+
+impl Default for ReplayTab {
+    fn default() -> Self {
+        Self {
+            name: "Tab #1".to_string(),
+            method: "GET".to_string(),
+            url: String::new(),
+            headers: String::new(),
+            body: String::new(),
+            response: String::new(),
+        }
+    }
+}
+
 struct CamioApp {
     cfg: AppConfig,
     engine: Box<dyn RequestEngine>,
@@ -258,12 +283,14 @@ struct CamioApp {
     workbench: workbench::Workbench,
     inventory: inventory::InventoryPane,
     workflows: workflows::WorkflowView,
-    // request builder
+    // request builder & tabbed Repeater
     url: String,
     method: String,
     headers: String,
     body: String,
     confirm: bool,
+    replay_tabs: Vec<ReplayTab>,
+    replay_active: usize,
     // query / history / scan / sitemap
     query: String,
     limit: String,
@@ -301,6 +328,10 @@ struct CamioApp {
     // AI assistant (optional, BYO key; calls run on a background thread)
     ai_config: AiConfig,
     ai_prompt: String,
+    ai_exchange_id: Option<i64>,
+    waf_vendor: String,
+    waf_payload: String,
+    macro_json: String,
     ai_pending: Option<mpsc::Receiver<Result<String, String>>>,
     // analyze-js / active-scan
     js_blob: String,
@@ -393,6 +424,8 @@ impl CamioApp {
             headers: String::new(),
             body: String::new(),
             confirm: false,
+            replay_tabs: vec![ReplayTab::default()],
+            replay_active: 0,
             query: String::new(),
             limit: "50".to_string(),
             scan_save: true,
@@ -422,6 +455,27 @@ impl CamioApp {
             plugin_input: String::new(),
             ai_config: AiConfig::from_env(),
             ai_prompt: String::new(),
+            ai_exchange_id: None,
+            waf_vendor: "Cloudflare / ModSecurity".to_string(),
+            waf_payload: "<script>alert(1)</script>".to_string(),
+            macro_json: serde_json::to_string_pretty(&camio_automate::AuthMacro {
+                name: "login-macro".to_string(),
+                steps: vec![camio_automate::MacroStep {
+                    name: "login".to_string(),
+                    method: "POST".to_string(),
+                    url: "https://app.example.com/api/login".to_string(),
+                    headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                    body: r#"{"user":"alice","pass":"secret"}"#.to_string(),
+                    extract: vec![camio_automate::TokenExtractor::JsonPath {
+                        var: "token".to_string(),
+                        path: "access_token".to_string(),
+                    }],
+                }],
+                inject: vec![camio_automate::TokenInjection::Bearer {
+                    var: "token".to_string(),
+                }],
+            })
+            .unwrap_or_default(),
             ai_pending: None,
             js_blob: String::new(),
             active_save: true,
@@ -988,7 +1042,7 @@ impl CamioApp {
                         .map_err(|e| format!("send failed: {e}"))?;
                     let id = self.open()?.insert(&ex).ok().map(|i| i.0);
                     let resp = ex.response.as_ref();
-                    Ok(format!(
+                    let formatted = format!(
                         "{} {}  ({} bytes, {} ms, stored #{})\n\n{}\n\n{}",
                         resp.map(|r| r.status.to_string())
                             .unwrap_or_else(|| "-".into()),
@@ -1005,7 +1059,11 @@ impl CamioApp {
                             .unwrap_or_default(),
                         resp.map(|r| r.body.as_text().chars().take(20000).collect::<String>())
                             .unwrap_or_default(),
-                    ))
+                    );
+                    if let Some(tab) = self.replay_tabs.get_mut(self.replay_active) {
+                        tab.response = formatted.clone();
+                    }
+                    Ok(formatted)
                 }
             }
         })();
@@ -1123,6 +1181,7 @@ impl CamioApp {
                 | Surface::Recon
                 | Surface::Findings
                 | Surface::Report
+                | Surface::Team
                 | Surface::Integrations
                 | Surface::Tasks
                 | Surface::Library
@@ -1141,6 +1200,7 @@ impl CamioApp {
                         Surface::Recon => self.attack_surface_ui(ui),
                         Surface::Findings => self.findings_ui(ui),
                         Surface::Report => self.report_ui(ui),
+                        Surface::Team => self.team_ui(ui),
                         Surface::Integrations => self.integrations_ui(ui),
                         Surface::Tasks => self.tasks_ui(ui),
                         Surface::Library => self.library_ui(ui),
@@ -1168,23 +1228,7 @@ impl CamioApp {
                     self.run_sitemap();
                 }
             }
-            Surface::Replay => {
-                ui.heading("Replay / Send");
-                ui.label(
-                    "Send through the fingerprint-matched engine. In-scope + confirm to send.",
-                );
-                self.request_builder(ui);
-                ui.checkbox(&mut self.confirm, "confirm (actually send)");
-                ui.horizontal(|ui| {
-                    if ui.button("Send").clicked() {
-                        self.run_send();
-                    }
-                    if ui.button("Open in browser").clicked() {
-                        let u = self.url.clone();
-                        self.open_in_browser(u);
-                    }
-                });
-            }
+            Surface::Replay => self.replay_surface(ui),
             Surface::Discover => {
                 ui.heading("Discover inputs");
                 self.request_builder(ui);
@@ -1193,6 +1237,7 @@ impl CamioApp {
                 }
             }
             Surface::Fuzz => self.fuzz_surface(ui),
+            Surface::Macro => self.macro_surface(ui),
             Surface::Convert => {
                 ui.heading("Convert");
                 ui.label("Pipeline runs left-to-right, e.g. base64,gzip or base64-decode.");
@@ -1815,8 +1860,175 @@ impl CamioApp {
         }
     }
 
+    pub(crate) fn load_exchange_into_workbench(&mut self, ex: &HttpExchange) {
+        self.method.clone_from(&ex.request.method);
+        self.url.clone_from(&ex.request.url);
+        self.headers = ex
+            .request
+            .headers
+            .iter()
+            .map(|h| format!("{}: {}", h.name, h.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.body = ex.request.body.as_text().into_owned();
+        let resp_preview = ex
+            .response
+            .as_ref()
+            .map(|r| {
+                format!(
+                    "{} {}\n{}\n\n{}",
+                    r.status,
+                    r.reason.clone().unwrap_or_default(),
+                    r.headers
+                        .iter()
+                        .map(|h| format!("{}: {}", h.name, h.value))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    r.body.as_text().chars().take(12000).collect::<String>()
+                )
+            })
+            .unwrap_or_else(|| "(no response recorded)".to_string());
+        if let Some(tab) = self.replay_tabs.get_mut(self.replay_active) {
+            tab.method.clone_from(&self.method);
+            tab.url.clone_from(&self.url);
+            tab.headers.clone_from(&self.headers);
+            tab.body.clone_from(&self.body);
+            tab.response = resp_preview;
+        }
+    }
+
+    fn sync_active_replay_tab_from_fields(&mut self) {
+        if let Some(tab) = self.replay_tabs.get_mut(self.replay_active) {
+            tab.method.clone_from(&self.method);
+            tab.url.clone_from(&self.url);
+            tab.headers.clone_from(&self.headers);
+            tab.body.clone_from(&self.body);
+        }
+    }
+
+    fn load_fields_from_replay_tab(&mut self, idx: usize) {
+        if let Some(tab) = self.replay_tabs.get(idx) {
+            self.method.clone_from(&tab.method);
+            self.url.clone_from(&tab.url);
+            self.headers.clone_from(&tab.headers);
+            self.body.clone_from(&tab.body);
+            self.replay_active = idx;
+        }
+    }
+
+    fn replay_surface(&mut self, ui: &mut egui::Ui) {
+        if self.replay_tabs.is_empty() {
+            self.replay_tabs.push(ReplayTab::default());
+            self.replay_active = 0;
+        }
+        self.sync_active_replay_tab_from_fields();
+        ui.heading("Repeater");
+        ui.label(
+            "Tabbed split-pane replay through the fingerprint-matched engine (Ctrl+Enter to send).",
+        );
+
+        // Tab strip
+        let mut switch_to: Option<usize> = None;
+        let mut add_tab = false;
+        let mut dup_tab = false;
+        let mut close_idx: Option<usize> = None;
+        let tab_count = self.replay_tabs.len();
+        ui.horizontal_wrapped(|ui| {
+            for (idx, tab) in self.replay_tabs.iter().enumerate() {
+                let selected = idx == self.replay_active;
+                let label = if tab.url.trim().is_empty() {
+                    tab.name.clone()
+                } else {
+                    format!(
+                        "{} {}",
+                        tab.method,
+                        tab.url.chars().take(26).collect::<String>()
+                    )
+                };
+                if ui.selectable_label(selected, label).clicked() {
+                    switch_to = Some(idx);
+                }
+                if tab_count > 1 && ui.small_button("×").clicked() {
+                    close_idx = Some(idx);
+                }
+            }
+            if ui.button("+ New").clicked() {
+                add_tab = true;
+            }
+            if ui.button("Duplicate").clicked() {
+                dup_tab = true;
+            }
+        });
+        if let Some(idx) = switch_to {
+            self.load_fields_from_replay_tab(idx);
+        }
+        if add_tab {
+            let n = self.replay_tabs.len() + 1;
+            self.replay_tabs.push(ReplayTab {
+                name: format!("Tab #{n}"),
+                ..ReplayTab::default()
+            });
+            self.load_fields_from_replay_tab(self.replay_tabs.len() - 1);
+        } else if dup_tab {
+            let mut cloned = self.replay_tabs[self.replay_active].clone();
+            cloned.name = format!("Tab #{}", self.replay_tabs.len() + 1);
+            self.replay_tabs.push(cloned);
+            self.load_fields_from_replay_tab(self.replay_tabs.len() - 1);
+        } else if let Some(ci) = close_idx {
+            if self.replay_tabs.len() > 1 {
+                self.replay_tabs.remove(ci);
+                let next_idx = ci.min(self.replay_tabs.len() - 1);
+                self.load_fields_from_replay_tab(next_idx);
+            }
+        }
+
+        let ctrl_enter = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+        ui.separator();
+        ui.columns(2, |cols| {
+            cols[0].strong("Request");
+            self.request_builder(&mut cols[0]);
+            cols[0].checkbox(&mut self.confirm, "confirm (actually send)");
+            cols[0].horizontal_wrapped(|ui| {
+                if ui.button("Send (Ctrl+Enter)").clicked() || ctrl_enter {
+                    self.run_send();
+                }
+                if ui.button("→ Intruder").clicked() {
+                    self.navigate(Surface::Fuzz);
+                }
+                if ui.button("→ Active scan").clicked() {
+                    self.navigate(Surface::ActiveScan);
+                }
+                if ui.button("→ Copilot").clicked() {
+                    self.navigate(Surface::Ai);
+                }
+                if ui.button("Browser").clicked() {
+                    let u = self.url.clone();
+                    self.open_in_browser(u);
+                }
+            });
+
+            cols[1].strong("Response");
+            let resp_text = self
+                .replay_tabs
+                .get(self.replay_active)
+                .map(|t| t.response.as_str())
+                .unwrap_or("");
+            if resp_text.is_empty() {
+                cols[1].weak("Send a request to inspect headers and body side-by-side.");
+            } else {
+                egui::ScrollArea::both()
+                    .id_salt(("repeater-resp", self.replay_active))
+                    .max_height(260.0)
+                    .show(&mut cols[1], |ui| {
+                        ui.label(egui::RichText::new(resp_text).monospace());
+                    });
+            }
+        });
+        self.sync_active_replay_tab_from_fields();
+    }
+
     fn ai_surface(&mut self, ui: &mut egui::Ui) {
-        ui.heading("AI assistant");
+        ui.heading("AI Copilot & Security Assistant");
         let ready = self.ai_config.is_ready();
         ui.horizontal(|ui| {
             ui.label(format!(
@@ -1828,19 +2040,47 @@ impl CamioApp {
             } else {
                 ui.colored_label(
                     egui::Color32::from_rgb(210, 153, 34),
-                    "no key — set NVIDIA_API_KEY / OPENAI_API_KEY (Ollama needs none)",
+                    "no key — offline chain & guidance fallback active",
                 );
             }
         });
-        ui.label("Bring your own key. Nothing is sent to a model unless you ask; no telemetry. Set CAMIO_AI_PROVIDER / CAMIO_AI_MODEL to choose.");
+        ui.label("Context-aware testing copilot, NL->CamioQL, WAF-bypass synthesis, and verified attack-chain analysis.");
+        if let Some(id) = self.ai_exchange_id {
+            ui.horizontal(|ui| {
+                ui.label(format!("Pinned exchange context: #{id}"));
+                if ui.small_button("Clear").clicked() {
+                    self.ai_exchange_id = None;
+                }
+            });
+        }
         ui.add(
             egui::TextEdit::multiline(&mut self.ai_prompt)
-                .hint_text("Ask about your testing, or describe a query for NL->CamioQL…")
+                .hint_text(
+                    "Ask Copilot to audit an endpoint, chain vulnerabilities, or generate CamioQL…",
+                )
                 .desired_width(f32::INFINITY)
                 .desired_rows(4),
         );
         let busy = self.ai_pending.is_some();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("Ask Copilot")).clicked() {
+                let ex_summary = self.pinned_exchange_summary();
+                let findings = self.findings_context();
+                if self.ai_config.is_ready() {
+                    let (sys, usr) = camio_ai::copilot_prompt(
+                        &ex_summary,
+                        &findings,
+                        &self.ai_prompt,
+                    );
+                    self.start_ai(vec![Message::system(sys), Message::user(usr)]);
+                } else {
+                    self.out = Output::Text(format!(
+                        "Offline Copilot guidance (set NVIDIA_API_KEY, OPENAI_API_KEY, or Ollama for live LLM):\n\n{}\n\nPinned request:\n{}",
+                        findings,
+                        if ex_summary.is_empty() { "(none)" } else { &ex_summary }
+                    ));
+                }
+            }
             if ui.add_enabled(!busy, egui::Button::new("Ask")).clicked() {
                 let msgs = vec![
                     Message::system("You are a concise, precise web-security testing assistant. Be specific; avoid filler."),
@@ -1864,10 +2104,156 @@ impl CamioApp {
                 let context = self.findings_context();
                 self.start_ai(camio_ai::suggest_tests(&context));
             }
+            if ui.button("Attack chains").clicked() {
+                match self.open().and_then(|s| s.list_findings().map_err(|e| e.to_string())) {
+                    Ok(fs) => {
+                        let chains = camio_automate::suggest_attack_chains(&fs);
+                        if chains.is_empty() {
+                            self.out = Output::Text("No compound attack chains inferred yet.".into());
+                        } else {
+                            let text = chains
+                                .iter()
+                                .map(|c| {
+                                    format!(
+                                        "[{}] {}\n  {}\n  Steps: {}",
+                                        c.severity,
+                                        c.name,
+                                        c.rationale,
+                                        c.steps.join(" -> ")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            self.out = Output::Text(text);
+                        }
+                    }
+                    Err(e) => self.out = Output::Error(e),
+                }
+            }
             if busy {
                 ui.spinner();
             }
         });
+
+        ui.separator();
+        ui.collapsing("WAF bypass payload mutations", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("WAF vendor:");
+                ui.add(egui::TextEdit::singleline(&mut self.waf_vendor).desired_width(180.0));
+                ui.label("Payload:");
+                ui.add(egui::TextEdit::singleline(&mut self.waf_payload).desired_width(220.0));
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Generate bypasses"))
+                    .clicked()
+                {
+                    if self.ai_config.is_ready() {
+                        let (sys, usr) = camio_ai::waf_bypass_prompt(
+                            &self.waf_vendor,
+                            &self.waf_payload,
+                            403,
+                            None,
+                        );
+                        self.start_ai(vec![Message::system(sys), Message::user(usr)]);
+                    } else {
+                        let variants = [
+                            camio_automate::Encoding::UrlEncodedDouble.apply(&self.waf_payload),
+                            camio_automate::Encoding::MixedCase.apply(&self.waf_payload),
+                            camio_automate::Encoding::SqlCommentObfuscation
+                                .apply(&self.waf_payload),
+                        ];
+                        self.out = Output::Text(format!(
+                            "Offline WAF bypass variants:\n- {}",
+                            variants.join("\n- ")
+                        ));
+                    }
+                }
+            });
+        });
+    }
+
+    fn pinned_exchange_summary(&self) -> String {
+        if let Some(id) = self.ai_exchange_id {
+            if let Ok(store) = self.open() {
+                if let Ok(Some(ex)) = store.get(camio_core::ExchangeId(id)) {
+                    let status = ex
+                        .response
+                        .as_ref()
+                        .map(|r| r.status.to_string())
+                        .unwrap_or_else(|| "no response".to_string());
+                    return format!(
+                        "#{} {} {} -> {}",
+                        id, ex.request.method, ex.request.url, status
+                    );
+                }
+            }
+        }
+        if !self.url.trim().is_empty() {
+            return format!("{} {}", self.method, self.url);
+        }
+        String::new()
+    }
+
+    fn macro_surface(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Multi-Step Auth Macros");
+        ui.label("Execute a login / CSRF token capture flow and inspect extracted session tokens.");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.macro_json)
+                .desired_width(f32::INFINITY)
+                .desired_rows(12),
+        );
+        ui.checkbox(
+            &mut self.confirm,
+            "confirm (execute macro steps — authorized targets only)",
+        );
+        if ui.button("Run Auth Macro").clicked() {
+            let res = (|| -> Result<String, String> {
+                let mac: camio_automate::AuthMacro = serde_json::from_str(&self.macro_json)
+                    .map_err(|e| format!("invalid macro JSON: {e}"))?;
+                if mac.steps.is_empty() {
+                    return Err("macro has no steps".into());
+                }
+                for step in &mac.steps {
+                    let d = self.cfg.scope.decide(&HttpExchange::new(
+                        HttpRequest::get(&step.url),
+                        Source::Automate,
+                    ));
+                    match self.cfg.policy.gate_action_with(
+                        ActionClass::Active,
+                        &self.cfg.scope,
+                        d,
+                        self.confirm,
+                    ) {
+                        PolicyOutcome::Deny(r) => {
+                            return Err(format!("step `{}` refused: {r}", step.name))
+                        }
+                        PolicyOutcome::NeedsConfirmation(r) => {
+                            return Err(format!("{r}. Tick confirm to execute macro."))
+                        }
+                        PolicyOutcome::Allow => {}
+                    }
+                }
+                let session = camio_automate::run_auth_macro(&mac, &|req| {
+                    if !self
+                        .cfg
+                        .scope
+                        .decide(&HttpExchange::new(req.clone(), Source::Automate))
+                        .is_sendable()
+                    {
+                        return None;
+                    }
+                    self.engine.send(req, Source::Automate).ok()
+                })?;
+                Ok(format!(
+                    "Macro completed {} step(s).\nExtracted variables: {}",
+                    session.steps_run,
+                    serde_json::to_string_pretty(&session.vars).unwrap_or_default()
+                ))
+            })();
+            self.out = match res {
+                Ok(t) => Output::Text(t),
+                Err(e) => Output::Error(e),
+            };
+        }
     }
 
     fn findings_context(&self) -> String {
@@ -2754,6 +3140,7 @@ fn surface_from_name(s: &str) -> Option<Surface> {
         "replay" | "send" => Surface::Replay,
         "discover" => Surface::Discover,
         "fuzz" | "automate" => Surface::Fuzz,
+        "macro" | "macros" => Surface::Macro,
         "scan" | "scanner" => Surface::Scan,
         "findings" => Surface::Findings,
         "convert" => Surface::Convert,
@@ -2767,6 +3154,7 @@ fn surface_from_name(s: &str) -> Option<Surface> {
         "activescan" | "active" => Surface::ActiveScan,
         "attacksurface" | "surface" => Surface::Recon,
         "report" => Surface::Report,
+        "team" | "sync" => Surface::Team,
         "autopilot" => Surface::Autopilot,
         "analyzejs" | "js" => Surface::AnalyzeJs,
         "ai" => Surface::Ai,

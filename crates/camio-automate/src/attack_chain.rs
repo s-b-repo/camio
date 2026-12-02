@@ -236,6 +236,59 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
     chains
 }
 
+/// An [`AttackChain`] annotated with concrete finding IDs and whether an
+/// out-of-band callback confirmed part of the chain.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifiedAttackChain {
+    #[serde(flatten)]
+    pub chain: AttackChain,
+    pub supporting_finding_ids: Vec<i64>,
+    pub oast_confirmed: bool,
+}
+
+/// Link suggested attack chains to their supporting stored findings and mark
+/// whether OAST interactions corroborate blind/SSRF steps.
+pub fn verify_attack_chains(
+    findings: &[Finding],
+    oast_interactions: usize,
+) -> Vec<VerifiedAttackChain> {
+    let chains = suggest_attack_chains(findings);
+    chains
+        .into_iter()
+        .map(|chain| {
+            let mut ids: Vec<i64> = findings
+                .iter()
+                .filter(|f| {
+                    let Some(rule) = f.rule.as_deref() else {
+                        return false;
+                    };
+                    let lower = chain.name.to_ascii_lowercase();
+                    (lower.contains("template") && rule == "ssti")
+                        || (lower.contains("file read") && rule == "path-traversal")
+                        || (lower.contains("redirect") && rule == "open-redirect")
+                        || (lower.contains("xss") && rule == "reflected-xss")
+                        || (lower.contains("cors") && rule == "cors-misconfig")
+                        || (lower.contains("crlf") && rule == "crlf-injection")
+                        || (lower.contains("host") && rule == "host-header-injection")
+                        || (lower.contains("sqli") && rule == "error-based-sqli")
+                        || (lower.contains("ssrf") && rule.contains("ssrf"))
+                })
+                .filter(|f| f.id.0 > 0)
+                .map(|f| f.id.0)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let oast_confirmed =
+                oast_interactions > 0 && chain.name.to_ascii_lowercase().contains("ssrf");
+            VerifiedAttackChain {
+                chain,
+                supporting_finding_ids: ids,
+                oast_confirmed,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

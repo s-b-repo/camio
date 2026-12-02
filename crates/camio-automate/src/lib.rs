@@ -34,6 +34,7 @@ pub mod classify;
 pub mod combo;
 pub mod discover;
 pub mod encoding;
+pub mod macro_flow;
 pub mod payload_db;
 pub mod payloads;
 pub mod positions;
@@ -41,7 +42,13 @@ pub mod pow;
 pub mod workflow;
 
 pub use ai_chain::{authorize_chain_steps, authorize_next_url, AiChainError};
-pub use attack_chain::{suggest_attack_chains, AttackChain};
+pub use attack_chain::{
+    suggest_attack_chains, verify_attack_chains, AttackChain, VerifiedAttackChain,
+};
+pub use macro_flow::{
+    apply_macro_session, extract_from_exchange, run_auth_macro, AuthMacro, MacroSession, MacroStep,
+    TokenExtractor, TokenInjection,
+};
 
 pub use campaign::{
     count_requests, generate, generate_from, plan, projected_count, AttackType, Campaign,

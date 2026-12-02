@@ -15,7 +15,8 @@
 use crate::params::{with_json_field, with_param, with_xml_input};
 use crate::Sender;
 use camio_automate::{
-    classify, discover_inputs, Baseline, ClassifiedResult, InputKind, PayloadSet,
+    apply_encoding_chain, classify, discover_inputs, Baseline, ClassifiedResult, Encoding,
+    InputKind, PayloadSet,
 };
 use camio_core::{HttpRequest, Query};
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,10 @@ pub fn run_auto_fuzz(
                     continue;
                 };
                 summary.sent += 1;
+                let blocked_by_waf = ex
+                    .response
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.status, 403 | 406));
                 let classified = classify(&[(vec![payload.clone()], ex)], baseline, interesting);
                 if let Some(cr) = classified.into_iter().next() {
                     if !cr.flags.is_empty() {
@@ -138,6 +143,43 @@ pub fn run_auto_fuzz(
                             payload: payload.clone(),
                             result: cr,
                         });
+                    }
+                }
+                // Adaptive WAF-bypass retry: when a probe triggers a 403/406 and
+                // budget remains, try one double-URL/case-mutated variant.
+                if blocked_by_waf && cat_attempts < per_cat && summary.attempts < budget {
+                    let chain = if cat.name.eq_ignore_ascii_case("sqli") {
+                        [Encoding::SqlCommentObfuscation, Encoding::UrlEncoded]
+                    } else {
+                        [Encoding::MixedCase, Encoding::UrlEncodedDouble]
+                    };
+                    let mutated = apply_encoding_chain(payload, &chain);
+                    if mutated != *payload {
+                        summary.attempts += 1;
+                        cat_attempts += 1;
+                        let retry_probe = match kind {
+                            InputKind::JsonField => with_json_field(base, name, &mutated),
+                            InputKind::XmlText | InputKind::XmlAttr => {
+                                with_xml_input(base, name, &mutated)
+                            }
+                            _ => with_param(base, *kind, name, &mutated),
+                        };
+                        if let Some(ex2) = send(retry_probe) {
+                            summary.sent += 1;
+                            let classified2 =
+                                classify(&[(vec![mutated.clone()], ex2)], baseline, interesting);
+                            if let Some(cr2) = classified2.into_iter().next() {
+                                if !cr2.flags.is_empty() {
+                                    summary.results.push(AutoFuzzResult {
+                                        category: cat.name.clone(),
+                                        input_kind: *kind,
+                                        input_name: name.clone(),
+                                        payload: mutated,
+                                        result: cr2,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
