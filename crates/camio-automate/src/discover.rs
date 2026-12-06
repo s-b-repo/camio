@@ -6,10 +6,25 @@
 //! a few notable request headers, and the top-level keys of a JSON body. This is
 //! pure parsing — it reads a request and reports structure, it does not mutate or
 //! send anything.
+//!
+//! WebSocket **messages** are the same idea over a different transport, and they
+//! live in [`crate::ws_inputs`] (plan item F10): a message payload is discovered
+//! for its JSON fields and query parameters, and rewritten for replay, by the
+//! same path conventions this module uses. The `set_ws_*_input` / routing
+//! helpers below are the discover-side entry points for that surface.
 
 use crate::encoding::InputContext;
 use camio_core::HttpRequest;
 use serde::{Deserialize, Serialize};
+
+// WebSocket-message discovery and injection (plan item F10) is its own module
+// because a message is not an `HttpRequest`. These re-exports put it behind the
+// same `discover` door as the HTTP surface, so a caller that already reaches for
+// `camio_automate::discover` finds both without knowing the module split.
+pub use crate::ws_inputs::{
+    collect_ws_inputs, set_ws_input, ws_input_value, WsInputError, WsInputKind, WsInputSet,
+    WsMessage, WsMessageInput,
+};
 
 /// The kind of input an insertion point was discovered in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,7 +101,7 @@ impl DiscoveredInput {
 /// A strict JSON integer: optional `-`, then digits only. Not `f64`-parseable
 /// strings ("inf", "NaN", "1e5", "1.5") and not string slots that happen to
 /// contain digits.
-fn is_strict_integer(value: &str) -> bool {
+pub(crate) fn is_strict_integer(value: &str) -> bool {
     let digits = value.strip_prefix('-').unwrap_or(value);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
@@ -592,9 +607,106 @@ pub fn set_xml_input(body: &str, name: &str, value: &str) -> Option<String> {
     String::from_utf8(writer.into_inner()).ok()
 }
 
+// ---------------------------------------------------------------------------
+// WebSocket-message inputs (plan item F10)
+// ---------------------------------------------------------------------------
+
+/// Set one WebSocket-message input addressed by a dotted JSON path
+/// (`user.name`, `items.0.sku`) and return the rewritten payload bytes.
+///
+/// The path convention is the one [`crate::ws_inputs::collect_ws_inputs`]
+/// produces, and it is the *same* convention [`discover_inputs`] produces for a
+/// JSON request body, because both use one walker ([`collect_json_scalar_paths`]).
+/// The rewrite replaces only the addressed value token, so the rest of the
+/// message survives byte for byte. An unknown path is an error rather than an
+/// unchanged payload — a probe at an input the application never sent tests
+/// nothing.
+pub fn set_ws_json_input(payload: &[u8], path: &str, value: &str) -> Result<Vec<u8>, WsInputError> {
+    set_ws_input(payload, path, value)
+}
+
+/// Set one WebSocket-message query-string parameter.
+///
+/// Two address shapes, both produced by [`crate::ws_inputs::collect_ws_inputs`]:
+/// a bare name (`item`) for a message that *is* a pair/URL string, and
+/// `field?param` for a query string embedded in a JSON string field. Everything
+/// but that parameter is preserved byte for byte, and the injected value is
+/// percent-encoded so it cannot smuggle a delimiter that changes the message's
+/// meaning.
+pub fn set_ws_query_input(
+    payload: &[u8],
+    path: &str,
+    value: &str,
+) -> Result<Vec<u8>, WsInputError> {
+    set_ws_input(payload, path, value)
+}
+
+/// Set one WebSocket-message token field.
+///
+/// A token-ish key is an ordinary JSON scalar field or query parameter with a
+/// credential-shaped name (`session`, `sessionId`, `access_token`, `id`), so its
+/// addressing and its rewrite are the ones above; the kind exists to let a
+/// campaign *prioritize* auth-bearing positions, not to send a different parser.
+pub fn set_ws_token_input(
+    payload: &[u8],
+    path: &str,
+    value: &str,
+) -> Result<Vec<u8>, WsInputError> {
+    set_ws_input(payload, path, value)
+}
+
+/// Route one discovered WebSocket input to its injector by kind: the single
+/// seam a caller's check loop goes through, mirroring how
+/// `camio_active::autofuzz::run_auto_fuzz` routes `InputKind::JsonField` and
+/// `InputKind::XmlText`/`XmlAttr` to `with_json_field` / `with_xml_input`.
+///
+/// Each kind delegates to the entry point documented for it above. The three
+/// addressable kinds share one rewrite today because the *payload's own shape*
+/// decides how a path is resolved, not the key's name: a `session` field is
+/// rewritten as JSON when the message is JSON and as a pair when the message is
+/// a pair string, and both are right without consulting the kind. The seam
+/// exists so a kind-specific rule has exactly one place to live — and so the
+/// routing is testable offline, with no socket and no frame in the test.
+pub fn set_ws_input_by_kind(
+    kind: WsInputKind,
+    payload: &[u8],
+    path: &str,
+    value: &str,
+) -> Result<Vec<u8>, WsInputError> {
+    match kind {
+        WsInputKind::WsJson => set_ws_json_input(payload, path, value),
+        WsInputKind::WsQuery => set_ws_query_input(payload, path, value),
+        WsInputKind::WsToken => set_ws_token_input(payload, path, value),
+        // The whole payload is the address: a raw entry's probe substitutes the
+        // message rather than mutating an input inside it, which is the only
+        // honest probe for a payload that is not text-shaped at all.
+        WsInputKind::WsRaw => set_ws_input(payload, path, value),
+    }
+}
+
 /// Collect scalar JSON fields (and arrays/nested objects of them) as inputs,
 /// preserving location with dotted paths (`user.name`, `items.0.id`).
 fn collect_json_fields(value: &serde_json::Value, prefix: &str, out: &mut Vec<DiscoveredInput>) {
+    let mut paths: Vec<(String, String)> = Vec::new();
+    collect_json_scalar_paths(value, prefix, &mut paths);
+    for (path, scalar) in paths {
+        out.push(DiscoveredInput::new(InputKind::JsonField, path, scalar));
+    }
+}
+
+/// Walk a JSON value and emit `(dotted path, scalar text)` for every scalar
+/// leaf, in `serde_json`'s map order.
+///
+/// This is the one walker both surfaces share: the HTTP JSON discoverer above
+/// and [`crate::ws_inputs`]'s WebSocket-message discoverer, so a JSON field
+/// addressed `items.0.id` in a request body is addressed `items.0.id` in a
+/// WebSocket message too — a campaign's paths, encodings and results tables line
+/// up across transports (plan item F10).
+pub(crate) fn collect_json_scalar_paths(
+    value: &serde_json::Value,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, value) in map {
@@ -602,15 +714,15 @@ fn collect_json_fields(value: &serde_json::Value, prefix: &str, out: &mut Vec<Di
                 match value {
                     serde_json::Value::Array(items) => {
                         for (i, item) in items.iter().enumerate() {
-                            collect_json_fields(item, &join_path(&path, &i.to_string()), out);
+                            collect_json_scalar_paths(item, &join_path(&path, &i.to_string()), out);
                         }
                     }
                     serde_json::Value::Object(_) => {
-                        collect_json_fields(value, &path, out);
+                        collect_json_scalar_paths(value, &path, out);
                     }
                     other => {
                         if let Some(scalar) = scalar_to_string(other) {
-                            out.push(DiscoveredInput::new(InputKind::JsonField, path, scalar));
+                            out.push((path, scalar));
                         }
                     }
                 }
@@ -618,16 +730,12 @@ fn collect_json_fields(value: &serde_json::Value, prefix: &str, out: &mut Vec<Di
         }
         serde_json::Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
-                collect_json_fields(item, &join_path(prefix, &i.to_string()), out);
+                collect_json_scalar_paths(item, &join_path(prefix, &i.to_string()), out);
             }
         }
         other => {
             if let Some(scalar) = scalar_to_string(other) {
-                out.push(DiscoveredInput::new(
-                    InputKind::JsonField,
-                    prefix.to_string(),
-                    scalar,
-                ));
+                out.push((prefix.to_string(), scalar));
             }
         }
     }
@@ -826,7 +934,7 @@ fn content_type_is(ct: &str, want: &str) -> bool {
 
 /// Parse `k=v&k2=v2` pairs, URL-decoding both names and values. Pairs with no
 /// `=` are reported with an empty value; empty segments are skipped.
-fn parse_pairs(s: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_pairs(s: &str) -> Vec<(String, String)> {
     // Legacy form encoders separate pairs with `;` as well as `&`; splitting on
     // `&` alone turns `a=1;b=2` into one unusable pair.
     s.split(['&', ';'])
@@ -842,7 +950,7 @@ fn parse_pairs(s: &str) -> Vec<(String, String)> {
 /// become their byte, `+` becomes a space, everything else is literal. Invalid
 /// escapes are left as-is. Decoded bytes are interpreted as UTF-8 (lossy), so
 /// multi-byte characters survive.
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1310,5 +1418,125 @@ mod multipart_tests {
             set_xml_input(&r.body.as_text(), "root.item@sku", "x\" onclick=\"1").unwrap();
         assert!(updated_attr.contains("&quot;"), "got: {updated_attr}");
         assert!(!updated_attr.contains("sku=\"x\""));
+    }
+}
+
+#[cfg(test)]
+mod ws_input_tests {
+    use super::*;
+
+    fn ws_set(payload: &str) -> WsInputSet {
+        collect_ws_inputs(&[WsMessage::text(payload, false)])
+    }
+
+    /// The path conventions of the two transports must agree, or a campaign's
+    /// paths and results tables silently drift apart (plan item F10).
+    #[test]
+    fn http_and_websocket_json_discovery_address_the_same_paths() {
+        let body = r#"{"user":{"name":"ada"},"items":[{"sku":"A"},{"sku":"B"}],"n":3}"#;
+        let mut req = HttpRequest::get("https://x.test/api");
+        req.method = "POST".into();
+        req.headers.push("Content-Type", "application/json");
+        req.body = camio_core::Body::from_text(body);
+        let http: Vec<String> = discover_inputs(&req)
+            .into_iter()
+            .filter(|i| i.kind == InputKind::JsonField)
+            .map(|i| i.name)
+            .collect();
+        let ws: Vec<String> = ws_set(body)
+            .inputs()
+            .iter()
+            .map(|i| i.path.clone())
+            .collect();
+        assert_eq!(http, ws, "one walker, one path convention");
+    }
+
+    #[test]
+    fn a_json_message_field_is_set_through_the_json_entry_point() {
+        let payload = r#"{"user":{"name":"ada"},"n":3}"#;
+        let out = set_ws_json_input(payload.as_bytes(), "user.name", "PROBE").unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#"{"user":{"name":"PROBE"},"n":3}"#
+        );
+        // A nested path is not a pair-string address: the address resolves as a
+        // pair instead of inventing a JSON path inside a message that has none.
+        assert!(set_ws_json_input(b"user=ada", "user.name", "PROBE").is_err());
+    }
+
+    #[test]
+    fn a_query_message_param_is_set_through_the_query_entry_point() {
+        let out = set_ws_query_input(b"action=buy&item=3", "item", "9").unwrap();
+        assert_eq!(out, b"action=buy&item=9");
+        // A query string embedded in a JSON field is the same entry point.
+        let payload = br#"{"path":"/v1/items?limit=10"}"#;
+        let out = set_ws_query_input(payload, "path?limit", "20").unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#"{"path":"/v1/items?limit=20"}"#
+        );
+    }
+
+    #[test]
+    fn a_token_field_is_set_through_the_token_entry_point() {
+        // A credential position is an ordinary scalar field, so the rewrite is
+        // the ordinary one; only the *priority* differs.
+        let payload = br#"{"session":"tok-1","room":"lobby"}"#;
+        let set = ws_set(std::str::from_utf8(payload).unwrap());
+        let session = set
+            .find("session")
+            .expect("the session field is discovered");
+        assert_eq!(session.kind, WsInputKind::WsToken);
+        let out = set_ws_token_input(payload, session.path.as_str(), "PROBE").unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#"{"session":"PROBE","room":"lobby"}"#
+        );
+    }
+
+    /// The routing a caller's fuzz loop performs, end to end and offline:
+    /// discover → pick the kind → inject through the seam → re-discover.
+    #[test]
+    fn routing_a_message_input_through_the_fuzz_context() {
+        let payload = r#"{"action":"send","body":{"text":"hi"},"session":"tok"}"#;
+        let set = ws_set(payload);
+        let targets = set.fuzz_targets();
+        // Every client-side input is a routing target, token positions included.
+        let paths: Vec<&str> = targets.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths.contains(&"body.text"), "got {paths:?}");
+        assert!(paths.contains(&"session"), "got {paths:?}");
+
+        // Inject through the seam, one input at a time, the way a check loop
+        // does it for HTTP inputs.
+        for (path, kind) in &targets {
+            let probe = set_ws_input_by_kind(*kind, payload.as_bytes(), path, "PAYLOAD")
+                .unwrap_or_else(|e| panic!("{path} ({kind:?}) did not rewrite: {e}"));
+            let after = ws_set(std::str::from_utf8(&probe).unwrap());
+            assert_eq!(
+                ws_input_value(&probe, path).as_deref(),
+                Some("PAYLOAD"),
+                "{path} ({kind:?}) did not take the payload"
+            );
+            // Re-discovery still finds the same position in the same shape.
+            let found = after.find(path).expect("the path still resolves");
+            assert_eq!(found.kind, *kind, "{path} kept its kind");
+        }
+    }
+
+    #[test]
+    fn an_unrouteable_address_is_an_error_not_a_silent_pass() {
+        assert_eq!(
+            set_ws_input_by_kind(WsInputKind::WsJson, br#"{"a":1}"#, "b", "x"),
+            Err(WsInputError::NotFound("b".to_string()))
+        );
+        assert_eq!(
+            set_ws_input_by_kind(WsInputKind::WsRaw, b"\xff\xfe", "a", "x"),
+            Err(WsInputError::NotText)
+        );
+        // The whole-payload address still works for a raw entry.
+        assert_eq!(
+            set_ws_input_by_kind(WsInputKind::WsRaw, b"ping", "", "PWN").unwrap(),
+            b"PWN"
+        );
     }
 }

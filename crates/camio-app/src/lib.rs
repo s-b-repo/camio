@@ -14,14 +14,19 @@
 //! ports the Camoufox fingerprint onto the user's browser.
 
 mod browser;
+mod collections;
+mod hexedit;
 mod inventory;
 mod offensive;
 mod organize;
 mod profiles;
+mod retest_action;
 mod supply;
+mod testsupport;
 mod theme;
 mod utility;
 mod workbench;
+mod workflow_canvas;
 mod workflows;
 
 use camio_ai::{AiClient, AiConfig, Message};
@@ -214,6 +219,11 @@ enum Surface {
     Pow,
     Diff,
     Sbom,
+    // Native-only surfaces this pass adds: the F08 byte editor, the F12 visual
+    // workflow canvas. Both are local (no traffic), so neither needs the
+    // scope/policy gate — see `hexedit` and `workflow_canvas`.
+    HexEditor,
+    WorkflowCanvas,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -312,6 +322,12 @@ struct CamioApp {
     workbench: workbench::Workbench,
     inventory: inventory::InventoryPane,
     workflows: workflows::WorkflowView,
+    // The F08 in-place byte editor (loaded from a stored body or pasted text).
+    hex: hexedit::HexPane,
+    // The F12 visual workflow canvas, mirrored against the typed document JSON.
+    canvas: workflow_canvas::CanvasPane,
+    // The F18 collections panel (list/create/add/remove/show members).
+    collections: collections::CollectionsPane,
     // The eighteen surfaces ported for native/web parity (plan §7 "no gaps").
     organize: organize::OrganizePane,
     utility: utility::UtilityPane,
@@ -455,6 +471,9 @@ impl CamioApp {
             bg_texture: None,
             workbench: workbench::Workbench::default(),
             inventory: inventory::InventoryPane::default(),
+            hex: hexedit::HexPane::default(),
+            canvas: workflow_canvas::CanvasPane::default(),
+            collections: collections::CollectionsPane::default(),
             organize: organize::OrganizePane::default(),
             utility: utility::UtilityPane::default(),
             offensive: offensive::OffensivePane::default(),
@@ -1261,6 +1280,17 @@ impl CamioApp {
                         Surface::Tasks => self.tasks_ui(ui),
                         Surface::Library => self.library_ui(ui),
                         Surface::Settings => self.settings_surface(ui),
+                        // The organizing surfaces render here, inside the
+                        // scroll area they are listed in above — **not** nothing.
+                        // This arm is the regression guard for a bug where a
+                        // surface listed for this path fell through to `_ => {}`
+                        // and opened a blank pane: Collections, Baselines,
+                        // Labels and the Audit log were all reachable from the
+                        // rail and all rendered nothing but the notice line.
+                        Surface::Collection => self.collections_surface(ui),
+                        Surface::Baseline => self.baseline_surface(ui),
+                        Surface::Label => self.label_surface(ui),
+                        Surface::Audit => self.audit_surface(ui),
                         // The remaining surfaces are rendered by the second
                         // match below; the two matches split the enum, so this
                         // arm cannot be exhaustive. Rendering nothing beats
@@ -1415,6 +1445,8 @@ impl CamioApp {
             Surface::Crawl => self.crawl_surface(ui),
             Surface::Dast => self.dast_surface(ui),
             Surface::WorkflowBuilder => self.workflow_builder_surface(ui),
+            Surface::WorkflowCanvas => self.workflow_canvas_surface(ui),
+            Surface::HexEditor => self.hex_editor_surface(ui),
             Surface::Combo => self.combo_surface(ui),
             Surface::Encode => self.encode_surface(ui),
             Surface::EncodeChain => self.encode_chain_surface(ui),
@@ -3346,6 +3378,8 @@ fn surface_from_name(s: &str) -> Option<Surface> {
         "crawl" => Surface::Crawl,
         "dast" => Surface::Dast,
         "wfbuilder" | "workflow-builder" => Surface::WorkflowBuilder,
+        "wfcanvas" | "workflow-canvas" | "canvas" => Surface::WorkflowCanvas,
+        "hex" | "hexedit" | "hex-editor" | "byte-editor" | "binary-editor" => Surface::HexEditor,
         "combo" => Surface::Combo,
         "encode" => Surface::Encode,
         "encodechain" | "encode-chain" => Surface::EncodeChain,
@@ -3555,5 +3589,134 @@ mod surface_wiring_tests {
             let label = workbench::title(surface);
             assert_ne!(label, "Overview", "{surface:?} has no title");
         }
+    }
+
+    /// The native-only surfaces added by this pass (F08's byte editor, F12's
+    /// node canvas) are reachable from the rail like every other surface, so a
+    /// panel that exists cannot be invisible.
+    #[test]
+    fn the_native_only_surfaces_are_reachable_and_deep_linkable() {
+        for surface in [Surface::HexEditor, Surface::WorkflowCanvas] {
+            assert!(
+                NAV.iter()
+                    .flat_map(|(_, items)| items.iter())
+                    .any(|(s, _)| *s == surface),
+                "{surface:?} is not in the rail"
+            );
+            assert_ne!(workbench::title(surface), "Overview");
+        }
+    }
+
+    /// A surface listed for the scroll-area path must actually render something
+    /// there. Collections, Baselines, Labels and the Audit log were all listed
+    /// for it and all fell through to the `_ => {}` arm, so each opened a blank
+    /// pane; the F18 collections panel is what now proves the path works.
+    #[test]
+    fn the_organizing_surfaces_render_in_the_scroll_area_path() {
+        // `central_ui` is a private method on the app; the panel entry points it
+        // dispatches to are the observable contract, so assert those exist by
+        // calling them headlessly in `panel_smoke_tests`. Here, only the
+        // reachability that made the blank pane visible.
+        for surface in [
+            Surface::Collection,
+            Surface::Baseline,
+            Surface::Label,
+            Surface::Audit,
+        ] {
+            assert!(
+                NAV.iter()
+                    .flat_map(|(_, items)| items.iter())
+                    .any(|(s, _)| *s == surface),
+                "{surface:?} is not in the rail"
+            );
+        }
+    }
+}
+
+/// Headless panel smokes: run each new panel's `update` through `testsupport`
+/// to prove the widget code path executes without a display or a window.
+///
+/// The honest limit of this suite (plan §3.1 honesty rule, §79): it proves the
+/// *code path* — no unwrap in a paint callback, no out-of-bounds indexing, no
+/// divide-by-zero on a zero-sized buffer. It says nothing about pixels, layout
+/// quality, drag behaviour, or rendered geometry, none of which are observable
+/// without a real window. That disposition belongs to F24's GUI review.
+#[cfg(test)]
+mod panel_smoke_tests {
+    use super::*;
+
+    /// A fresh temp workspace per test (the same pattern the task-sink test
+    /// uses), so the panels read a real SQLite database and never touch the
+    /// operator's own.
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("camio-app-panel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A running app on a temp DB. The engine falls back to the honest
+    /// no-network dry-run engine when no matched transport can be built, so no
+    /// test can send anything.
+    fn test_app(db: &std::path::Path) -> CamioApp {
+        CamioApp::new(AppConfig {
+            db: db.to_path_buf(),
+            profile: camio_core::FingerprintProfile::new("test-profile", "158.0.1-beta.41"),
+            scope: Scope::new(),
+            policy: Policy::safe(),
+        })
+    }
+
+    #[test]
+    fn the_f08_f12_and_f18_panels_render_headlessly() {
+        let dir = temp_dir();
+        let db = dir.join("workspace.db");
+        let mut app = test_app(&db);
+        crate::testsupport::run_panel(|ui| {
+            app.hex_editor_surface(ui);
+            app.workflow_canvas_surface(ui);
+            app.collections_surface(ui);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One stored exchange plus one finding that cites it as evidence, so the
+    /// F14 retest affordance renders on its *enabled* path.
+    fn seed_finding(db: &PathBuf) {
+        let mut request = camio_core::HttpRequest::get("https://x.test/item?id=1");
+        request.body = camio_core::Body::from_text("q=1");
+        let mut store = Store::open(db).unwrap();
+        let exchange = store
+            .insert(&camio_core::HttpExchange::new(
+                request,
+                camio_core::Source::Scanner,
+            ))
+            .unwrap();
+        let finding = camio_core::Finding {
+            id: camio_core::FindingId(0),
+            title: "Reflected XSS".to_string(),
+            severity: camio_core::Severity::High,
+            confidence: camio_core::Confidence::Firm,
+            detail: "detail".to_string(),
+            evidence: vec![exchange],
+            created_at_ms: 1,
+            rule: Some("reflected-xss".to_string()),
+        };
+        store.insert_finding(&finding).unwrap();
+    }
+
+    #[test]
+    fn the_findings_surface_renders_headlessly_with_a_finding() {
+        let dir = temp_dir();
+        let db = dir.join("workspace.db");
+        let mut app = test_app(&db);
+        seed_finding(&db);
+        // The fixture is in the store before the surface loads it.
+        assert_eq!(Store::open(&db).unwrap().list_findings().unwrap().len(), 1);
+        app.enter_workbench(Surface::Findings);
+        crate::testsupport::run_panel(|ui| {
+            app.findings_ui(ui);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

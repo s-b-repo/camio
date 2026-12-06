@@ -49,6 +49,16 @@ pub const KNOWN_TOOLS: &[ToolInfo] = &[
         version_args: &["-version"],
         compat_marker: None,
     },
+    ToolInfo {
+        name: "rustsploit",
+        binary: "rustsploit",
+        purpose: "modular embedded/offensive module framework",
+        version_args: &["--version"],
+        // rustsploit prints `rustsploit <version>`; another tool of the same
+        // name (or a different program squatting on it) must not be reported
+        // as this adapter's tool (plan §5.1).
+        compat_marker: Some(crate::rustploit::EXPECTED_VERSION_MARKER),
+    },
 ];
 
 /// The availability of one tool.
@@ -228,5 +238,12 @@ mod tests {
         assert_eq!(reg.len(), KNOWN_TOOLS.len());
         assert!(reg.iter().any(|t| t.name == "nuclei"));
         assert!(reg.iter().any(|t| t.name == "subfinder"));
+        assert!(reg.iter().any(|t| t.name == "rustsploit"));
+        // The registry's compat marker must agree with the adapter's own.
+        let entry = KNOWN_TOOLS.iter().find(|t| t.name == "rustsploit").unwrap();
+        assert_eq!(
+            entry.compat_marker,
+            Some(crate::rustploit::EXPECTED_VERSION_MARKER)
+        );
     }
 }

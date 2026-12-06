@@ -9,19 +9,45 @@
 //!
 //! The API key (when present) is attached as `Authorization: Bearer …` at send
 //! time only and is never logged.
-
-use std::time::Duration;
+//!
+//! Two properties are configurable, both through [`AiConfig`] (plan §F21 local
+//! affordances): the endpoint itself, via [`AiConfig::base_url`] /
+//! `CAMIO_AI_BASE_URL`, and the per-request timeout, via
+//! [`AiConfig::timeout`]. The client also refuses to honour an ambient proxy —
+//! a request carrying a bearer token goes to the configured endpoint and nowhere
+//! else.
+//!
+//! ## Streaming
+//!
+//! This client is **request/response only**: [`build_chat_body`] always pins
+//! `"stream": false`, and the reply is buffered whole (under
+//! [`MAX_RESPONSE_BYTES`]) before [`parse_chat_response`] sees it. No OpenAI
+//! `text/event-stream` / SSE decoder is implemented, so a caller cannot observe
+//! a token stream from here — the plan's ask (§F21, §11) is assistance *results*
+//! (a plan, a variant list, a triage order), not a chat UI, so the bounded
+//! one-shot shape is the deliberate fit. Adding SSE would mean a `stream: true`
+//! body, an incremental `choices[].delta.content` accumulator, and the same
+//! size cap enforced across frames; until something needs it, that is machinery
+//! without a consumer.
+//!
+//! ## Wire-level verification (plan §F21)
+//!
+//! The unit tests below pin the *shape* of the body and the parse of a reply.
+//! The test-only `wire_tests` module goes the rest of the way: it binds a real
+//! `127.0.0.1:0` HTTP server inside the test, points the real client at it
+//! through [`AiConfig::with_base_url`] / `CAMIO_AI_BASE_URL`, and asserts what
+//! actually crossed the loopback — headers, redaction in transit, the parsed
+//! structured result per task, and every error mapping. Those tests never touch
+//! a provider, so they verify the *client*, not any model's answers.
 
 use serde_json::Value;
 use wreq::Client;
 
-use crate::config::AiConfig;
+use crate::config::{AiConfig, DEFAULT_REQUEST_TIMEOUT};
 use crate::error::AiError;
 use crate::message::Message;
 use crate::truncate_chars;
 
-/// Request timeout, mirroring the 90s used by the impersonating engine's client.
-const REQUEST_TIMEOUT_SECS: u64 = 90;
 /// Chat sampling temperature — low, because the workbench wants deterministic,
 /// analytical answers rather than creative ones.
 const DEFAULT_TEMPERATURE: f32 = 0.2;
@@ -80,10 +106,16 @@ pub fn parse_chat_response(json: &str) -> Result<String, AiError> {
     }
 }
 
-/// A ready-to-use chat client for one [`AiConfig`].
 /// Hard cap on a buffered AI response (8 MiB).
-const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+///
+/// Public because it is a *contract* the wire-level tests enforce end to end
+/// (they hand the client an oversized body and assert it is refused), and
+/// because a caller integrating Camio's assistant may want to size a log or a
+/// progress estimate with it. A completion this large is not a completion; it is
+/// a misconfigured or hostile endpoint.
+pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// A ready-to-use chat client for one [`AiConfig`].
 pub struct AiClient {
     config: AiConfig,
     client: Client,
@@ -105,6 +137,14 @@ impl AiClient {
             )));
         }
 
+        // A zero timeout on a hand-built config means "use the default", never
+        // "unbounded" — the whole point of the client is that it can be bounded.
+        let timeout = if cfg.timeout.is_zero() {
+            DEFAULT_REQUEST_TIMEOUT
+        } else {
+            cfg.timeout
+        };
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -113,7 +153,13 @@ impl AiClient {
         let client = rt
             .block_on(async {
                 Client::builder()
-                    .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+                    .timeout(timeout)
+                    // No ambient proxy for a BYO-key client: this request carries
+                    // an `Authorization: Bearer …` header, so it must go straight
+                    // to the configured endpoint rather than wherever
+                    // `HTTP_PROXY`/`ALL_PROXY` happens to point on the operator's
+                    // machine. It also makes the loopback wire tests hermetic.
+                    .no_proxy()
                     .build()
             })
             .map_err(|e| AiError::Transport(format!("building AI client: {e}")))?;

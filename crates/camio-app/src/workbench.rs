@@ -1,3 +1,4 @@
+use super::retest_action;
 use super::{CamioApp, Output, Surface};
 use camio_core::{ExchangeId, Finding, FindingId, Query, TaskId, TaskState};
 use camio_store::{
@@ -71,6 +72,9 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Findings, "Findings"),
             (Surface::Report, "Report"),
             (Surface::WorkflowBuilder, "Workflow builder"),
+            // F12: the node canvas over the same typed document the builder
+            // edits as text.
+            (Surface::WorkflowCanvas, "Workflow canvas"),
             (Surface::Team, "Team sync (Pro)"),
             (Surface::Import, "Import"),
             (Surface::Integrations, "Integrations"),
@@ -93,6 +97,8 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Captcha, "CAPTCHA"),
             (Surface::Pow, "PoW"),
             (Surface::Ai, "AI"),
+            // F08: the in-place byte editor that closes the plan's F08 GUI gap.
+            (Surface::HexEditor, "Byte editor"),
         ],
     ),
     (
@@ -127,6 +133,10 @@ pub(super) struct Workbench {
     finding_offset: usize,
     review_filter: Option<ReviewState>,
     finding_draft: Option<(FindingId, ReviewState, String)>,
+    /// F14: the finding retest the operator has asked for and confirmed, as
+    /// `(id, mark, preview)` — the preview line is the CLI's `--confirm` gate
+    /// made visible before anything is sent.
+    retest_confirm: Option<(i64, bool, String)>,
     review_tasks: Vec<ReviewTask>,
     review_selection: Option<TaskId>,
     task_offset: usize,
@@ -179,6 +189,7 @@ impl Default for Workbench {
             finding_offset: 0,
             review_filter: None,
             finding_draft: None,
+            retest_confirm: None,
             review_tasks: Vec::new(),
             review_selection: None,
             task_offset: 0,
@@ -1717,6 +1728,9 @@ impl CamioApp {
         }
         let mut draft = None;
         let mut inspect = None;
+        // F14: the retest action, collected during rendering and applied after,
+        // because a run needs `&mut self` while the row is still borrowed.
+        let mut retest: Option<(i64, bool)> = None;
         if self.workbench.findings.is_empty() {
             ui.label("No findings on this page.");
         }
@@ -1740,6 +1754,43 @@ impl CamioApp {
                         if ui.button("Triage finding").clicked() {
                             draft = Some((review.finding.id, review.state, review.note.clone()));
                         }
+                        // The retest drives the app's one retest flow
+                        // (`run_retest`): it replays this finding's evidence
+                        // request, re-runs the active and passive checks, and
+                        // reports STILL PRESENT versus not-reproduced — gated,
+                        // audited, and identical to `camio retest`. "& mark"
+                        // additionally writes the finding's status from the
+                        // result, the GUI equivalent of `--mark`.
+                        let can_retest = retest_action::retestable(&review.finding);
+                        if ui
+                            .add_enabled(can_retest, egui::Button::new("Retest finding"))
+                            .clicked()
+                        {
+                            retest = Some((
+                                retest_action::review_id(review),
+                                self.offensive.retest_mark,
+                            ));
+                        }
+                        if ui
+                            .add_enabled(can_retest, egui::Button::new("Retest & mark"))
+                            .clicked()
+                        {
+                            retest = Some((retest_action::review_id(review), true));
+                        }
+                        if ui
+                            .checkbox(&mut self.offensive.retest_mark, "mark from result")
+                            .changed()
+                        {
+                            // Persisted in the pane's own state, so it survives
+                            // a re-render and is shared with the Retest surface.
+                        }
+                        if !can_retest {
+                            ui.label(
+                                RichText::new("no evidence exchange to replay")
+                                    .small()
+                                    .weak(),
+                            );
+                        }
                     },
                 );
             });
@@ -1749,6 +1800,33 @@ impl CamioApp {
         }
         if let Some(id) = inspect {
             self.open_inspector(id);
+        }
+        if let Some((id, mark)) = retest {
+            // The replay is spelled out before anything is sent, then the run
+            // needs one explicit confirmation — the GUI shape of the CLI's
+            // preview/`--confirm` gate.
+            match self.prepare_retest(id) {
+                Ok(preview) => self.workbench.retest_confirm = Some((id, mark, preview)),
+                Err(error) => self.out = Output::Error(error),
+            }
+        }
+        if let Some((id, mark, preview)) = self.workbench.retest_confirm.clone() {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(preview).color(egui::Color32::from_rgb(210, 153, 34)));
+                if ui.button("Send retest").clicked() {
+                    self.workbench.retest_confirm = None;
+                    self.retest_finding(id, mark);
+                    // A marked retest changes the finding's review row, so the
+                    // list re-reads rather than showing the status it had before.
+                    if mark {
+                        self.refresh_findings();
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.workbench.retest_confirm = None;
+                }
+            });
         }
         ui.horizontal(|ui| {
             if ui

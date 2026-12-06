@@ -18,3 +18,12 @@ serde_json.workspace = true
 # zlib/DEFLATE decode for the pure-Rust PNG CAPTCHA backend (captcha_ocr). Same
 # crate camio-store already pulls into the workspace, so no new transitive tree.
 flate2.workspace = true
+
+[dev-dependencies]
+# The wire-level tests (plan §F21) bind a REAL HTTP server on 127.0.0.1:0 inside
+# the test and drive the real `wreq`-based client against it, instead of
+# stubbing the transport. tiny_http is the same crate (and the same version)
+# `camio-web` already ships for its loopback server, so this adds no new entry to
+# the dependency tree — only a test-only edge to one that is already built. The
+# server listens on loopback only and is never reachable from a public host.
+tiny_http.workspace = true

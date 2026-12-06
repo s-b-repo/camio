@@ -21,6 +21,42 @@ pub enum RequestError {
     Transport(String),
     /// The engine backend is not available in this build.
     Unavailable(String),
+    /// The destination was refused before any connection was made: the SSRF
+    /// guard, the scope rules, the action policy, or the connect-time guard
+    /// ([`crate::connect_guard::ConnectGuard`]) said no.
+    ///
+    /// Deliberately distinct from [`RequestError::Transport`]: a refusal is a
+    /// *decision*, and the audit log records decisions separately from tool
+    /// failures (plan §F02). It never means "the network said no".
+    Blocked(String),
+    /// A per-run budget stopped this run (plan §F02, §4.3). The dimension names
+    /// *which* limit was exhausted, so the surface showing the error can say
+    /// "request budget exhausted" rather than "budget exceeded".
+    BudgetExhausted {
+        /// Which limit stopped the run.
+        dimension: crate::budget::BudgetDimension,
+        /// One line explaining the numbers.
+        detail: String,
+    },
+}
+
+impl RequestError {
+    /// Build a [`RequestError::BudgetExhausted`] failure, kept as a constructor
+    /// so the message shape stays consistent across the budget dimensions.
+    pub(crate) fn budget_exhausted(
+        dimension: crate::budget::BudgetDimension,
+        detail: String,
+    ) -> Self {
+        RequestError::BudgetExhausted { dimension, detail }
+    }
+
+    /// Whether this error is a policy/guard refusal rather than a failure.
+    ///
+    /// A refusal is an *answer*: the destination was never contacted, so it is
+    /// an audit event (and an operator-visible "denied"), not a tool error.
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, RequestError::Blocked(_))
+    }
 }
 
 impl fmt::Display for RequestError {
@@ -30,6 +66,10 @@ impl fmt::Display for RequestError {
             RequestError::UnsupportedScheme(s) => write!(f, "unsupported scheme: {s}"),
             RequestError::Transport(s) => write!(f, "transport error: {s}"),
             RequestError::Unavailable(s) => write!(f, "engine unavailable: {s}"),
+            RequestError::Blocked(s) => write!(f, "destination blocked: {s}"),
+            RequestError::BudgetExhausted { dimension, detail } => {
+                write!(f, "run budget exhausted ({dimension}): {detail}")
+            }
         }
     }
 }

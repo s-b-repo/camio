@@ -9,6 +9,7 @@
 //!   * `camio scope`                  — the one scope-decision path for a URL
 //!   * `camio mcp serve`              — the local MCP server over stdio
 
+mod fpmeasure;
 mod proxy;
 mod setup;
 mod workbench;
@@ -66,6 +67,12 @@ enum Command {
     /// Capture the managed browser's traffic over WebDriver BiDi (F05). Launch
     /// first with `--remote-debugging-port`, then point `capture` at that port.
     Capture(CaptureArgs),
+    /// Browser protocol surfaces driven over WebDriver BiDi: list contexts,
+    /// probe the capability matrix, or run a live interception (F05).
+    Browser {
+        #[command(subcommand)]
+        action: BrowserCmd,
+    },
     /// Send a request through the fingerprint-matched request engine.
     Send(SendArgs),
     /// Run a CamioQL query over stored history.
@@ -263,6 +270,30 @@ enum FpCmd {
     Spec {
         #[arg(long, value_enum, default_value_t = Preset::Balanced)]
         preset: Preset,
+    },
+    /// Measure real fingerprint parity (F06): send one request through the
+    /// matched engine to a public echo endpoint that reports the connection's
+    /// TLS/HTTP-2 fingerprint, and compare it field-by-field with the browser's
+    /// own reading (--browser-port) and the profile's claimed target. Parity is
+    /// measured, never asserted (plan §6.3).
+    Measure {
+        /// The echo endpoint. Must report the TLS/HTTP-2 fingerprint of the
+        /// connection that reached it.
+        #[arg(long, default_value = fpmeasure::DEFAULT_ECHO_URL)]
+        url: String,
+        #[arg(long, value_enum, default_value_t = Preset::Balanced)]
+        preset: Preset,
+        /// OS persona to present: windows|macos|linux (default windows).
+        #[arg(long)]
+        os: Option<String>,
+        /// A live browser's remote-debugging port, to measure the *browser's*
+        /// fingerprint against the same endpoint for a real comparison.
+        #[arg(long)]
+        browser_port: Option<u16>,
+        /// The BiDi session to drive the browser with (required with
+        /// --browser-port).
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Generate a realistic, blend-in random persona (coherent OS/GPU/hardware/
     /// screen from real-world distributions), deterministic from --seed.
@@ -583,6 +614,7 @@ fn main() -> Result<()> {
         Command::Fingerprint { action } => fingerprint_cmd(action),
         Command::Launch(args) => launch_cmd(args),
         Command::Capture(args) => capture_cmd(args),
+        Command::Browser { action } => browser_cmd(action),
         Command::Send(args) => send_cmd(args),
         Command::Query(args) => query_cmd(args),
         Command::History(args) => history_cmd(args),
@@ -727,6 +759,19 @@ fn fingerprint_cmd(action: FpCmd) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&spec)?);
             Ok(())
         }
+        FpCmd::Measure {
+            url,
+            preset,
+            os,
+            browser_port,
+            session,
+        } => fpmeasure::measure_cmd(fpmeasure::MeasureArgs {
+            url,
+            preset,
+            os,
+            browser_port,
+            session,
+        }),
         FpCmd::Random {
             seed,
             preset,
@@ -778,6 +823,16 @@ struct CaptureArgs {
     /// `camio launch`).
     #[arg(long, default_value_t = 9222)]
     port: u16,
+    /// Attach to this existing BiDi session. A browser that already has a
+    /// session (one opened by `camio launch`, a WebDriver, or a previous run)
+    /// refuses `session.new`, and capturing against the root endpoint then sees
+    /// zero events — pass the session id to observe the real traffic.
+    #[arg(long)]
+    session: Option<String>,
+    /// Restrict capture to this browsing context (repeatable). Default: every
+    /// context in the session.
+    #[arg(long)]
+    context: Vec<String>,
     /// Capture for this many seconds, then stop and store what was seen.
     #[arg(long, default_value_t = 30)]
     duration: u64,
@@ -785,6 +840,34 @@ struct CaptureArgs {
     db: PathBuf,
     #[arg(long)]
     json: bool,
+}
+
+/// Browser protocol surfaces driven over WebDriver BiDi (F05): list the
+/// session's browsing contexts, probe the remote agent's capability matrix, or
+/// run a live interception (pause/edit/continue/drop).
+#[derive(Subcommand)]
+enum BrowserCmd {
+    /// List the browsing contexts (tabs/windows) of a BiDi session.
+    Contexts {
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Probe the remote agent's WebDriver BiDi capability matrix: which commands
+    /// it implements, so an unsupported surface is reported up front rather than
+    /// discovered mid-capture (F05's tested protocol capability matrix).
+    Probe {
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Run a live interception: observe paused requests, apply edits
+    /// (--set/--method/--body), drop matches (--drop), and continue the rest.
+    /// Nothing is sent by Camio itself; the browser's own requests are paused
+    /// before they reach the origin.
+    Intercept(InterceptArgs),
 }
 
 /// Capture the managed browser's traffic over WebDriver BiDi (plan §5, F05).
@@ -795,32 +878,43 @@ struct CaptureArgs {
 /// transport, open a session, subscribe to network events, and accumulate the
 /// completed responses until the duration elapses.
 fn capture_cmd(args: CaptureArgs) -> Result<()> {
-    use camio_engine::bidi::{
-        session_new_command, subscribe_network_command, BiDiCapture, BiDiTransport,
-    };
+    use camio_engine::bidi::{attach_and_subscribe, session_path, BiDiCapture, BiDiTransport};
     use camio_engine::ws::WebSocketBiDiTransport;
 
     let addr = format!("127.0.0.1:{}", args.port);
-    eprintln!("connecting to the browser's BiDi agent at ws://{addr}/session …");
+    let path = session_path(args.session.as_deref());
+    eprintln!("connecting to the browser's BiDi agent at ws://{addr}{path}");
     let mut transport =
-        WebSocketBiDiTransport::connect(&addr, &addr, "/session").with_context(|| {
+        WebSocketBiDiTransport::connect(&addr, &addr, &path).with_context(|| {
             format!(
                 "connecting to the BiDi agent on {addr} (launch with --remote-debugging-port {}?)",
                 args.port
             )
         })?;
-
-    // Standard BiDi start-up: open a session, then subscribe to network events.
-    transport
-        .send(&session_new_command(1))
-        .context("sending session.new")?;
-    transport
-        .send(&subscribe_network_command(2))
-        .context("subscribing to network events")?;
     // Wake periodically so the deadline is honoured even without traffic.
     transport
         .set_read_timeout(Some(std::time::Duration::from_millis(500)))
         .ok();
+
+    // Attach to the session, verify it, and subscribe. This is where a wrong
+    // endpoint (the root of an already-sessioned browser) fails loudly instead
+    // of silently capturing zero events.
+    let attach = match attach_and_subscribe(&mut transport, args.session.as_deref(), &args.context)
+    {
+        Ok(Ok(info)) => info,
+        Ok(Err(e)) => bail!("{e}"),
+        Err(e) => return Err(anyhow::anyhow!("attaching to the BiDi session failed: {e}")),
+    };
+    eprintln!(
+        "attached to BiDi session {} ({} browsing context(s){})",
+        attach.session_id,
+        attach.contexts.len(),
+        if attach.contexts.is_empty() {
+            " — the browser has none open, so expect no traffic"
+        } else {
+            ""
+        }
+    );
 
     let mut capture = BiDiCapture::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(args.duration);
@@ -844,6 +938,17 @@ fn capture_cmd(args: CaptureArgs) -> Result<()> {
         }
     }
 
+    // Release the subscription before disconnecting: a subscription outlives its
+    // connection, and one left pointing at a closed socket stops the remote
+    // agent answering later commands on this session (verified live).
+    if let Some(sub) = &attach.subscription_id {
+        let _ = transport.send(&camio_engine::bidi::unsubscribe_command(9, sub));
+        let _ = transport.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+        // One bounded read: the reply (or a timeout) is enough to confirm the
+        // release was sent; the transport is dropped straight afterwards.
+        let _ = transport.recv();
+    }
+
     let exchanges = capture.into_exchanges();
     let mut store =
         Store::open(&args.db).with_context(|| format!("opening {}", args.db.display()))?;
@@ -860,6 +965,369 @@ fn capture_cmd(args: CaptureArgs) -> Result<()> {
         args.db.display()
     );
     Ok(())
+}
+
+/// List a BiDi session's browsing contexts, so capture/interception can be
+/// scoped and the operator can see what is observable.
+fn browser_contexts_cmd(port: u16, session: Option<&str>) -> Result<()> {
+    use camio_engine::bidi::{
+        browsing_context_get_tree_command, parse_command_outcome, parse_contexts, session_path,
+        BiDiTransport, CommandOutcome,
+    };
+    use camio_engine::ws::WebSocketBiDiTransport;
+
+    let addr = format!("127.0.0.1:{port}");
+    let path = session_path(session);
+    let mut transport = WebSocketBiDiTransport::connect(&addr, &addr, &path)
+        .with_context(|| format!("connecting to the BiDi agent on {addr}{path}"))?;
+    transport
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .ok();
+    transport.send(&browsing_context_get_tree_command(1))?;
+    for _ in 0..50 {
+        match transport.recv() {
+            Ok(Some(m)) => {
+                if m.get("id").and_then(serde_json::Value::as_u64) == Some(1) {
+                    match parse_command_outcome(&m) {
+                        Some(CommandOutcome::Ok(result)) => {
+                            let contexts = parse_contexts(&result);
+                            println!("{} browsing context(s) in {}", contexts.len(), path);
+                            for c in &contexts {
+                                println!("  {c}");
+                            }
+                            return Ok(());
+                        }
+                        Some(CommandOutcome::Err { error, message }) => {
+                            bail!("{path} → {error}: {message}")
+                        }
+                        None => bail!("unexpected reply to browsingContext.getTree"),
+                    }
+                }
+            }
+            Ok(None) => bail!("the browser closed the BiDi connection"),
+            Err(_) => continue,
+        }
+    }
+    bail!("no reply to browsingContext.getTree")
+}
+
+/// Probe the remote agent's BiDi capability matrix and print it. A surface the
+/// browser does not implement is a *documented limitation* of that browser, and
+/// Camio reports it here instead of failing mid-run (F05 capability matrix).
+fn browser_probe_cmd(port: u16, session: Option<&str>) -> Result<()> {
+    use camio_engine::bidi::{
+        add_intercept_command, browsing_context_get_tree_command, continue_request_command,
+        fail_request_command, get_data_command, session_path, session_status_command,
+        subscribe_network_command, BiDiTransport, CommandOutcome,
+    };
+    use camio_engine::ws::WebSocketBiDiTransport;
+
+    let addr = format!("127.0.0.1:{port}");
+    let path = session_path(session);
+    let mut transport = WebSocketBiDiTransport::connect(&addr, &addr, &path)
+        .with_context(|| format!("connecting to the BiDi agent on {addr}{path}"))?;
+    transport
+        .set_read_timeout(Some(std::time::Duration::from_secs(8)))
+        .ok();
+
+    // (method, why it matters, command builder). One reply per command id.
+    let probes: Vec<(&str, &str, serde_json::Value)> = vec![
+        (
+            "session.status",
+            "session attachment / liveness",
+            session_status_command(1),
+        ),
+        (
+            "browsingContext.getTree",
+            "context scoping for capture",
+            browsing_context_get_tree_command(2),
+        ),
+        (
+            "session.subscribe",
+            "event subscription",
+            subscribe_network_command(3),
+        ),
+        (
+            "network.addIntercept",
+            "interception: pause requests",
+            add_intercept_command(4),
+        ),
+        (
+            "network.continueRequest",
+            "interception: continue",
+            continue_request_command(5, "probe-request"),
+        ),
+        (
+            "network.failRequest",
+            "interception: drop",
+            fail_request_command(6, "probe-request"),
+        ),
+        (
+            "network.getData",
+            "body retrieval",
+            get_data_command(7, "probe-request", "response"),
+        ),
+    ];
+    let script_eval = serde_json::json!({
+        "id": 8, "method": "script.evaluate",
+        "params": { "expression": "1+1", "awaitPromise": false }
+    });
+    let mut probes = probes;
+    probes.push((
+        "script.evaluate",
+        "browser-assisted DOM inspection (F23)",
+        script_eval,
+    ));
+
+    println!("BiDi capability matrix for ws://{addr}{path}");
+    let mut supported = 0usize;
+    let mut subscription: Option<String> = None;
+    for (method, why, cmd) in &probes {
+        let id = cmd
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let send = transport.send(cmd);
+        let outcome = match send {
+            Ok(()) => read_command_outcome(&mut transport, id),
+            Err(e) => Some(CommandOutcome::Err {
+                error: "transport".into(),
+                message: e.to_string(),
+            }),
+        };
+        // `session.subscribe` returns the handle that must be released below.
+        if method == &"session.subscribe" {
+            if let Some(CommandOutcome::Ok(result)) = &outcome {
+                subscription = result
+                    .get("subscription")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+            }
+        }
+        let (mark, detail) = match outcome {
+            Some(CommandOutcome::Ok(_)) => {
+                supported += 1;
+                ("yes", String::new())
+            }
+            Some(CommandOutcome::Err { error, message }) => {
+                // An "unknown command" means unimplemented; anything else means
+                // implemented but this call was invalid (e.g. a bogus request id).
+                let mark = if error == "unknown command" {
+                    "no "
+                } else {
+                    "yes"
+                };
+                if mark == "yes" {
+                    supported += 1;
+                }
+                (mark, format!("{error}: {message}"))
+            }
+            None => ("?? ", "no reply".to_string()),
+        };
+        println!(
+            "  {mark} {method:<26} {why}{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" — {detail}")
+            }
+        );
+    }
+    println!("{supported}/{} commands implemented", probes.len());
+    // Release the probe's subscription. A probe that leaves one behind wedges
+    // the session for every later command (verified live against Firefox 153:
+    // no reply at all to `browsingContext.create` afterwards).
+    if let Some(sub) = subscription {
+        let _ = transport.send(&camio_engine::bidi::unsubscribe_command(99, &sub));
+        let _ = transport.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+        let _ = transport.recv();
+    }
+    Ok(())
+}
+
+/// Read the reply to command `id`, skipping events.
+fn read_command_outcome(
+    transport: &mut impl camio_engine::bidi::BiDiTransport,
+    id: u64,
+) -> Option<camio_engine::bidi::CommandOutcome> {
+    use camio_engine::bidi::{parse_command_outcome, CommandOutcome};
+    for _ in 0..40 {
+        match transport.recv() {
+            Ok(Some(m)) => {
+                if m.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+                    return match parse_command_outcome(&m) {
+                        Some(o) => Some(o),
+                        None => Some(CommandOutcome::Ok(serde_json::Value::Null)),
+                    };
+                }
+            }
+            Ok(None) => return None,
+            Err(_) => continue,
+        }
+    }
+    None
+}
+
+/// A live interception session: the browser's requests are paused before they
+/// reach the origin, and Camio applies the operator's edits (or drops the
+/// request) before continuing it (plan §5, F05).
+/// A live interception session: the browser's requests are paused before they
+/// reach the origin, and Camio applies the operator's edits (or drops the
+/// request) before continuing it (plan §5, F05).
+#[derive(clap::Args)]
+struct InterceptArgs {
+    /// The browser's remote-agent port.
+    #[arg(long, default_value_t = 9222)]
+    port: u16,
+    /// The BiDi session to attach to.
+    #[arg(long)]
+    session: Option<String>,
+    /// Intercept for this many seconds, then stop.
+    #[arg(long, default_value_t = 60)]
+    duration: u64,
+    /// Drop (fail) any paused request whose URL contains this substring.
+    /// Repeatable; a match wins over edits.
+    #[arg(long)]
+    drop: Vec<String>,
+    /// Override a request header on every paused request (`Name: value`).
+    /// Repeatable.
+    #[arg(long)]
+    set: Vec<String>,
+    /// Override the method on every paused request.
+    #[arg(long)]
+    method: Option<String>,
+    /// Replace the request body on every paused request.
+    #[arg(long)]
+    body: Option<String>,
+    /// Only intercept requests whose URL contains this substring.
+    #[arg(long)]
+    r#match: Option<String>,
+}
+
+fn intercept_cmd(args: InterceptArgs) -> Result<()> {
+    use camio_engine::bidi::{
+        add_intercept_command, attach_and_subscribe, continue_request_command,
+        fail_request_command, parse_before_request_sent, session_path, BiDiTransport,
+        CommandOutcome,
+    };
+    use camio_engine::ws::WebSocketBiDiTransport;
+
+    let addr = format!("127.0.0.1:{}", args.port);
+    let path = session_path(args.session.as_deref());
+    let mut transport = WebSocketBiDiTransport::connect(&addr, &addr, &path)
+        .with_context(|| format!("connecting to the BiDi agent on {addr}{path}"))?;
+    transport
+        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .ok();
+    match attach_and_subscribe(&mut transport, args.session.as_deref(), &[]) {
+        Ok(Ok(info)) => eprintln!(
+            "attached to BiDi session {} ({} contexts)",
+            info.session_id,
+            info.contexts.len()
+        ),
+        Ok(Err(e)) => bail!("{e}"),
+        Err(e) => return Err(anyhow::anyhow!("attach failed: {e}")),
+    }
+
+    // Install the interception at the beforeRequestSent phase.
+    transport.send(&add_intercept_command(90))?;
+    match read_command_outcome(&mut transport, 90) {
+        Some(CommandOutcome::Ok(result)) => {
+            let handle = result
+                .get("intercept")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("(unknown)")
+                .to_string();
+            eprintln!("intercepting at beforeRequestSent (handle {handle})");
+        }
+        Some(CommandOutcome::Err { error, message }) => {
+            bail!("network.addIntercept failed ({error}: {message}) — this browser does not support interception")
+        }
+        None => bail!("no reply to network.addIntercept"),
+    }
+
+    let edits: Vec<(String, String)> = args
+        .set
+        .iter()
+        .filter_map(|s| s.split_once(':'))
+        .map(|(n, v)| (n.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(args.duration);
+    let mut paused_count = 0usize;
+    let mut next_id = 100u64;
+
+    while std::time::Instant::now() < deadline {
+        let message = match transport.recv() {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                eprintln!("the browser closed the BiDi connection");
+                break;
+            }
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(anyhow::anyhow!("BiDi receive failed: {e}")),
+        };
+        let Some(paused) = parse_before_request_sent(&message) else {
+            continue;
+        };
+        if let Some(m) = &args.r#match {
+            if !paused.url.contains(m.as_str()) {
+                // Not a request the operator asked to intercept: release it.
+                transport.send(&continue_request_command(next_id, &paused.request_id))?;
+                next_id += 1;
+                continue;
+            }
+        }
+        paused_count += 1;
+        let dropped = args.drop.iter().any(|d| paused.url.contains(d.as_str()));
+        if dropped {
+            println!("DROP  {} {}", paused.method, paused.url);
+            transport.send(&fail_request_command(next_id, &paused.request_id))?;
+        } else {
+            let edited = args.method.is_some() || !edits.is_empty() || args.body.is_some();
+            println!(
+                "{} {} {}",
+                if edited { "EDIT " } else { "PASS " },
+                paused.method,
+                paused.url
+            );
+            if edited {
+                transport.send(&camio_engine::bidi::continue_request_edited_command(
+                    next_id,
+                    &paused.request_id,
+                    args.method.as_deref(),
+                    Some(&edits),
+                    args.body.as_deref(),
+                ))?;
+            } else {
+                transport.send(&continue_request_command(next_id, &paused.request_id))?;
+            }
+        }
+        next_id += 1;
+        // Drain replies so the socket buffer does not fill (results and events
+        // interleave; the capture continues in the background).
+        let _ = read_command_outcome(&mut transport, next_id - 1);
+    }
+    println!(
+        "intercepted {paused_count} request(s) over {}s",
+        args.duration
+    );
+    Ok(())
+}
+
+/// Dispatch the browser protocol surfaces (F05).
+fn browser_cmd(action: BrowserCmd) -> Result<()> {
+    match action {
+        BrowserCmd::Contexts { port, session } => browser_contexts_cmd(port, session.as_deref()),
+        BrowserCmd::Probe { port, session } => browser_probe_cmd(port, session.as_deref()),
+        BrowserCmd::Intercept(args) => intercept_cmd(args),
+    }
 }
 
 /// Resolve a named browser profile to an isolated directory under `root` (F04).

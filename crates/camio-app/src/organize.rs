@@ -436,7 +436,10 @@ impl CamioApp {
 /// user error rather than a silent zero: an id of 0 points at nothing and would
 /// make every later "show"/"diff" fail on a row that was never named. `what`
 /// carries its own article so the message reads as a sentence.
-fn parse_row_id(raw: &str, what: &str) -> Result<i64, String> {
+///
+/// Shared with the collections panel (`collections`), so the two surfaces parse
+/// a typed id the same way the CLI does rather than each inventing a rule.
+pub(super) fn parse_row_id(raw: &str, what: &str) -> Result<i64, String> {
     let text = raw.trim();
     if text.is_empty() {
         return Err(format!("enter {what}"));
@@ -447,7 +450,10 @@ fn parse_row_id(raw: &str, what: &str) -> Result<i64, String> {
 
 /// Parse a collection member kind, tolerating case and plurals exactly as the
 /// CLI's `parse_item_kind` does (both delegate to `ItemKind::parse`).
-fn parse_item_kind(raw: &str) -> Result<ItemKind, String> {
+///
+/// Shared with the collections panel so the two surfaces agree on which spellings
+/// name a member kind.
+pub(super) fn parse_item_kind(raw: &str) -> Result<ItemKind, String> {
     ItemKind::parse(raw)
         .ok_or_else(|| format!("unknown item kind `{raw}` (expected exchange|finding|task)"))
 }
@@ -455,7 +461,9 @@ fn parse_item_kind(raw: &str) -> Result<ItemKind, String> {
 /// Resolve a collection id by name, refusing an unknown one. `Add`/`Remove`/
 /// `Show`/`Delete` must resolve rather than create: minting a collection from a
 /// typo would file the item under the misspelling and hide the mistake.
-fn resolve_collection(store: &Store, name: &str) -> Result<i64, String> {
+///
+/// Shared with the collections panel (`collections`) for the same reason.
+pub(super) fn resolve_collection(store: &Store, name: &str) -> Result<i64, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("enter a collection name".to_string());

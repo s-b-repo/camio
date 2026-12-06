@@ -14,16 +14,29 @@
 //! * The real impersonating backend ([`impersonate::ImpersonatingEngine`]) is
 //!   compiled with the default `impersonate` feature.
 //!
+//! Two enforcement modules accompany the transport. Both are feature-independent
+//! so the no-network build can still be reasoned about and tested (plan §F02):
+//!
+//! * [`connect_guard`] — re-resolves a destination immediately before
+//!   connecting, refuses private/loopback/blocked addresses even when the
+//!   hostname was in scope, and returns the addresses to pin (closing the
+//!   DNS-rebinding TOCTOU window).
+//! * [`budget`] — the shared, fail-closed per-run request/time/byte budget.
+//!
 //! **Parity is measured, not asserted** (plan §6.3): building from the profile
 //! *targets* parity; the Phase-0 parity suite must confirm it against JA3/JA4/
 //! HTTP-2 reflection endpoints.
 
+pub mod budget;
+pub mod connect_guard;
 pub mod engine;
 pub mod spec;
 
 #[cfg(feature = "impersonate")]
 pub mod impersonate;
 
+pub use budget::{BudgetDimension, BudgetLedger, BudgetUsage, RunBudget, SharedBudget};
+pub use connect_guard::{ConnectGuard, HostResolver, SystemResolver, ValidatedTarget};
 pub use engine::{
     host_header_value, order_headers, prepare_request, DryRunEngine, RequestEngine, RequestError,
 };

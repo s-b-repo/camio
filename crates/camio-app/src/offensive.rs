@@ -26,7 +26,7 @@ use camio_core::{
     ActionClass, Finding, FindingId, HttpExchange, HttpRequest, Policy, PolicyOutcome, Scope,
     Severity, Source,
 };
-use camio_store::{FindingStatus, NewAudit, Store};
+use camio_store::{NewAudit, Store};
 use egui::RichText;
 use std::sync::mpsc;
 
@@ -562,9 +562,13 @@ impl super::CamioApp {
         };
     }
 
-    fn run_retest(&mut self) {
+    /// Run the retest flow for the id in the pane's `retest_id` field.
+    ///
+    /// Public within the crate so the findings surface (F14, `retest_action`) can
+    /// invoke this one flow rather than a button-specific copy of it.
+    pub(super) fn run_retest(&mut self) {
         let res = (|| -> Result<(String, bool), String> {
-            let id = parse_finding_id(&self.offensive.retest_id)?;
+            let id = crate::retest_action::parse_finding_id(&self.offensive.retest_id)?;
             let store = self.open()?;
             let finding = store
                 .list_findings()
@@ -642,8 +646,8 @@ impl super::CamioApp {
             if let Some(ex) = send(base.clone()) {
                 reproduced.extend(camio_scan::scan_exchange(&ex));
             }
-            let still = still_present(&finding, &reproduced);
-            let label = finding_label(&finding);
+            let still = crate::retest_action::still_present(&finding, &reproduced);
+            let label = crate::retest_action::finding_label(&finding);
             let mut text = if still {
                 format!("finding #{id} ({label}) is STILL PRESENT on retest (scope {scope}).")
             } else {
@@ -660,11 +664,9 @@ impl super::CamioApp {
             // The finding list is stale after a triage change.
             let mut reload = false;
             if self.offensive.retest_mark {
-                let status = if still {
-                    FindingStatus::Confirmed
-                } else {
-                    FindingStatus::Fixed
-                };
+                // The present/fixed mapping is the CLI's `--mark` rule, kept in
+                // `retest_action` so a retest from either surface triages alike.
+                let status = crate::retest_action::status_for(still);
                 store
                     .borrow_mut()
                     .set_finding_status(FindingId(id), status, Some("set by retest"))
@@ -948,31 +950,10 @@ fn audit_row(store: &Store, action: &str, decision: &str, target: &str, detail: 
     }
 }
 
-/// The stable label for a finding: its rule id, or the title for findings that
-/// predate rule provenance.
-fn finding_label(finding: &Finding) -> &str {
-    finding.rule.as_deref().unwrap_or(&finding.title)
-}
-
-/// Parse a finding id out of the pane's text box.
-fn parse_finding_id(raw: &str) -> Result<i64, String> {
-    raw.trim().parse::<i64>().map_err(|_| {
-        format!(
-            "`{}` is not a finding id — reload the list and copy one",
-            raw.trim()
-        )
-    })
-}
-
-/// Does the same issue reappear on retest? Prefer the stable rule id; fall back
-/// to the title for older findings that predate rule provenance.
-fn still_present(finding: &Finding, reproduced: &[Finding]) -> bool {
-    reproduced.iter().any(|f| match (&finding.rule, &f.rule) {
-        (Some(orig), Some(now)) => orig == now,
-        _ => f.title == finding.title,
-    })
-}
-
+/// Parse a finding id out of the pane's text box. The retest decision helpers
+/// live in [`crate::retest_action`], shared with the findings surface so the two
+/// surfaces cannot classify the same finding differently (F14).
+///
 /// The crawl's page budget: parsed, then clamped to the same 1..=500 range the
 /// web handler enforces, so a pasted `0` or `99999` cannot silently disable or
 /// explode the crawl.
@@ -1238,49 +1219,15 @@ mod tests {
     }
 
     // --- retest ----------------------------------------------------------
-
-    #[test]
-    fn retest_matches_the_same_rule_id() {
-        let original = finding("reflected-xss", Severity::High, 1);
-        // A differently-titled finding from the same check still reproduces it.
-        let reproduced = [
-            finding("reflected-xss", Severity::High, 0),
-            finding("open-redirect", Severity::Medium, 0),
-        ];
-        assert!(still_present(&original, reproduced.as_slice()));
-    }
-
-    #[test]
-    fn retest_a_different_rule_is_not_the_same_finding() {
-        let original = finding("reflected-xss", Severity::High, 1);
-        let reproduced = [finding("open-redirect", Severity::Medium, 0)];
-        assert!(!still_present(&original, reproduced.as_slice()));
-    }
-
-    #[test]
-    fn retest_falls_back_to_the_title_for_ruleless_findings() {
-        let mut original = finding("reflected-xss", Severity::High, 1);
-        original.rule = None;
-        let mut reproduced = finding("open-redirect", Severity::Medium, 0);
-        reproduced.rule = None;
-        reproduced.title = original.title.clone();
-        // No rule ids to compare, so the title decides.
-        assert!(still_present(&original, std::slice::from_ref(&reproduced)));
-    }
-
-    #[test]
-    fn finding_label_prefers_the_rule_id() {
-        assert_eq!(finding_label(&finding("ssti", Severity::High, 1)), "ssti");
-        let mut legacy = finding("ssti", Severity::High, 1);
-        legacy.rule = None;
-        assert_eq!(finding_label(&legacy), "ssti");
-    }
+    // The retest decision helpers (matching, labelling, id parsing) moved to
+    // `retest_action`, shared with the findings surface's F14 button — see the
+    // tests there. The flow's own gating is tested below.
 
     #[test]
     fn a_blank_or_junk_finding_id_is_rejected() {
-        assert!(parse_finding_id("").is_err());
-        assert!(parse_finding_id("abc").is_err());
-        assert_eq!(parse_finding_id(" 12 ").unwrap(), 12);
+        assert!(crate::retest_action::parse_finding_id("").is_err());
+        assert!(crate::retest_action::parse_finding_id("abc").is_err());
+        assert_eq!(crate::retest_action::parse_finding_id(" 12 ").unwrap(), 12);
     }
 
     // --- crawl -----------------------------------------------------------

@@ -41,10 +41,12 @@ pub mod discover;
 pub mod encoding;
 pub mod macro_flow;
 pub mod payload_db;
+pub mod payload_gen;
 pub mod payloads;
 pub mod positions;
 pub mod pow;
 pub mod workflow;
+pub mod ws_inputs;
 
 pub use ai_chain::{authorize_chain_steps, authorize_next_url, AiChainError};
 pub use attack_chain::{

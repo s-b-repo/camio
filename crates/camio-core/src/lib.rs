@@ -23,6 +23,7 @@ pub mod fingerprint;
 pub mod matchreplace;
 pub mod model;
 pub mod plugins;
+pub mod plugins_sandbox;
 pub mod policy;
 pub mod pro_bridge;
 pub mod rate;

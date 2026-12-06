@@ -1,0 +1,19 @@
+[2m2026-12-06T18:27:37.401052Z[0m [33m WARN[0m TLS verification permissive by default for HTTPS exploit modules. Pass --strict-tls to flip the default to strict.
+╔══════════════════════════════════════════════════════════════╗
+║   HTTP Title Scanner                                         ║
+║   Enumerate page titles over HTTP/HTTPS endpoints            ║
+╚══════════════════════════════════════════════════════════════╝
+
+Enter additional comma-separated targets (optional) []: Path to file with targets (optional) []: Check HTTP (http://)? (y/n) [y]: Check HTTPS (https://)? (y/n) [y]: Test via specific ports (port tunneling)? (y/n) [n]: Enter port(s) comma-separated (e.g. 80,8080) []: Request timeout in seconds [10]: Save results to file? (y/n) [y]: Enable verbose output? (y/n) [n]: [*] Scanning 2 target(s)...
+
+[+] http://127.0.0.1:8099/ -> <no title> (status: 200 OK)
+[*] Progress: 2/2 (100%)[-] https://127.0.0.1:8099/ -> error: Request failed
+
+=== Scan Statistics ===
+  Total scanned:  2
+  Successful:     1
+  Errors:         1
+  Duration:       0.00s
+Enter output file path [http_title_scan_20261206_182737.txt]: [*] Results saved to http_title_scan_20261206_182737.txt
+
+[*] Scan complete.

@@ -116,18 +116,23 @@ pub struct GeneratedRequest {
 }
 
 /// Where in the base request a group of positions was found.
-struct Layout {
-    url: FieldPositions,
+///
+/// `pub(crate)` so the incremental cursor in [`crate::payload_gen`] can reuse the
+/// one layout builder (and one renderer) instead of re-deriving field offsets —
+/// two copies of the offset math would drift. The item *enumeration* lives in
+/// `payload_gen`, which needs nothing from here but this type.
+pub(crate) struct Layout {
+    pub(crate) url: FieldPositions,
     /// One entry per base header, aligned by index (empty when a header has no
     /// positions).
-    headers: Vec<FieldPositions>,
-    body: FieldPositions,
+    pub(crate) headers: Vec<FieldPositions>,
+    pub(crate) body: FieldPositions,
     /// Whether the base body was valid UTF-8 (only then can it carry positions).
-    body_is_utf8: bool,
+    pub(crate) body_is_utf8: bool,
     /// The base body as text (empty when not UTF-8), the string positions index.
-    body_text: String,
+    pub(crate) body_text: String,
     /// Total positions across all fields.
-    total: usize,
+    pub(crate) total: usize,
 }
 
 impl Layout {
@@ -158,7 +163,11 @@ fn push_reindexed(fp: &FieldPositions, out: &mut Vec<Position>) {
 /// Locate every insertion point in `base`, assigning each a global index in
 /// field order. Rejects a field whose markers are unbalanced, and a base with
 /// no positions at all.
-fn build_layout(base: &HttpRequest, marker: char) -> Result<Layout, AutomateError> {
+///
+/// `pub(crate)`: the incremental cursor in [`crate::payload_gen`] runs the very
+/// same layout pass, so a cursor and the materialized generator can never
+/// disagree about where the insertion points are.
+pub(crate) fn build_layout(base: &HttpRequest, marker: char) -> Result<Layout, AutomateError> {
     let mut global = 0usize;
 
     let url = field_positions(&base.url, marker, &mut global)?;
@@ -223,7 +232,12 @@ fn field_positions(
 }
 
 /// Validate that the payload sets match what the attack needs.
-fn validate_sets(
+///
+/// `pub(crate)`: [`crate::payload_gen`] validates a campaign with the same pass
+/// the materialized generator uses, so an incremental run refuses exactly what a
+/// batch run refuses (including a payload carrying the marker character, which
+/// would be substituted again on the wire).
+pub(crate) fn validate_sets(
     attack: AttackType,
     num_positions: usize,
     set_count: usize,
@@ -283,7 +297,11 @@ pub fn plan(c: &Campaign) -> Result<CampaignPlan, AutomateError> {
 }
 
 /// The budget `generate` will actually enforce for `requested`.
-fn effective_budget(requested: Option<u64>) -> u64 {
+///
+/// `pub(crate)`: [`crate::payload_gen`] checks a campaign against the same
+/// effective budget (explicit budget clamped by the hard ceiling, `None` meaning
+/// the ceiling), so a cursor and a batch run agree on what is refused.
+pub(crate) fn effective_budget(requested: Option<u64>) -> u64 {
     requested.unwrap_or(HARD_CEILING).min(HARD_CEILING)
 }
 
@@ -295,6 +313,15 @@ fn effective_budget(requested: Option<u64>) -> u64 {
 /// position, and [`AutomateError::BudgetExceeded`] if the projected count
 /// exceeds the budget (so the caller must widen it, plan §10). On success the
 /// returned vector's length equals [`count_requests`] for the same inputs.
+///
+/// This is the **eager** path: it builds the whole substitution list and returns
+/// one vector. It is kept materialized on purpose — it is the differential
+/// oracle the incremental [`crate::payload_gen::PayloadCursor`] is tested against
+/// (`payload_gen`'s tests assert the two agree for every attack type and batch
+/// size), and its callers want a `Vec`. The streaming/resume path is
+/// [`generate_from`] / [`crate::payload_gen::generate_from_iter`], which render
+/// one request per index instead (planned.md §2 "Native campaigns": "incremental
+/// generation … streaming").
 pub fn generate(c: &Campaign) -> Result<Vec<GeneratedRequest>, AutomateError> {
     let layout = build_layout(&c.base, DEFAULT_MARKER)?;
     validate_sets(c.attack, layout.total, c.sets.len(), &c.sets)?;
@@ -304,15 +331,24 @@ pub fn generate(c: &Campaign) -> Result<Vec<GeneratedRequest>, AutomateError> {
     // A hard ceiling regardless of an explicit budget: `budget: None` must not
     // mean "materialize an unbounded request set in memory" (a ClusterBomb over
     // a large DB category saturates the count and then OOMs the process).
-    let effective_budget = effective_budget(c.budget);
-    if projected > effective_budget {
+    let effective = effective_budget(c.budget);
+    if projected > effective {
         return Err(AutomateError::BudgetExceeded {
             projected,
-            budget: effective_budget,
+            budget: effective,
         });
     }
 
-    generate_from(c, 0)
+    let items = build_items(c, layout.total);
+    let generated = items
+        .into_iter()
+        .map(|item| GeneratedRequest {
+            request: render_request(&c.base, &layout, &item.assign),
+            payloads: item.payloads,
+            position_indices: item.position_indices,
+        })
+        .collect();
+    Ok(generated)
 }
 
 /// Like [`generate`] but materializes only the work items from `start` onward.
@@ -321,35 +357,20 @@ pub fn generate(c: &Campaign) -> Result<Vec<GeneratedRequest>, AutomateError> {
 /// be restarted with `start = n` and executes only its unexecuted remainder. It
 /// never replays uncertain mutating steps, and the caller's approval binding
 /// still covers the plan (any drift changes the plan hash and is refused).
+///
+/// Delegates to the incremental [`crate::payload_gen::PayloadCursor`] (planned.md
+/// §2 "Native campaigns" gap: "incremental generation"; planned.md §3.1 register
+/// row **F11**). The cursor runs the same layout, marker, set-count and budget
+/// checks in the same order and renders one request per index instead of building
+/// the whole substitution list first, so the emitted order, the reported errors,
+/// and the returned vector are byte-for-byte what they were — only the
+/// materialization strategy changed. Callers that want to stream rather than
+/// collect use [`crate::payload_gen::generate_from_iter`] or the cursor directly.
 pub fn generate_from(c: &Campaign, start: usize) -> Result<Vec<GeneratedRequest>, AutomateError> {
-    let layout = build_layout(&c.base, DEFAULT_MARKER)?;
-    validate_sets(c.attack, layout.total, c.sets.len(), &c.sets)?;
-
-    let set_sizes: Vec<usize> = c.sets.iter().map(|s| s.len()).collect();
-    let projected = count_requests(c.attack, layout.total, &set_sizes);
-    const HARD_CEILING: u64 = 100_000;
-    let effective_budget = c.budget.unwrap_or(HARD_CEILING).min(HARD_CEILING);
-    if projected > effective_budget {
-        return Err(AutomateError::BudgetExceeded {
-            projected,
-            budget: effective_budget,
-        });
-    }
-    if start as u64 >= projected {
-        return Ok(Vec::new());
-    }
-
-    let items = build_items(c, layout.total);
-    let generated = items
-        .into_iter()
-        .skip(start)
-        .map(|item| GeneratedRequest {
-            request: render_request(&c.base, &layout, &item.assign),
-            payloads: item.payloads,
-            position_indices: item.position_indices,
-        })
-        .collect();
-    Ok(generated)
+    let mut cursor = crate::payload_gen::PayloadCursor::new(c)?;
+    cursor.skip_to(start);
+    let remaining = cursor.remaining();
+    Ok(cursor.next_batch(remaining))
 }
 
 /// The total number of requests this campaign would issue (without generating).
@@ -471,7 +492,16 @@ fn build_items(c: &Campaign, p: usize) -> Vec<Item> {
 }
 
 /// Render a base request with one assignment, resolving every marked field.
-fn render_request(base: &HttpRequest, layout: &Layout, assign: &[Option<String>]) -> HttpRequest {
+///
+/// `pub(crate)`: [`crate::payload_gen`] renders one request per call through this
+/// single function, so the URL percent-encoding / header CRLF-stripping / verbatim
+/// body rules have exactly one implementation for both the materialized and the
+/// incremental path.
+pub(crate) fn render_request(
+    base: &HttpRequest,
+    layout: &Layout,
+    assign: &[Option<String>],
+) -> HttpRequest {
     let url = render_field(&base.url, &layout.url, assign, FieldEncoding::Url);
 
     let mut headers = HeaderList::new();

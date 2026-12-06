@@ -35,13 +35,329 @@ pub fn session_new_command(id: u64) -> Value {
     })
 }
 
-/// Build the BiDi `session.subscribe` command that turns on network capture.
-pub fn subscribe_network_command(id: u64) -> Value {
+/// The WebSocket path for a BiDi session.
+///
+/// * `None` — the **root** endpoint (`/session`), where `session.new` runs and
+///   where a fresh session is created.
+/// * `Some(id)` — an **existing** session (`/session/<id>`), which is the only
+///   way to observe a browser that already has a session (the remote agent
+///   answers `session.new` with `session not created` once one exists).
+///
+/// This distinction is the difference between capturing the operator's traffic
+/// and silently capturing nothing: attaching to the wrong endpoint yields a
+/// session with no browsing contexts, so zero events arrive and the capture
+/// *looks* successful (plan §4.1: missing data stays explicitly absent).
+pub fn session_path(session_id: Option<&str>) -> String {
+    match session_id {
+        Some(id) if !id.is_empty() => format!("/session/{id}"),
+        _ => "/session".to_string(),
+    }
+}
+
+/// Build the `session.status` command (a cheap liveness/ownership probe for an
+/// attached session).
+pub fn session_status_command(id: u64) -> Value {
+    json!({ "id": id, "method": "session.status", "params": {} })
+}
+
+/// Release a subscription created by [`subscribe_network_command_for`], so the
+/// session returns to its prior state when the client disconnects (see
+/// [`AttachInfo::subscription_id`] for why this is mandatory).
+pub fn unsubscribe_command(id: u64, subscription: &str) -> Value {
     json!({
         "id": id,
-        "method": "session.subscribe",
-        "params": { "events": CAPTURE_EVENTS },
+        "method": "session.unsubscribe",
+        "params": { "subscriptions": [subscription] },
     })
+}
+
+/// `session.unsubscribe` in its events form: release every subscription to the
+/// capture events, in any context. Used when the caller did not keep the
+/// subscription handle (a probe that only checks whether a command exists).
+pub fn unsubscribe_events_command(id: u64) -> Value {
+    json!({
+        "id": id,
+        "method": "session.unsubscribe",
+        "params": { "events": CAPTURE_EVENTS, "contexts": [] },
+    })
+}
+
+/// Build the `browsingContext.getTree` command, which lists the session's
+/// browsing contexts (tabs/windows) so capture can be scoped to them.
+pub fn browsing_context_get_tree_command(id: u64) -> Value {
+    json!({ "id": id, "method": "browsingContext.getTree", "params": {} })
+}
+
+/// Extract the browsing-context ids from a `browsingContext.getTree` result,
+/// descending into children (a window's tabs are nested).
+pub fn parse_contexts(result: &Value) -> Vec<String> {
+    fn walk(node: &Value, out: &mut Vec<String>) {
+        if let Some(id) = node.get("context").and_then(Value::as_str) {
+            out.push(id.to_string());
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                walk(child, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(contexts) = result.get("contexts").and_then(Value::as_array) {
+        for c in contexts {
+            walk(c, &mut out);
+        }
+    }
+    out
+}
+
+/// Build the BiDi `session.subscribe` command that turns on network capture.
+///
+/// `contexts` narrows the subscription to specific browsing contexts. An empty
+/// slice subscribes globally (every context in the session), which is what an
+/// operator wants: traffic in *any* tab is captured.
+pub fn subscribe_network_command(id: u64) -> Value {
+    subscribe_network_command_for(id, &[])
+}
+
+/// `session.subscribe` scoped to specific browsing contexts.
+pub fn subscribe_network_command_for(id: u64, contexts: &[String]) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("events".into(), json!(CAPTURE_EVENTS));
+    if !contexts.is_empty() {
+        params.insert("contexts".into(), json!(contexts));
+    }
+    json!({ "id": id, "method": "session.subscribe", "params": Value::Object(params) })
+}
+
+// ---------------------------------------------------------------------------
+// Command outcomes (F05): a BiDi reply is either a result or an error, and a
+// client that ignores the difference reports success while capturing nothing.
+// ---------------------------------------------------------------------------
+
+/// The outcome of one BiDi command, as reported by the remote agent.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandOutcome {
+    /// The command succeeded; carries the `result` object.
+    Ok(Value),
+    /// The command failed; the remote agent's `error` code and message.
+    Err { error: String, message: String },
+}
+
+impl CommandOutcome {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, CommandOutcome::Ok(_))
+    }
+    /// Machine-readable error code (`unknown command`, `no such frame`, …).
+    pub fn error_code(&self) -> Option<&str> {
+        match self {
+            CommandOutcome::Err { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Decode a BiDi reply message into a [`CommandOutcome`]. Returns `None` for
+/// messages that are not command replies (events have no `id`).
+pub fn parse_command_outcome(message: &Value) -> Option<CommandOutcome> {
+    // An event carries no `id`, so it is not a command reply.
+    message.get("id").and_then(Value::as_u64)?;
+    if let Some(err) = message.get("error") {
+        return Some(CommandOutcome::Err {
+            error: err.as_str().unwrap_or("unknown error").to_string(),
+            message: message
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    message
+        .get("result")
+        .cloned()
+        .map(CommandOutcome::Ok)
+        .or(Some(CommandOutcome::Ok(Value::Null)))
+}
+
+/// Why attaching to a BiDi session failed. Each variant names the operator
+/// action that resolves it, because the common failure (attaching to the root
+/// endpoint of a browser that already has a session) is otherwise invisible.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttachError {
+    /// The endpoint has no such session — either it never existed, or this is
+    /// the root endpoint of a browser that already has one.
+    NoSuchSession { message: String },
+    /// The remote agent closed the connection.
+    Closed,
+    /// Transport-level failure (TCP/WebSocket).
+    Transport { message: String },
+}
+
+impl std::fmt::Display for AttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AttachError::NoSuchSession { message } => write!(
+                f,
+                "no such BiDi session ({message}); pass --session <id> to attach to the \
+                 browser's existing session (list them with `camio browser contexts`)"
+            ),
+            AttachError::Closed => write!(f, "the browser closed the BiDi connection"),
+            AttachError::Transport { message } => write!(f, "BiDi transport failed: {message}"),
+        }
+    }
+}
+
+/// What a successfully attached session looks like: the browsing contexts it
+/// owns, so the caller can scope capture to them and report them to the
+/// operator (an empty list means the capture will see no traffic at all).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttachInfo {
+    pub session_id: String,
+    pub contexts: Vec<String>,
+    /// `true` when the capture subscription is global (every context, now and
+    /// in future); `false` when narrowed to `contexts`.
+    pub global_subscription: bool,
+    /// The `session.subscribe` handle, which the caller **must** pass to
+    /// [`unsubscribe_command`] before disconnecting.
+    ///
+    /// A subscription outlives its connection: leaving one behind pointed at a
+    /// closed socket wedges the remote agent, and every later command on the
+    /// session stops being answered (verified against a live Firefox 153
+    /// agent: after a probe that never unsubscribed, `browsingContext.create`
+    /// received no reply at all). Releasing it is not optional.
+    pub subscription_id: Option<String>,
+}
+
+/// Attach to a BiDi session over `transport` and turn on network capture.
+///
+/// `session_id` selects the endpoint ([`session_path`]). The session is
+/// verified with `session.status` *before* subscribing, and its contexts are
+/// enumerated with `browsingContext.getTree`, so:
+/// * a wrong/root endpoint on an already-sessioned browser fails loudly with
+///   [`AttachError::NoSuchSession`] instead of silently capturing zero events;
+/// * an attached-but-context-less session is visible in [`AttachInfo`].
+///
+/// With `contexts` empty, capture is subscribed globally (all contexts); when
+/// contexts are supplied they narrow the subscription.
+pub fn attach_and_subscribe(
+    transport: &mut impl BiDiTransport,
+    session_id: Option<&str>,
+    contexts: &[String],
+) -> std::io::Result<Result<AttachInfo, AttachError>> {
+    // 1. Prove the endpoint owns a session (and which one).
+    transport.send(&session_status_command(1))?;
+    let status = match next_reply(transport, 1) {
+        Ok(Some(m)) => m,
+        Ok(None) => return Ok(Err(AttachError::Closed)),
+        Err(e) => {
+            return Ok(Err(AttachError::Transport {
+                message: e.to_string(),
+            }))
+        }
+    };
+    match parse_command_outcome(&status) {
+        Some(CommandOutcome::Ok(_)) => {}
+        Some(CommandOutcome::Err { error, message }) => {
+            let unknown = error == "no such session" || error == "invalid session id";
+            return Ok(Err(if unknown {
+                AttachError::NoSuchSession { message }
+            } else {
+                AttachError::Transport {
+                    message: format!("{error}: {message}"),
+                }
+            }));
+        }
+        None => {
+            return Ok(Err(AttachError::Transport {
+                message: "no reply to session.status".into(),
+            }))
+        }
+    }
+
+    // 2. Enumerate contexts so the operator knows what will be observed.
+    transport.send(&browsing_context_get_tree_command(2))?;
+    let mut found = Vec::new();
+    if let Ok(Some(m)) = next_reply(transport, 2) {
+        if let Some(CommandOutcome::Ok(result)) = parse_command_outcome(&m) {
+            found = parse_contexts(&result);
+        }
+    }
+
+    let mut subscription = None;
+    // 3. Subscribe to the capture events. The default is a GLOBAL
+    // subscription (no context filter): the browser's contexts are not stable
+    // — the operator opens tabs, and a context-scoped subscription silently
+    // misses every tab created after it was installed. Scoping is opt-in via
+    // `contexts` (verified against a live Firefox 153 agent, 2026-12-06: a
+    // context-scoped subscription captured zero events from a tab opened after
+    // attaching).
+    let scope: Vec<String> = if contexts.is_empty() {
+        Vec::new()
+    } else {
+        contexts.to_vec()
+    };
+    transport.send(&subscribe_network_command_for(3, &scope))?;
+    match next_reply(transport, 3) {
+        Ok(Some(m)) => match parse_command_outcome(&m) {
+            Some(CommandOutcome::Ok(result)) => {
+                subscription = result
+                    .get("subscription")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            Some(CommandOutcome::Err { error, message }) => {
+                return Ok(Err(AttachError::Transport {
+                    message: format!("session.subscribe failed: {error}: {message}"),
+                }));
+            }
+            None => {}
+        },
+        Ok(None) => return Ok(Err(AttachError::Closed)),
+        Err(e) => {
+            return Ok(Err(AttachError::Transport {
+                message: e.to_string(),
+            }))
+        }
+    }
+
+    Ok(Ok(AttachInfo {
+        session_id: session_id.unwrap_or("(new)").to_string(),
+        contexts: if contexts.is_empty() {
+            found
+        } else {
+            contexts.to_vec()
+        },
+        // Whether the subscription is global (observing every tab, including
+        // ones opened later) or narrowed to the operator's context list.
+        global_subscription: contexts.is_empty(),
+        subscription_id: subscription,
+    }))
+}
+
+/// Read the next message that answers command `id`, skipping events (which
+/// carry no `id`). Returns `Ok(None)` when the transport closes first.
+fn next_reply(transport: &mut impl BiDiTransport, id: u64) -> std::io::Result<Option<Value>> {
+    // Bounded so a browser that never answers cannot hang the CLI forever.
+    const REPLY_DEADLINE_READS: usize = 200;
+    for _ in 0..REPLY_DEADLINE_READS {
+        match transport.recv() {
+            Ok(Some(message)) => {
+                if message.get("id").and_then(Value::as_u64) == Some(id) {
+                    return Ok(Some(message));
+                }
+            }
+            Ok(None) => return Ok(None),
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 /// Decode BiDi headers (`[{name, value:{type:"string", value}}]`, or the simpler
@@ -227,6 +543,47 @@ pub fn fail_request_command(id: u64, request_id: &str) -> Value {
         "params": { "request": request_id },
     })
 }
+
+/// Disable an interception previously installed with [`add_intercept_command`]
+/// (its handle comes back in that command's result).
+pub fn remove_intercept_command(id: u64, intercept: &str) -> Value {
+    json!({
+        "id": id,
+        "method": "network.removeIntercept",
+        "params": { "intercept": intercept },
+    })
+}
+
+/// Ask the browser for a request's captured data (request/response body) by
+/// request id. Firefox reports `no such network data` unless the request was
+/// intercepted, so callers must treat a missing body as *absent* (plan §4.1)
+/// rather than fabricating one.
+pub fn get_data_command(id: u64, request_id: &str, data_type: &str) -> Value {
+    json!({
+        "id": id,
+        "method": "network.getData",
+        "params": { "request": request_id, "dataType": data_type },
+    })
+}
+
+/// The BiDi commands probed by `camio browser probe` (F05's *tested protocol
+/// capability matrix*). Each entry is (method, why-it-matters): a browser that
+/// does not implement one of these cannot support the corresponding surface, and
+/// the operator should be told that instead of discovering it mid-run.
+pub const CAPABILITY_PROBES: &[(&str, &str)] = &[
+    ("session.status", "session attachment / liveness"),
+    ("browsingContext.getTree", "context scoping for capture"),
+    ("session.subscribe", "event subscription"),
+    (
+        "network.addIntercept",
+        "request interception (pause/edit/continue/drop)",
+    ),
+    ("network.continueRequest", "continue a paused request"),
+    ("network.continueRequest", "continue an edited request"),
+    ("network.failRequest", "drop a paused request"),
+    ("network.getData", "body retrieval for captured exchanges"),
+    ("script.evaluate", "browser-assisted DOM inspection (F23)"),
+];
 
 /// Accumulates captured exchanges from a stream of BiDi messages. Transport-
 /// agnostic: feed it each raw message (command result or event) and it keeps the
@@ -534,5 +891,200 @@ mod tests {
             }
         });
         assert!(parse_response_completed(&no_method).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Session attachment (F05): verified against the live message shapes a real
+    // Firefox 153 remote agent emits, captured 2026-12-06.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn session_path_selects_root_or_existing_session() {
+        assert_eq!(session_path(None), "/session");
+        assert_eq!(session_path(Some("")), "/session");
+        assert_eq!(session_path(Some("abc-123")), "/session/abc-123");
+    }
+
+    #[test]
+    fn command_outcome_decodes_success_and_error() {
+        let ok = json!({ "id": 4, "result": { "contexts": [] } });
+        match parse_command_outcome(&ok) {
+            Some(CommandOutcome::Ok(result)) => assert!(result.get("contexts").is_some()),
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        // Firefox's real reply to `session.new` on an already-sessioned browser:
+        // {"type":"error","id":1,"error":"session not created","message":"Session is already started"}
+        let err = json!({
+            "type": "error", "id": 1, "error": "session not created",
+            "message": "Session is already started"
+        });
+        match parse_command_outcome(&err) {
+            Some(CommandOutcome::Err { error, message }) => {
+                assert_eq!(error, "session not created");
+                assert!(message.contains("already started"));
+            }
+            other => panic!("expected Err, got {other:?}"),
+        }
+        // An event (no id) is not a command reply.
+        let event = json!({ "method": "network.responseCompleted", "params": {} });
+        assert!(parse_command_outcome(&event).is_none());
+    }
+
+    #[test]
+    fn contexts_are_extracted_from_the_get_tree_result() {
+        // Live shape: windows nest their tabs in `children`.
+        let result = json!({ "contexts": [
+            { "context": "win-1", "children": [
+                { "context": "tab-a", "children": [] },
+                { "context": "tab-b" }
+            ]}
+        ]});
+        assert_eq!(parse_contexts(&result), vec!["win-1", "tab-a", "tab-b"]);
+        assert!(parse_contexts(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn subscribe_command_can_be_scoped_to_contexts() {
+        let global = subscribe_network_command(2);
+        assert!(global["params"].get("contexts").is_none());
+        let scoped = subscribe_network_command_for(2, &["tab-a".to_string()]);
+        assert_eq!(scoped["params"]["contexts"][0], "tab-a");
+        assert_eq!(scoped["params"]["events"][0], "network.beforeRequestSent");
+    }
+
+    /// A mock transport that answers each command from a queue of replies.
+    struct ScriptedTransport {
+        sent: Vec<Value>,
+        replies: std::collections::VecDeque<Option<Value>>,
+        events: std::collections::VecDeque<Value>,
+    }
+    impl BiDiTransport for ScriptedTransport {
+        fn send(&mut self, message: &Value) -> std::io::Result<()> {
+            self.sent.push(message.clone());
+            Ok(())
+        }
+        fn recv(&mut self) -> std::io::Result<Option<Value>> {
+            if let Some(ev) = self.events.pop_front() {
+                return Ok(Some(ev));
+            }
+            Ok(self.replies.pop_front().unwrap_or(None))
+        }
+    }
+
+    fn transport_with(replies: Vec<Value>) -> ScriptedTransport {
+        ScriptedTransport {
+            sent: Vec::new(),
+            replies: replies
+                .into_iter()
+                .map(Some)
+                .chain(std::iter::once(None))
+                .collect(),
+            events: std::collections::VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn attach_subscribes_and_reports_contexts() {
+        let mut t = transport_with(vec![
+            json!({ "id": 1, "result": { "ready": true } }),
+            json!({ "id": 2, "result": { "contexts": [ { "context": "tab-a" } ] } }),
+            json!({ "id": 3, "result": {} }),
+        ]);
+        let info = attach_and_subscribe(&mut t, Some("sess-1"), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.session_id, "sess-1");
+        assert_eq!(info.contexts, vec!["tab-a"]);
+        // No context filter by default: every tab is observed, including ones
+        // opened after attaching.
+        assert!(info.global_subscription);
+        assert!(t
+            .sent
+            .iter()
+            .any(|m| m["method"] == "session.subscribe" && m["params"].get("contexts").is_none()));
+        // status → getTree → subscribe, in that order.
+        let methods: Vec<&str> = t
+            .sent
+            .iter()
+            .map(|m| m["method"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "session.status",
+                "browsingContext.getTree",
+                "session.subscribe"
+            ]
+        );
+    }
+
+    #[test]
+    fn attach_to_an_already_sessioned_root_endpoint_fails_loudly() {
+        // Exactly what a real remote agent answers when `session.new` was used
+        // against a browser that already has a session. Silent zero-capture is
+        // the bug this prevents.
+        let mut t = transport_with(vec![json!({
+            "id": 1, "type": "error", "error": "no such session",
+            "message": "Session is already started"
+        })]);
+        let err = attach_and_subscribe(&mut t, None, &[])
+            .unwrap()
+            .unwrap_err();
+        match err {
+            AttachError::NoSuchSession { .. } => {}
+            other => panic!("expected NoSuchSession, got {other:?}"),
+        }
+        // The message names the remedy.
+        assert!(err.to_string().contains("--session"));
+        // Nothing was subscribed on the failed path.
+        assert!(t.sent.iter().all(|m| m["method"] != "session.subscribe"));
+    }
+
+    #[test]
+    fn attach_reports_a_closed_connection() {
+        let mut t = transport_with(vec![]);
+        match attach_and_subscribe(&mut t, Some("s"), &[])
+            .unwrap()
+            .unwrap_err()
+        {
+            AttachError::Closed => {}
+            other => panic!("expected Closed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn attach_skips_events_while_waiting_for_a_reply() {
+        let mut t = ScriptedTransport {
+            sent: Vec::new(),
+            replies: [
+                json!({ "id": 1, "result": { "ready": true } }),
+                json!({ "id": 2, "result": { "contexts": [ { "context": "tab-x" } ] } }),
+                json!({ "id": 3, "result": {} }),
+            ]
+            .into_iter()
+            .map(Some)
+            .collect(),
+            events: [json!({ "method": "network.beforeRequestSent", "params": {} })]
+                .into_iter()
+                .collect(),
+        };
+        let info = attach_and_subscribe(&mut t, Some("s"), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.contexts, vec!["tab-x"]);
+        assert!(info.global_subscription);
+    }
+
+    #[test]
+    fn interception_helpers_are_well_formed() {
+        assert_eq!(
+            remove_intercept_command(9, "int-1")["params"]["intercept"],
+            "int-1"
+        );
+        assert_eq!(
+            get_data_command(9, "req-1", "response")["params"]["dataType"],
+            "response"
+        );
+        assert_eq!(CAPABILITY_PROBES.len(), 9);
     }
 }

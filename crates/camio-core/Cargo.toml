@@ -18,3 +18,7 @@ regex.workspace = true
 chacha20poly1305.workspace = true
 pbkdf2.workspace = true
 getrandom.workspace = true
+# OS-level plugin isolation (F20): the pre-exec sandbox uses `prctl`,
+# `setrlimit`, `unshare` and raw pipe I/O. libc is already in the workspace
+# dependency graph (transitively), so this adds no new crate to the build.
+libc = "0.2"

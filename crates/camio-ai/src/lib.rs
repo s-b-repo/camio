@@ -28,7 +28,7 @@
 //! ## Layout
 //!
 //! * [`config`] — [`Provider`] and [`AiConfig`] (presets + environment
-//!   discovery).
+//!   discovery), including the local/base-URL and timeout affordances.
 //! * [`error`] — the typed [`AiError`] (`impl Display + std::error::Error`).
 //! * [`message`] — the chat [`Message`] and its role helpers.
 //! * [`client`] — [`AiClient`] plus the pure, network-free [`build_chat_body`]
@@ -40,6 +40,9 @@
 //!   [`payload_mutations_prompt`]/[`run_payload_mutations`] with
 //!   [`parse_mutation_list`], [`triage_prompt`]/[`run_triage`]), each routing
 //!   untrusted input through [`redact_untrusted`].
+//! * `wire_tests` (test-only) — the wire-level suite that drives this client
+//!   against a real loopback HTTP server (plan §F21). See its module docs for
+//!   what is verified against a mock and what is *not* claimed.
 
 pub mod assist;
 pub mod captcha_ocr;
@@ -63,6 +66,12 @@ pub use config::{AiConfig, Provider};
 pub use error::AiError;
 pub use message::Message;
 pub use prompt::{explain_exchange, nl_to_camioql, suggest_tests};
+
+/// Wire-level tests (plan §F21): a real `127.0.0.1:0` HTTP server inside the
+/// test, driven by the real client. Nothing here runs without an explicit
+/// `cargo test -p camio-ai`, and nothing reaches a non-loopback address.
+#[cfg(test)]
+mod wire_tests;
 
 /// Truncate `s` to at most `max` characters (UTF-8 safe), appending a short
 /// marker when any content was dropped.

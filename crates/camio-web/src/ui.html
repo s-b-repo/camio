@@ -18,9 +18,12 @@
   <a class="skip" href="#main">Skip to workspace</a>
   <header class="topbar">
     <button class="nav-toggle ghost small" id="nav-toggle" aria-expanded="false" aria-controls="rail">Menu</button>
-    <button class="brand" type="button" data-go="status" aria-label="Camio, a Cyber Sec tool — overview">
+    <!-- The accessible name is the wordmark itself: `aria-labelledby` names the
+       visible text, so a screen reader announces what is on screen instead of
+       a label that quietly contradicts it. -->
+    <button class="brand" type="button" data-go="status" aria-labelledby="brand-text">
       <span class="brand-mark" aria-hidden="true"><canvas id="globe-canvas" width="32" height="32"></canvas></span>
-      <span class="brand-text">CAMIO<i>CYBER_SEC_</i></span>
+      <span class="brand-text" id="brand-text">CAMIO<i>CYBER_SEC_</i></span>
     </button>
     <div class="crumb"><span>Workspace</span><span class="crumb-sep" aria-hidden="true">/</span><strong id="current-page">Overview</strong></div>
     <div class="top-actions">
@@ -37,10 +40,17 @@
   </header>
   <div class="shell">
     <aside class="rail" id="rail">
-      <button class="workspace-switch" data-go="settings" type="button" aria-label="Workspace settings">
-        <span class="workspace-icon" aria-hidden="true">C</span>
-        <span class="workspace-meta"><strong id="workspace-name">Local workspace</strong><small>Project settings</small></span>
-        <span class="arrow" aria-hidden="true">›</span>
+      <button class="workspace-switch" data-go="settings" type="button" aria-labelledby="workspace-meta">
+        <!-- Decorative glyphs are SVG, not text: a text glyph inside an
+             aria-hidden span is still *visible text*, which leaves the
+             button's accessible name disagreeing with what a sighted operator
+             reads. An icon carries no text to disagree about. -->
+        <span class="workspace-icon" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l5 2.7v6.6L8 14l-5-2.7V4.7z"/><path d="M3 4.7L8 7.5l5-2.8M8 7.5V14"/></svg></span>
+        <!-- The literal space between the two labels is load-bearing: it is
+             what makes the accessible name read as two words rather than one
+             run-together string. -->
+        <span class="workspace-meta" id="workspace-meta"><strong id="workspace-name">Local workspace</strong> <small id="workspace-switch-sub">Project settings</small></span>
+        <span class="arrow" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg></span>
       </button>
       <div class="rail-search">
         <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>

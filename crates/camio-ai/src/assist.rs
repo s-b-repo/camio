@@ -28,6 +28,15 @@
 //! scoped penetration testing / defensive security**, and asks for what to probe
 //! next and why — never instructions for unauthorized or illegal activity. This
 //! framing is mandatory and is asserted by the unit tests.
+//!
+//! ## Verification
+//!
+//! The prompt builders are pure, so "redacted before it reaches a prompt" is
+//! unit-tested here. That the *runner* keeps the promise end to end — that the
+//! redacted, bounded text is what actually crosses the wire, with the model name
+//! and the bearer header the client claims — is asserted in the test-only
+//! `wire_tests` module, which speaks real HTTP to a local mock endpoint
+//! (plan §F21).
 
 use crate::client::AiClient;
 use crate::error::AiError;
@@ -37,7 +46,12 @@ use crate::error::AiError;
 /// Mirrors the raw-dump bound used by [`crate::prompt`]: large enough for a
 /// realistic attack-surface or findings summary, small enough that a single
 /// hostile field cannot blow up the model context.
-const UNTRUSTED_MAX: usize = 8000;
+///
+/// Public because it is the bound the wire-level tests enforce *in transit*
+/// (the `wire_tests` module measures what the endpoint actually received against
+/// this number); a private constant would force the test to restate it, and a
+/// restated constant drifts.
+pub const UNTRUSTED_MAX: usize = 8000;
 
 /// Sanitize an untrusted string before it is embedded in a prompt.
 ///

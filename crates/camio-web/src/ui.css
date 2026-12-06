@@ -156,6 +156,10 @@ h1, h2, h3, p { margin-top: 0; }
 h1 { color: var(--strong); font: 700 23px/1.2 var(--display); letter-spacing: -.015em; margin-bottom: 6px; }
 h2 { color: var(--strong); font: 600 18px/1.25 var(--display); letter-spacing: -.01em; margin-bottom: 6px; }
 h3 { color: var(--strong); font: 600 14px/1.3 var(--body); margin-bottom: 8px; }
+/* A panel sub-heading that must sit *one level below* the page's h1: panels
+   render an h1 title, so their first inner heading has to be an h2 (skipping
+   h2→h3 fails a heading-order check). `.sub` keeps the old h3 appearance. */
+h2.sub { font: 600 14px/1.3 var(--body); letter-spacing: 0; text-transform: none; margin-bottom: 8px; }
 p { margin-bottom: 12px; }
 
 .ico {
@@ -367,7 +371,9 @@ nav { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
 }
 .group-toggle:hover { color: var(--muted); background: rgba(131, 188, 255, 0.04); }
 .group-toggle .group-meta { display: inline-flex; align-items: center; gap: 6px; }
-.group-count { font-size: 10px; opacity: .65; }
+/* WCAG-AA: the old `opacity:.65` blended this 10px count down to 4.26:1 on the
+   rail. A explicit token colour at full opacity measures 8.5:1. */
+.group-count { font-size: 10px; color: var(--faint); }
 .group-chevron { transition: transform .15s ease; width: 12px; height: 12px; }
 .nav-group.is-collapsed .group-chevron { transform: rotate(-90deg); }
 .nav-group.is-collapsed .nav-items { display: none; }
@@ -395,7 +401,11 @@ nav { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
 .nav-item[aria-current="page"] {
   color: var(--strong);
   font-weight: 500;
-  background: linear-gradient(90deg, rgba(31, 92, 181, 0.34), rgba(14, 25, 43, 0.65));
+  /* A solid colour, not a gradient: a gradient leaves an automated contrast
+     check unable to resolve the background (reported "incomplete"), and the
+     old fade ended at rgba(14,25,43,.65) — which over the rail is a colour we
+     can name exactly. The inset accent bar keeps the marker. */
+  background: #16305a;
   border-color: rgba(131, 188, 255, 0.25);
   box-shadow: inset 2.5px 0 0 var(--accent);
 }
@@ -508,7 +518,11 @@ html[data-density="compact"] textarea { min-height: 70px; }
   padding: 20px 24px;
   border: 1px solid var(--line-bright);
   border-radius: var(--radius);
-  background: linear-gradient(135deg, rgba(20, 100, 220, 0.09), rgba(8, 17, 31, 0.88) 62%);
+  /* Solid, not a gradient: text over a gradient cannot be contrast-checked
+     automatically (the check reports "background could not be determined"),
+     and this card is the one place every overview reads from. The lift comes
+     from the border + ring instead of a wash. */
+  background: #0d1a2e;
   box-shadow: 0 0 0 1px rgba(30, 128, 255, 0.14), var(--shadow-card);
 }
 .eyebrow {
@@ -1033,7 +1047,8 @@ dialog::backdrop { background: rgba(3, 7, 16, 0.75); backdrop-filter: blur(4px);
   padding: 11px 12px;
   border: 1px solid var(--line-bright);
   border-radius: 8px;
-  background: linear-gradient(135deg, rgba(20, 35, 58, 0.7), var(--input));
+  /* Solid colour: the text on these cards has to be contrast-measurable. */
+  background: #0e1b2f;
 }
 .workflow-steps li:not(:last-child)::after {
   content: "→";
@@ -1060,7 +1075,8 @@ dialog::backdrop { background: rgba(3, 7, 16, 0.75); backdrop-filter: blur(4px);
   margin-bottom: 14px;
   border: 1px solid var(--line-bright);
   border-radius: var(--radius);
-  background: linear-gradient(120deg, rgba(10, 20, 35, 0.9), rgba(16, 35, 62, 0.8));
+  /* Solid colour so the banner's text is contrast-measurable. */
+  background: #0e1b2f;
   box-shadow: var(--shadow-card);
 }
 .inventory-banner h1 { margin-bottom: 4px; }
@@ -1180,6 +1196,104 @@ dialog::backdrop { background: rgba(3, 7, 16, 0.75); backdrop-filter: blur(4px);
   white-space: nowrap;
 }
 .skip:focus { position: fixed; top: 10px; left: 10px; z-index: 30; background: var(--panel); padding: 8px 12px; border: 1px solid var(--accent); border-radius: 6px; }
+
+/* ---- F12: drag-and-drop workflow canvas ------------------------------------
+   A node canvas over one SVG edge layer. Nodes are real DOM (focusable,
+   labelled, deletable from the keyboard); the SVG is decorative — the
+   accessible representation of the graph is the connections table beside it.
+   The canvas keeps a plain base colour so contrast stays measurable. */
+.wf-palette { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 2px; }
+.wf-palette button { cursor: grab; }
+.wf-palette button:active { cursor: grabbing; }
+.wf-canvas {
+  position: relative;
+  overflow: auto;
+  height: 440px;
+  margin: 10px 0 6px;
+  border: 1px solid var(--line-bright);
+  border-radius: var(--radius-sm);
+  background-color: var(--input);
+  background-image:
+    linear-gradient(rgba(20, 100, 220, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(20, 100, 220, 0.05) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+.wf-canvas.is-dragover { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+.wf-edges { position: absolute; inset: 0; pointer-events: none; }
+.wf-edge { fill: none; stroke-width: 1.6; }
+.wf-edge.is-on { stroke: var(--accent); }
+.wf-edge.is-ref { stroke: var(--accent-2); }
+.wf-edge-dot { stroke: none; }
+.wf-node {
+  position: absolute;
+  width: 212px;
+  padding: 8px 10px 9px;
+  border: 1px solid var(--line-bright);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  color: var(--text);
+  text-align: left;
+  font: inherit;
+}
+.wf-node.is-selected { border-color: var(--accent); }
+.wf-node:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.wf-node.has-error { border-color: var(--bad); }
+.wf-node-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; cursor: grab; }
+.wf-node-id { font: 600 11px var(--mono); color: var(--accent-text); overflow-wrap: anywhere; }
+.wf-node-kind { font: 500 9.5px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
+.wf-node-meta { margin: 5px 0 0; font: 400 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.wf-node-err { margin: 5px 0 0; font: 500 11px/1.4 var(--body); color: var(--bad); }
+.wf-node-ports { display: flex; justify-content: space-between; margin-top: 7px; }
+.wf-port { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--line-bright); background: var(--input); }
+.wf-port.out { border-color: var(--accent); }
+.wf-port.in { border-color: var(--accent-2); }
+.wf-node-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 9px; }
+.wf-node-actions button { padding: 2px 7px; font-size: 11px; font-weight: 500; }
+.wf-legend { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; font-size: 12px; color: var(--muted); }
+.wf-legend .wf-port { display: inline-block; margin-right: 5px; vertical-align: middle; }
+.wf-legend b { color: var(--text); font-weight: 500; }
+
+/* ---- F18: collections ------------------------------------------------- */
+.collection-arm { border-color: var(--bad); color: var(--bad); }
+.collection-member-kind { font: 500 10.5px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--faint); }
+
+/* ---- F08: hex / binary editor -------------------------------------------
+   Two panes over one byte buffer: a hex pane (nibble editing) and an ASCII
+   pane (byte-view editing). Both are focusable textboxes with a shared cursor
+   and selection, so the widget is fully keyboard operable. */
+.hex-editor {
+  /* Two panes side by side: hex (offset + bytes) and ASCII. The row heights
+     match, so a line's hex and ASCII halves stay aligned across the split. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 17ch;
+  max-height: 46vh;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--input);
+  font: 12.5px/1.75 var(--mono);
+}
+.hex-pane {
+  overflow: auto;
+  padding: 8px 0;
+  min-width: 0;
+}
+.hex-ascii {
+  border-left: 1px solid var(--line);
+  background: rgba(131, 188, 255, 0.03);
+}
+.hex-row { display: flex; gap: 16px; padding: 0 12px; white-space: pre; }
+.hex-off { color: var(--faint); }
+.hex-cells { color: var(--text); }
+.hex-cell.is-cursor { background: var(--accent); color: var(--ink); border-radius: 2px; }
+.hex-cell.is-sel { background: rgba(131, 188, 255, 0.26); }
+.hex-ascii { color: var(--text); }
+.hex-ascii .is-sel { background: rgba(131, 188, 255, 0.26); }
+.hex-ascii .is-cursor { background: var(--accent); color: var(--ink); border-radius: 2px; }
+.hex-pane:focus-visible, .hex-ascii:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.hex-status { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 8px; font: 500 11.5px var(--mono); color: var(--muted); }
+.hex-status b { color: var(--text); font-weight: 600; }
+.hex-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 4px; }
 
 /* ---- Responsive Breakpoints ---- */
 @media (max-width: 1080px) {

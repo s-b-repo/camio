@@ -8,6 +8,7 @@ description = "Camio adapters for external security tools (Nuclei, httpx): bound
 
 [dependencies]
 camio-core.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

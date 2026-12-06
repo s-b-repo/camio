@@ -86,6 +86,266 @@ const ICONS = {
 };
 const iconSvg = name => '<svg class="ico" viewBox="0 0 16 16" aria-hidden="true">' + (ICONS[name] || ICONS.grid) + "</svg>";
 
+/* ---- Shared byte / hex helpers (F08) --------------------------------------
+   The server carries a request body as a JSON string, and `Body::from_text`
+   stores the UTF-8 bytes of that string. So the browser ↔ server contract is
+   "UTF-8 text", and a hex editor that edits raw bytes can only promise
+   byte-fidelity for bodies that are valid UTF-8. These helpers make that
+   boundary explicit instead of silently substituting U+FFFD. */
+const utf8Of = text => new TextEncoder().encode(text);
+const textOf = bytes => new TextDecoder().decode(bytes);
+const isUtf8 = bytes => {
+  try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); return true; }
+  catch (_) { return false; }
+};
+/// Hex string of a byte array ("de 0b ad..."), the form /api/convert speaks.
+const hexOf = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join(" ");
+/// Parse a hex string. Whitespace anywhere is ignored (the server's hex-decode
+/// accepts it too); an odd digit count or a non-hex character is an error
+/// rather than a silent truncation, because a truncated body is a different
+/// request.
+function bytesFromHex(text) {
+  const clean = String(text).replace(/[\s,:]/g, "");
+  if (!clean) return new Uint8Array(0);
+  if (!/^[0-9a-fA-F]+$/.test(clean)) throw new Error("hex input contains a character that is not a hex digit");
+  if (clean.length % 2) throw new Error("hex input has an odd number of digits — a byte is two digits");
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+const latin1Of = bytes => { let s = ""; for (const b of bytes) s += String.fromCharCode(b); return s; };
+const bytesOfLatin1 = text => { const out = new Uint8Array(text.length); for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i) & 0xff; return out; };
+/// One printable character for the ASCII pane; control bytes show as "." so a
+/// binary body never renders as terminal escape sequences.
+const asciiChar = byte => byte >= 0x20 && byte < 0x7f ? String.fromCharCode(byte) : ".";
+const debounce = (fn, ms) => { let timer = 0; return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); }; };
+/// A byte range, as [start, end) — the cursor/selection model the hex editor
+/// and the copy buttons share.
+const selectionRange = state => state.anchor === null || state.anchor === state.cursor
+  ? null
+  : [Math.min(state.anchor, state.cursor), Math.max(state.anchor, state.cursor)];
+
+/* ---- F08: the two-pane hex / binary editor --------------------------------
+   One byte buffer, three columns (offset · hex · ASCII) split into two
+   focusable textboxes that share the cursor and selection. Both panes are
+   reachable with Tab; every editing key has a button equivalent, so nothing
+   here is mouse-only. Heavy bodies are truncated in the *view* (with a visible
+   notice) rather than silently dropped from the buffer. */
+const HEX_RENDER_CAP = 64 * 1024;
+function hexEditor(host, options = {}) {
+  const limit = options.limit ?? HEX_RENDER_CAP;
+  const state = { bytes: options.bytes ? options.bytes.slice() : new Uint8Array(0), cursor: 0, nibble: 0, anchor: null, insert: false };
+  const label = options.label || "message";
+  const root = document.createElement("div");
+  root.className = "hex-editor";
+  root.setAttribute("role", "group");
+  root.setAttribute("aria-label", label + " hex editor");
+  const hexPane = document.createElement("div");
+  hexPane.className = "hex-pane";
+  hexPane.tabIndex = 0;
+  hexPane.setAttribute("role", "textbox");
+  hexPane.setAttribute("aria-label", label + " — hex bytes");
+  const asciiPane = document.createElement("div");
+  asciiPane.className = "hex-pane hex-ascii";
+  asciiPane.tabIndex = 0;
+  asciiPane.setAttribute("role", "textbox");
+  asciiPane.setAttribute("aria-label", label + " — ASCII byte view");
+  const helpId = "hex-help-" + Math.random().toString(36).slice(2, 8);
+  for (const pane of [hexPane, asciiPane]) pane.setAttribute("aria-describedby", helpId);
+  root.append(hexPane, asciiPane);
+  host.replaceChildren(root);
+  let statusEl = null, onChange = options.onChange;
+  let lastStatus = "";
+
+  function cellClass(index, kind) {
+    const range = selectionRange(state);
+    const classes = [kind === "hex" ? "hex-cell" : "hex-char"];
+    if (range && index >= range[0] && index < range[1]) classes.push("is-sel");
+    if (index === state.cursor) classes.push("is-cursor");
+    return classes.join(" ");
+  }
+  function render() {
+    const total = state.bytes.length;
+    const shown = Math.min(total, limit);
+    let hex = "", ascii = "";
+    for (let row = 0; row < shown; row += 16) {
+      const end = Math.min(row + 16, shown);
+      let cells = "", chars = "";
+      for (let i = row; i < end; i++) {
+        const byte = state.bytes[i];
+        cells += '<span class="' + cellClass(i, "hex") + '">' + byte.toString(16).padStart(2, "0") + "</span>"
+          + (i + 1 < end && (i - row) % 8 === 7 ? " " : " ");
+        chars += '<span class="' + cellClass(i, "ascii") + '">' + esc(asciiChar(byte)) + "</span>";
+      }
+      hex += '<div class="hex-row"><span class="hex-off">' + row.toString(16).padStart(8, "0") + "</span>"
+        + '<span class="hex-cells">' + cells + "</span></div>";
+      ascii += '<div class="hex-row"><span class="hex-ascii-cells">' + chars + "</span></div>";
+    }
+    if (total > shown) {
+      const note = "… " + (total - shown).toLocaleString() + " further byte(s) not rendered (this view is capped at "
+        + limit.toLocaleString() + "); copy/export still covers the whole buffer";
+      hex += '<div class="hex-row"><span class="hex-off">…</span><span class="hex-cells">' + esc(note) + "</span></div>";
+    }
+    hexPane.innerHTML = hex || '<div class="hex-row"><span class="hex-off">00000000</span><span class="hex-cells">(empty)</span></div>';
+    asciiPane.innerHTML = ascii || '<div class="hex-row"><span class="hex-ascii-cells">(empty)</span></div>';
+    publishStatus();
+    if (onChange) onChange(state.bytes);
+  }
+  function publishStatus() {
+    if (!statusEl) return;
+    const range = selectionRange(state);
+    const byte = state.bytes[state.cursor];
+    const text = state.bytes.length.toLocaleString() + " byte(s) · offset 0x" + state.cursor.toString(16).padStart(4, "0")
+      + (byte === undefined ? " · past the end" : " · byte 0x" + byte.toString(16).padStart(2, "0") + " (" + asciiChar(byte) + ")")
+      + (range ? " · " + (range[1] - range[0]).toLocaleString() + " byte(s) selected" : "")
+      + (state.insert ? " · insert" : " · overwrite");
+    if (text !== lastStatus) { lastStatus = text; statusEl.textContent = text; }
+  }
+  function clamp() {
+    state.cursor = Math.max(0, Math.min(state.cursor, state.bytes.length));
+    state.nibble = state.cursor >= state.bytes.length ? 0 : state.nibble;
+    if (state.anchor !== null) state.anchor = Math.max(0, Math.min(state.anchor, state.bytes.length));
+  }
+  function moveCursor(to, extend) {
+    clamp();
+    if (extend) { if (state.anchor === null) state.anchor = state.cursor; }
+    else state.anchor = null;
+    state.cursor = Math.max(0, Math.min(to, state.bytes.length));
+    render();
+  }
+  /// Move by `bytes` whole bytes, or (hex pane, no Ctrl) by nibbles inside the
+  /// current byte — the classic hex-editor cursor granularity.
+  function step(deltaBytes, event) {
+    const byNibble = event.currentPane === "hex" && !event.ctrlKey && !event.metaKey;
+    if (byNibble && deltaBytes !== 0) {
+      if (deltaBytes > 0 && state.nibble === 0 && state.cursor < state.bytes.length) { state.nibble = 1; }
+      else if (deltaBytes < 0 && state.nibble === 1) { state.nibble = 0; }
+      else { state.cursor += deltaBytes; state.nibble = deltaBytes > 0 ? 0 : 1; }
+      clamp();
+      render();
+      return;
+    }
+    moveCursor(state.cursor + deltaBytes, event.shiftKey);
+  }
+  function deleteSelection() {
+    const range = selectionRange(state);
+    if (!range) return false;
+    state.bytes = new Uint8Array([...state.bytes.slice(0, range[0]), ...state.bytes.slice(range[1])]);
+    state.cursor = range[0];
+    state.anchor = null;
+    render();
+    return true;
+  }
+  function onKey(event, pane) {
+    event.currentPane = pane;
+    const key = event.key;
+    if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === "c") {
+      event.preventDefault();
+      copySelection(pane);
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === "a") {
+      event.preventDefault();
+      state.anchor = 0;
+      state.cursor = state.bytes.length;
+      render();
+      return;
+    }
+    if (key === "Tab") return; // let Tab walk to the other pane / toolbar
+    if (key === "Escape") { state.anchor = null; render(); return; }
+    if (key === "Insert") { event.preventDefault(); state.insert = !state.insert; render(); return; }
+    if (key === "ArrowLeft") { event.preventDefault(); step(-1, event); return; }
+    if (key === "ArrowRight") { event.preventDefault(); step(1, event); return; }
+    if (key === "ArrowUp") { event.preventDefault(); moveCursor(state.cursor - 16, event.shiftKey); return; }
+    if (key === "ArrowDown") { event.preventDefault(); moveCursor(state.cursor + 16, event.shiftKey); return; }
+    if (key === "Home") { event.preventDefault(); moveCursor(state.cursor - (state.cursor % 16), event.shiftKey); return; }
+    if (key === "End") { event.preventDefault(); moveCursor(state.cursor - (state.cursor % 16) + 15, event.shiftKey); return; }
+    if (key === "PageUp") { event.preventDefault(); moveCursor(Math.max(0, state.cursor - 256), event.shiftKey); return; }
+    if (key === "PageDown") { event.preventDefault(); moveCursor(Math.min(state.bytes.length, state.cursor + 256), event.shiftKey); return; }
+    if (key === "Backspace" || key === "Delete") {
+      event.preventDefault();
+      if (deleteSelection()) return;
+      if (!state.bytes.length) return;
+      if (key === "Backspace") {
+        if (state.cursor === 0) return;
+        state.bytes = new Uint8Array([...state.bytes.slice(0, state.cursor - 1), ...state.bytes.slice(state.cursor)]);
+        state.cursor -= 1;
+      } else {
+        if (state.cursor >= state.bytes.length) return;
+        state.bytes = new Uint8Array([...state.bytes.slice(0, state.cursor), ...state.bytes.slice(state.cursor + 1)]);
+      }
+      state.nibble = 0;
+      render();
+      return;
+    }
+    if (pane === "hex" && /^[0-9a-fA-F]$/.test(key) && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      const value = parseInt(key, 16);
+      if (state.cursor >= state.bytes.length) {
+        // Typing past the last byte appends one — a hex editor that refused to
+        // grow could never build a body from scratch.
+        state.bytes = new Uint8Array([...state.bytes, state.nibble === 0 ? value << 4 : value]);
+      } else {
+        const next = state.bytes.slice();
+        next[state.cursor] = state.nibble === 0 ? (next[state.cursor] & 0x0f) | (value << 4) : (next[state.cursor] & 0xf0) | value;
+        state.bytes = next;
+      }
+      if (state.nibble === 0 && state.cursor < state.bytes.length) state.nibble = 1;
+      else { state.nibble = 0; state.cursor = Math.min(state.cursor + 1, state.bytes.length); }
+      state.anchor = null;
+      render();
+      return;
+    }
+    if (pane === "ascii" && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      // A typed character becomes its UTF-8 bytes — the same bytes the send
+      // path would produce for that text.
+      const encoded = utf8Of(key);
+      deleteSelection();
+      const at = state.cursor;
+      const head = state.bytes.slice(0, at);
+      const tail = state.bytes.slice(state.insert ? at : Math.min(at + encoded.length, state.bytes.length));
+      state.bytes = new Uint8Array([...head, ...encoded, ...tail]);
+      state.cursor = at + encoded.length;
+      state.nibble = 0;
+      render();
+      return;
+    }
+  }
+  function copySelection(pane) {
+    const range = selectionRange(state) || [state.cursor, state.cursor + 1];
+    const slice = state.bytes.slice(range[0], Math.min(range[1], state.bytes.length));
+    if (!slice.length) { announce("Nothing selected to copy"); return; }
+    const text = pane === "hex" ? hexOf(slice) : latin1Of(slice);
+    copyText(text, null);
+  }
+  hexPane.addEventListener("keydown", event => onKey(event, "hex"));
+  asciiPane.addEventListener("keydown", event => onKey(event, "ascii"));
+  // The two panes share one scroll position: rows are line-aligned, so moving
+  // one must move the other or the hex/ASCII pairings drift apart.
+  let syncing = false;
+  for (const [source, other] of [[hexPane, asciiPane], [asciiPane, hexPane]]) {
+    source.addEventListener("scroll", () => {
+      if (syncing) return;
+      syncing = true;
+      other.scrollTop = source.scrollTop;
+      syncing = false;
+    });
+  }
+
+  render();
+  return {
+    el: root,
+    get bytes() { return state.bytes; },
+    set(bytes) { state.bytes = bytes.slice(); state.cursor = 0; state.anchor = null; render(); },
+    status(el) { statusEl = el; publishStatus(); },
+    focus(pane = "hex") { (pane === "ascii" ? asciiPane : hexPane).focus(); },
+    pane: () => (document.activeElement === asciiPane ? "ascii" : "hex"),
+    copySelection,
+    destroy() { host.replaceChildren(); }
+  };
+}
+
 const NAV = [
   ["Workspace", [
     ["status", "Overview", "grid"],
@@ -130,6 +390,7 @@ const NAV = [
   ]],
   ["Utilities", [
     ["convert", "Convert", "sync"],
+    ["hexeditor", "Hex editor", "hash"],
     ["comparer", "Comparer", "scale"],
     ["jwt", "JWT decode", "code"],
     ["sequencer", "Sequencer", "wave"],
@@ -260,7 +521,10 @@ function findingTable(rows) {
       + "</span></td><td>" + esc(titleCase(row.confidence)) + '</td><td class="mono">' + esc(row.rule || "—")
       + "</td><td><details><summary>" + esc(row.title) + "</summary>"
       + '<p>' + esc(row.detail) + "</p>" + evidenceButtons(row.evidence)
+      + '<div class="evidence-list">'
+      + (row.id ? button("Retest #" + row.id, 'data-retest-finding="' + esc(row.id) + '" aria-label="Retest finding #' + esc(row.id) + '"', "go small") : "")
       + (row.state ? button("Triage finding #" + row.id, 'data-finding="' + esc(row.id) + '"', "ghost small") : "")
+      + "</div>"
       + "</details></td><td>" + (row.state ? badge(row.state) : row.id ? "Saved" : "Preview")
       + "</td></tr>").join("") + "</tbody></table></div>";
 }
@@ -283,10 +547,17 @@ S.replay = {
     + '<div class="tab-bar" id="replay-tabs"></div>'
     + '<div class="split-pane">'
     + '<div class="pane-box">'
-    + '<h3><span>Request</span><span class="inline"><button class="ghost small" data-action="replay.toActive">→ Active Scan</button><button class="ghost small" data-action="replay.toFuzz">→ Fuzz</button><button class="ghost small" data-action="replay.toCopilot">→ Copilot</button></span></h3>'
+    + '<h2 class="sub"><span>Request</span><span class="inline"><button class="ghost small" data-action="replay.toActive">→ Active Scan</button><button class="ghost small" data-action="replay.toFuzz">→ Fuzz</button><button class="ghost small" data-action="replay.toCopilot">→ Copilot</button></span></h2>'
     + '<div class="url-bar"><input id="r_m" class="url-method" value="GET" aria-label="HTTP Method"><input id="r_url" class="url-input" placeholder="https://example.org/" aria-label="Request URL"><button class="go" data-action="replay.run">Send</button></div>'
     + '<label for="r_h">Headers (Name: Value)</label><textarea id="r_h" rows="6" class="mono" spellcheck="false" placeholder="Accept: application/json"></textarea>'
-    + '<label for="r_b">Body</label><textarea id="r_b" rows="8" class="mono" spellcheck="false"></textarea>'
+    + '<label id="r_b_label" for="r_b">Body</label>'
+    + '<div class="segmented" role="group" aria-label="Body editor mode">'
+    + '<button type="button" data-replay-body-mode="text" aria-pressed="true">Text</button>'
+    + '<button type="button" data-replay-body-mode="hex" aria-pressed="false">Hex</button></div>'
+    + '<textarea id="r_b" rows="8" class="mono" spellcheck="false"></textarea>'
+    + '<div id="replay-hex-host" hidden></div>'
+    + '<div id="replay-hex-warning"></div>'
+    + '<p class="hint" id="replay-hex-note" hidden>The hex editor edits the exact bytes of this body. A request body travels as text, so bytes that are not valid UTF-8 are re-encoded through the replacement character on send — switch back to Text to see precisely what will be sent.</p>'
     + '<div class="chk-stack">'
     + '<label class="chk"><input type="checkbox" id="r_follow"> Follow redirects (each hop re-checked against scope)</label>'
     + '<div class="narrow"><label for="r_maxred">Max hops</label><input id="r_maxred" type="number" value="5" min="1" max="20"></div>'
@@ -298,18 +569,31 @@ S.replay = {
     + '<div class="toolbar"><button class="ghost small" data-action="replay.newTab">+ New tab</button></div>'
     + '</div>'
     + '<div class="pane-box">'
-    + '<h3><span>Response</span><span id="replay-resp-actions"></span></h3>'
+    + '<h2 class="sub"><span>Response</span><span id="replay-resp-actions"></span></h2>'
     + '<div id="o_replay"><p class="hint">Send a request to inspect its status, headers, timing, and body side-by-side.</p></div>'
     + '</div></div>',
-  tabs: [{ title: "Tab 1", method: "GET", url: "", headers: "", body: "", follow: false, html: '<p class="hint">Send a request to inspect its status, headers, timing, and body side-by-side.</p>', rawBody: "" }],
+  tabs: [{ title: "Tab 1", method: "GET", url: "", headers: "", body: "", follow: false, html: '<p class="hint">Send a request to inspect its status, headers, timing, and body side-by-side.</p>', rawBody: "", bodyMode: "text", bodyHex: null }],
   active: 0,
+  hexEditor: null,
   _saveActive() {
     const t = this.tabs[this.active];
     if (!t || !$("r_m")) return;
     t.method = v("r_m");
     t.url = v("r_url");
     t.headers = v("r_h");
-    t.body = v("r_b");
+    // In hex mode the widget holds the bytes: keep the tab's text field in step
+    // so the send path (and a switch back to Text) uses exactly those bytes.
+    if (t.bodyMode === "hex" && this.hexEditor) {
+      t.bodyHex = this.hexEditor.bytes.slice();
+      t.body = textOf(t.bodyHex);
+      if (!isUtf8(t.bodyHex)) {
+        out("replay-hex-warning", '<p class="notice-inline" role="alert">These bytes are not valid UTF-8, and the body is sent as text — the U+FFFD replacement characters will be sent instead of the bytes you typed.</p>');
+      } else out("replay-hex-warning", "");
+    } else {
+      t.body = v("r_b");
+      t.bodyHex = null;
+      out("replay-hex-warning", "");
+    }
     t.follow = ck("r_follow");
     if ($("o_replay")) t.html = $("o_replay").innerHTML;
   },
@@ -321,9 +605,72 @@ S.replay = {
     $("r_h").value = t.headers || "";
     $("r_b").value = t.body || "";
     $("r_follow").checked = Boolean(t.follow);
+    this.setBodyMode(t.bodyMode || "text", { silent: true });
     out("o_replay", t.html || '<p class="hint">Send a request to inspect its response side-by-side.</p>');
     out("replay-resp-actions", t.rawBody ? button("Copy body", 'data-copy-replay="body"', "ghost small") : "");
     this._renderTabs();
+  },
+  /// Switch the request body between the text field and the hex widget. Both
+  /// are views of the same bytes; the conversion is UTF-8 in both directions,
+  /// and the one case where that is lossy (binary bytes in a text body) is
+  /// reported rather than papered over.
+  setBodyMode(mode, options = {}) {
+    const t = this.tabs[this.active];
+    if (!t || !$("r_b")) return; // the Repeater section is not rendered yet
+    if (mode === "hex") {
+      $("r_b").hidden = true;
+      const host = $("replay-hex-host");
+      if (host) host.hidden = false;
+      const note = $("replay-hex-note");
+      if (note) note.hidden = false;
+      if (!this.hexEditor) {
+        this.hexEditor = hexEditor($("replay-hex-host"), { bytes: t.bodyHex || utf8Of(t.body || ""), label: "request body" });
+      } else this.hexEditor.set(t.bodyHex || utf8Of(t.body || ""));
+      t.bodyMode = "hex";
+      t.bodyHex = this.hexEditor.bytes.slice();
+    } else {
+      if (this.hexEditor) {
+        const bytes = this.hexEditor.bytes;
+        t.bodyHex = bytes.slice();
+        $("r_b").value = textOf(bytes);
+        if (!isUtf8(bytes)) {
+          out("replay-hex-warning", '<p class="notice-inline" role="alert">These bytes are not valid UTF-8: the text field shows the replacement character, and that is what will be sent. Switch back to Hex to edit the raw bytes.</p>');
+        } else out("replay-hex-warning", "");
+      }
+      $("r_b").hidden = false;
+      const host = $("replay-hex-host");
+      if (host) host.hidden = true;
+      const note = $("replay-hex-note");
+      if (note) note.hidden = true;
+      t.bodyMode = "text";
+    }
+    for (const el of document.querySelectorAll("[data-replay-body-mode]")) {
+      el.setAttribute("aria-pressed", String(el.dataset.replayBodyMode === t.bodyMode));
+    }
+    if (!options.silent) {
+      announce(t.bodyMode === "hex" ? "Body editor: hex" : "Body editor: text");
+      if (t.bodyMode === "hex" && this.hexEditor) this.hexEditor.focus("hex");
+      else $("r_b").focus();
+    }
+  },
+  /// Open (or focus) a tab with a binary body, in hex mode — the hand-off from
+  /// the standalone hex editor.
+  openHex(bytes) {
+    const existing = this.tabs.findIndex(tab => tab.title === "Binary body");
+    if (existing >= 0) {
+      this.switchTab(existing);
+      this.tabs[existing].bodyHex = bytes.slice();
+      this.tabs[existing].body = textOf(bytes);
+    } else {
+      this._saveActive();
+      this.tabs.push({ title: "Binary body", method: "POST", url: v("r_url") || "https://x.test/", headers: v("r_h"), body: textOf(bytes), follow: false, html: '<p class="hint">Ready.</p>', rawBody: "", bodyMode: "hex", bodyHex: bytes.slice() });
+      this.active = this.tabs.length - 1;
+      this._loadActive();
+    }
+    this.setBodyMode("hex", { silent: true });
+    if (this.hexEditor) this.hexEditor.set(bytes);
+    if (this.hexEditor) this.hexEditor.focus("hex");
+    announce("Opened a binary body in the Repeater (" + bytes.length + " bytes)");
   },
   _renderTabs() {
     if (!$("replay-tabs")) return;
@@ -382,7 +729,10 @@ S.replay = {
   },
   async run(){ try{
     this._saveActive();
-    const j=await api("/api/send",{url:v("r_url"),method:v("r_m"),headers:v("r_h"),body:v("r_b"),confirm:ck("r_c"),follow_redirects:ck("r_follow"),max_redirects:Math.min(20,Math.max(1,Number(v("r_maxred"))||5)),rewrites:v("r_rewrites").trim()||undefined});
+    // Read the body from the tab, not the textarea: in hex mode the widget
+    // holds the bytes and the textarea is only a rendered copy of them.
+    const t = this.tabs[this.active];
+    const j=await api("/api/send",{url:v("r_url"),method:v("r_m"),headers:v("r_h"),body:t.body,confirm:ck("r_c"),follow_redirects:ck("r_follow"),max_redirects:Math.min(20,Math.max(1,Number(v("r_maxred"))||5)),rewrites:v("r_rewrites").trim()||undefined});
     if(j.status==="confirmation_required"){ out("o_replay",'<div class="err">'+esc(j.reason)+'</div><pre class="out">'+esc(JSON.stringify(j.preview,null,2))+'</pre>'); this._saveActive(); return; }
     this.tabs[this.active].rawBody = j.response_body || "";
     out("replay-resp-actions", button("Copy body", 'data-copy-replay="body"', "ghost small"));
@@ -415,44 +765,546 @@ S.discover = {
     out("o_discover",h+'</tbody></table></div>'); }catch(e){err("o_discover",e);} }
 };
 
+/* ---- F12: the drag-and-drop workflow canvas --------------------------------
+   The typed JSON document stays the single source of truth (it is what the
+   server validates and what `camio workflow` executes), and the canvas is a
+   live *view* of it: every drag, drop, move and delete rewrites the document,
+   and every keystroke in the JSON re-renders the canvas. Node positions are a
+   local layout concern, so they live in localStorage and never enter the
+   document — a workflow file must stay portable.
+
+   The canvas is deliberately not the only way to drive this surface: the
+   palette buttons add steps, the connections table adds edges, and each node
+   carries Move / Edit / Delete buttons, so a keyboard-only operator can build
+   the same graph. Arrow keys move focus between nodes (roving tabindex) and
+   Ctrl+arrows reposition the focused node. */
+const WF_NODE_W = 212;
+const WF_NODE_H = 120;
+const WF_STEP = 16;
+/// The palette: one template per workflow action. `make` receives the id the
+/// builder minted and the document it is being added to, so a new step's
+/// default reference points at a step that actually exists.
+const WF_TEMPLATES = {
+  request: {
+    label: "request",
+    hint: "Send an HTTP request (scope-gated at execution time).",
+    make: (id, doc) => ({ id, action: "request", url: "https://x.test/", method: "GET" })
+  },
+  passive_scan: {
+    label: "passive_scan",
+    hint: "Run the passive checks over an earlier request step's response.",
+    make: (id, doc) => ({ id, action: "passive_scan", on: wfFirstRequestId(doc) || "seed" })
+  },
+  active_scan: {
+    label: "active_scan",
+    hint: "Run the active checks against a URL.",
+    make: (id, doc) => ({ id, action: "active_scan", url: "https://x.test/" })
+  },
+  transform: {
+    label: "transform",
+    hint: "Apply a convert transform (base64, hex, url…) to a literal or $step.field.",
+    make: (id, doc) => ({ id, action: "transform", input: "$" + (wfFirstRequestId(doc) || "seed") + ".status", op: "base64-encode" })
+  }
+};
+/// Which steps a new step may connect *from*: passive_scan consumes a request
+/// step; transform consumes any earlier step's output field.
+const WF_IN_FIELDS = { request: ["status", "body", "url"], transform: ["value"] };
+function wfFirstRequestId(doc) {
+  const step = (doc && doc.steps || []).find(s => s.action === "request");
+  return step ? step.id : "";
+}
+/// The edges a document *implies*: `passive_scan.on` names a step, and a
+/// `transform.input` starting with `$id.` references one. Dangling references
+/// are validation errors, so they are listed rather than drawn.
+function wfEdges(doc) {
+  const steps = (doc && doc.steps) || [];
+  const edges = [];
+  for (const step of steps) {
+    if (step.action === "passive_scan" && typeof step.on === "string" && step.on) {
+      edges.push({ from: step.on.trim(), to: step.id, kind: "on" });
+    } else if (step.action === "transform" && typeof step.input === "string") {
+      const match = /^\$([^.]+)\./.exec(step.input.trim());
+      if (match) edges.push({ from: match[1], to: step.id, kind: "ref" });
+    }
+  }
+  return edges.filter(edge => steps.some(s => s.id === edge.from) && steps.some(s => s.id === edge.to));
+}
+function wfStepSummary(step) {
+  if (!step) return "";
+  switch (step.action) {
+    case "request": return (step.method || "GET") + " " + (step.url || "");
+    case "passive_scan": return "on " + (step.on || "?");
+    case "active_scan": return step.url || "";
+    case "transform": return (step.input || "") + " → " + (step.op || "");
+    default: return "";
+  }
+}
+function wfStepPorts(step) {
+  const input = step.action === "passive_scan" || step.action === "transform";
+  const output = step.action === "request" || step.action === "transform";
+  return { input, output };
+}
+
 S.wfbuilder = {
-  html: pageHead("Workflow builder", "Compose a typed <b>F12</b> workflow from request / passive_scan / active_scan / transform steps. Reference earlier steps with <code>$id.field</code>.")
-    + '<div class="card"><div class="toolbar">'
-    + '<button class="ghost small" data-action="wfbuilder.addRequest">+ request</button>'
-    + '<button class="ghost small" data-action="wfbuilder.addPassive">+ passive_scan</button>'
-    + '<button class="ghost small" data-action="wfbuilder.addActive">+ active_scan</button>'
-    + '<button class="ghost small" data-action="wfbuilder.addTransform">+ transform</button>'
-    + '<span class="spacer"></span>'
-    + '<button class="ghost small" data-action="wfbuilder.starter">Load starter</button>'
-    + '</div>'
-    + '<label for="wf_doc">Workflow document (JSON)</label>'
+  html: pageHead("Workflow builder", "Compose a typed <b>F12</b> workflow from request / passive_scan / active_scan / transform steps, then validate it against the same server-side validator the CLI runs. The JSON document below is the source of truth — the canvas is a live view of it, and every canvas edit rewrites the JSON.")
+    + '<div class="card"><h2 class="sub">Step palette</h2>'
+    + '<div class="wf-palette" role="group" aria-label="Step templates — drag onto the canvas, or activate to add">'
+    + Object.keys(WF_TEMPLATES).map(kind =>
+        '<button type="button" class="ghost small" draggable="true" data-wf-palette="' + kind + '" '
+        + 'title="' + esc(WF_TEMPLATES[kind].hint) + '">+ ' + WF_TEMPLATES[kind].label + "</button>").join("")
+    + '<button type="button" class="ghost small" data-action="wfbuilder.starter">Load starter</button>'
+    + "</div>"
+    + '<p class="hint">Drag a template onto the canvas (or activate it to append the step at the next free position). Everything drag-and-drop can do here can also be done from the keyboard: the palette buttons add steps, the connections table adds edges, and each node carries <b>Move</b>, <b>Edit in JSON</b> and <b>Delete</b> buttons.</p>'
+    + '<div class="wf-canvas" id="wf-canvas" role="list" aria-label="Workflow steps" aria-describedby="wf-canvas-help">'
+    + '<div class="wf-node wf-node-empty" role="listitem" tabindex="-1" aria-label="No steps yet">'
+    + '<p class="wf-node-meta">No steps yet — drag a template from the palette, or press <b>Load starter</b>.</p></div></div>'
+    + '<p class="wf-legend" id="wf-canvas-help" aria-live="polite">'
+    + '<span><span class="wf-port in" aria-hidden="true"></span>input port</span>'
+    + '<span><span class="wf-port out" aria-hidden="true"></span>output port</span>'
+    + '<span><svg class="ico" viewBox="0 0 24 8" aria-hidden="true" width="24" height="8"><path class="wf-edge is-on" d="M0 4h18"/><circle class="wf-edge-dot" cx="22" cy="4" r="2" fill="var(--accent)"/></svg>on reference</span>'
+    + '<span><svg class="ico" viewBox="0 0 24 8" aria-hidden="true" width="24" height="8"><path class="wf-edge is-ref" d="M0 4h18"/><circle class="wf-edge-dot" cx="22" cy="4" r="2" fill="var(--accent-2)"/></svg>$step.field reference</span>'
+    + "</p>"
+    + '<p class="hint">Keyboard: <kbd>Tab</kbd> reaches the first node, <kbd>Up</kbd>/<kbd>Down</kbd> move between nodes, <kbd>Ctrl</kbd>+<kbd>Up</kbd>/<kbd>Down</kbd>/<kbd>Left</kbd>/<kbd>Right</kbd> reposition, <kbd>Enter</kbd> opens the step in the JSON, <kbd>Delete</kbd> removes it.</p>'
+    + '<div id="wf-canvas-status" class="statusline" role="status" aria-live="polite"></div>'
+    + "</div>"
+    + '<div class="card"><h2 class="sub">Connections</h2>'
+    + '<p class="hint">The typed document has no edge list — a connection <em>is</em> a reference. <code>passive_scan</code> takes <code>on</code> as a bare step id (no <code>$</code>, no field); <code>transform</code> takes <code>input</code> as <code>$step_id.field</code> (a request step exposes <code>status</code>/<code>body</code>/<code>url</code>, a transform step exposes <code>value</code>).</p>'
+    + '<div id="wf-edges"></div>'
+    + '<div class="row"><div><label for="wf_edge_from">From step</label><select id="wf_edge_from"></select></div>'
+    + '<div><label for="wf_edge_to">To step</label><select id="wf_edge_to"></select></div>'
+    + '<div class="narrow"><label for="wf_edge_field">Field</label><select id="wf_edge_field"></select></div>'
+    + '<div class="btn-row-end"><button class="go" data-action="wfbuilder.addEdge">Add connection</button></div></div>'
+    + "</div>"
+    + '<div class="card">'
+    + '<label for="wf_doc">Workflow document (JSON) — the live mirror</label>'
     + '<textarea id="wf_doc" rows="16" class="mono" spellcheck="false" placeholder=\'{ "name": "my-workflow", "steps": [] }\'></textarea>'
-    + '<div class="toolbar"><button class="go" data-action="wfbuilder.validate">Validate workflow</button></div></div><div class="out" id="o_wfbuilder"></div>',
+    + '<div class="toolbar"><button class="go" data-action="wfbuilder.validate">Validate workflow</button>'
+    + '<button class="ghost" data-action="wfbuilder.starter">Load starter</button></div></div>'
+    + '<div class="out" id="o_wfbuilder" role="status" aria-live="polite"></div>',
+  doc: null,
+  layout: {},
+  errors: [],
+  selected: null,
+  activeNode: null,
+  _loadLayout() {
+    try { this.layout = JSON.parse(localStorage.getItem("camio-wf-layout") || "{}") || {}; }
+    catch (_) { this.layout = {}; }
+  },
+  _saveLayout() {
+    try { localStorage.setItem("camio-wf-layout", JSON.stringify(this.layout)); } catch (_) {}
+  },
+  _slot(index) {
+    const column = index % 3, row = Math.floor(index / 3);
+    return { x: 20 + column * (WF_NODE_W + 40), y: 20 + row * (WF_NODE_H + 36) };
+  },
+  /// Positions for every step, minting a deterministic grid slot for a step
+  /// that has never been placed (so a shared document opens reproducibly).
+  _positions(doc) {
+    const out = {};
+    (doc.steps || []).forEach((step, index) => {
+      const saved = this.layout[step.id];
+      out[step.id] = saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)
+        ? saved
+        : this._slot(index);
+    });
+    for (const id of Object.keys(this.layout)) if (!(id in out)) delete this.layout[id];
+    return out;
+  },
   _parse(){ try{ return JSON.parse(v("wf_doc")||"{}"); }catch(e){ return null; } },
-  _write(doc){ const el=document.getElementById("wf_doc"); el.value=JSON.stringify(doc,null,2); },
+  _write(doc){ const el=document.getElementById("wf_doc"); if (el) el.value=JSON.stringify(doc,null,2); },
   _nextId(doc,base){ let n=1; const ids=new Set((doc.steps||[]).map(s=>s.id)); while(ids.has(base+n)) n++; return base+n; },
-  _append(step){ const doc=this._parse(); if(!doc){ err("o_wfbuilder",new Error("the current JSON is invalid — fix it or click starter")); return; }
-    doc.name=doc.name||"workflow"; doc.steps=doc.steps||[];
-    doc.steps.push(Object.assign({id:this._nextId(doc,step.action.slice(0,4))},step)); this._write(doc); },
-  addRequest(){ this._append({action:"request",url:"https://x.test/"}); },
-  addPassive(){ this._append({action:"passive_scan",on:"seed"}); },
-  addActive(){ this._append({action:"active_scan",url:"https://x.test/"}); },
-  addTransform(){ this._append({action:"transform",input:"$seed.status",op:"base64-encode"}); },
+  _status(message) { const el=$("wf-canvas-status"); if (el) { el.textContent = message; } announce(message); },
+  /// Draw every edge from the nodes' *current* DOM boxes, so a drag in flight
+  /// keeps its edges attached without a full re-render.
+  _drawEdges(doc) {
+    const svg = $("wf-edges-svg");
+    if (!svg) return;
+    const canvas = $("wf-canvas");
+    const width = Math.max(canvas.scrollWidth, canvas.clientWidth);
+    const height = Math.max(canvas.scrollHeight, canvas.clientHeight);
+    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    svg.setAttribute("width", String(width));
+    svg.setAttribute("height", String(height));
+    let paths = "";
+    for (const edge of wfEdges(doc)) {
+      const from = canvas.querySelector('[data-wf-node="' + CSS.escape(edge.from) + '"]');
+      const to = canvas.querySelector('[data-wf-node="' + CSS.escape(edge.to) + '"]');
+      if (!from || !to) continue;
+      const x1 = from.offsetLeft + from.offsetWidth, y1 = from.offsetTop + from.offsetHeight / 2;
+      const x2 = to.offsetLeft, y2 = to.offsetTop + to.offsetHeight / 2;
+      const bend = Math.max(30, Math.abs(x2 - x1) / 2);
+      paths += '<path class="wf-edge ' + (edge.kind === "on" ? "is-on" : "is-ref") + '" d="M' + x1 + " " + y1
+        + " C" + (x1 + bend) + " " + y1 + ", " + (x2 - bend) + " " + y2 + ", " + x2 + " " + y2 + '"/>'
+        + '<circle class="wf-edge-dot" cx="' + x1 + '" cy="' + y1 + '" r="3" fill="' + (edge.kind === "on" ? "var(--accent)" : "var(--accent-2)") + '"/>'
+        + '<circle class="wf-edge-dot" cx="' + x2 + '" cy="' + y2 + '" r="3" fill="' + (edge.kind === "on" ? "var(--accent)" : "var(--accent-2)") + '"/>';
+    }
+    svg.innerHTML = paths;
+  },
+  _render() {
+    const doc = this.doc;
+    const canvas = $("wf-canvas");
+    if (!doc || !canvas) return;
+    this._wire();
+    const positions = this._positions(doc);
+    const steps = doc.steps || [];
+    let nodes = "";
+    if (!steps.length) {
+      // An empty `role="list"` fails an ARIA required-children check, and an
+      // empty canvas tells the operator nothing. One listitem that says what
+      // to do satisfies both.
+      nodes = '<div class="wf-node wf-node-empty" role="listitem" tabindex="-1" aria-label="No steps yet">'
+        + '<p class="wf-node-meta">No steps yet — drag a template from the palette, or press <b>Load starter</b>.</p></div>';
+    }
+    steps.forEach((step, index) => {
+      const place = positions[step.id] || this._slot(index);
+      const ports = wfStepPorts(step);
+      const mine = this.errors.filter(e => e.step === step.id);
+      const label = "Step " + step.id + ", " + step.action + ", " + wfStepSummary(step)
+        + (mine.length ? ", " + mine.length + " validation problem(s)" : "");
+      nodes += '<div class="wf-node' + (this.selected === step.id ? " is-selected" : "") + (mine.length ? " has-error" : "") + '"'
+        + ' role="listitem" tabindex="' + (this.activeNode === step.id || (this.activeNode === null && index === 0) ? "0" : "-1") + '"'
+        + ' data-wf-node="' + esc(step.id) + '" aria-label="' + esc(label) + '"'
+        + ' style="left:' + place.x + "px;top:" + place.y + 'px">'
+        + '<div class="wf-node-head"><span class="wf-node-kind">' + esc(step.action) + '</span><span class="wf-node-id">' + esc(step.id) + "</span></div>"
+        + '<p class="wf-node-meta">' + esc(wfStepSummary(step)) + "</p>"
+        + (mine.length ? '<p class="wf-node-err">✗ ' + esc(mine[0].message) + "</p>" : "")
+        + '<div class="wf-node-ports">' + (ports.input ? '<span class="wf-port in" aria-hidden="true"></span>' : "<span></span>")
+        + (ports.output ? '<span class="wf-port out" aria-hidden="true"></span>' : "<span></span>") + "</div>"
+        + '<div class="wf-node-actions">'
+        + button("Move ←", 'data-wf-move="' + esc(step.id) + '|left" aria-label="Move step ' + esc(step.id) + ' left"', "ghost small")
+        + button("→", 'data-wf-move="' + esc(step.id) + '|right" aria-label="Move step ' + esc(step.id) + ' right"', "ghost small")
+        + button("↑", 'data-wf-move="' + esc(step.id) + '|up" aria-label="Move step ' + esc(step.id) + ' up"', "ghost small")
+        + button("↓", 'data-wf-move="' + esc(step.id) + '|down" aria-label="Move step ' + esc(step.id) + ' down"', "ghost small")
+        + button("Edit in JSON", 'data-wf-edit="' + esc(step.id) + '"', "ghost small")
+        + button("Delete", 'data-wf-delete="' + esc(step.id) + '"', "ghost small")
+        + "</div></div>";
+    });
+    canvas.innerHTML = '<svg class="wf-edges" id="wf-edges-svg" aria-hidden="true" focusable="false"></svg>' + nodes;
+    this._drawEdges(doc);
+    this._renderEdges(doc);
+    for (const node of canvas.querySelectorAll("[data-wf-node]")) {
+      const id = node.dataset.wfNode;
+      this._bindNodeDrag(node, id);
+      this._bindNodeKeys(node, id, steps.findIndex(step => step.id === id));
+    }
+    // The palette drag source is bound with the canvas, once.
+  },
+  /// The accessible twin of the SVG: a table of the document's connections,
+  /// because an SVG path carries no information to a screen reader.
+  _renderEdges(doc) {
+    const host = $("wf-edges");
+    if (!host) return;
+    const edges = wfEdges(doc);
+    const dangling = [];
+    for (const step of (doc.steps || [])) {
+      if (step.action === "passive_scan" && step.on && !(doc.steps || []).some(s => s.id === step.on.trim())) dangling.push(step.on);
+      if (step.action === "transform" && typeof step.input === "string") {
+        const match = /^\$([^.]+)\./.exec(step.input.trim());
+        if (match && !(doc.steps || []).some(s => s.id === match[1])) dangling.push(match[1]);
+      }
+    }
+    let html = edges.length
+      ? '<div class="tablewrap"><table><caption class="sr-only">Connections between workflow steps</caption><thead><tr><th>From</th><th>To</th><th>Via</th><th>Remove</th></tr></thead><tbody>'
+        + edges.map(edge => "<tr><td class=\"mono\">" + esc(edge.from) + '</td><td class="mono">' + esc(edge.to)
+          + '</td><td><span class="badge">' + (edge.kind === "on" ? "on" : "$ref") + "</span></td><td>"
+          + button("Remove", 'data-wf-unlink="' + esc(edge.to) + '"', "ghost small") + "</td></tr>").join("")
+        + "</tbody></table></div>"
+      : '<p class="hint">No connections yet — a passive_scan or transform step creates one.</p>';
+    if (dangling.length) {
+      html += '<p class="notice-inline" role="alert">Dangling reference(s): '
+        + [...new Set(dangling)].map(esc).join(", ") + " — no step with that id exists, so no edge is drawn.</p>";
+    }
+    out("wf-edges", html);
+    // The "add a connection" form: options come from the document itself.
+    const steps = doc.steps || [];
+    const from = $("wf_edge_from"), to = $("wf_edge_to"), field = $("wf_edge_field");
+    if (from) out("wf_edge_from", steps.map(s => '<option value="' + esc(s.id) + '">' + esc(s.id) + " (" + esc(s.action) + ")</option>").join(""));
+    if (to) out("wf_edge_to", steps.map(s => '<option value="' + esc(s.id) + '">' + esc(s.id) + " (" + esc(s.action) + ")</option>").join(""));
+    if (field) {
+      const sourceId = from ? from.value : "";
+      const source = steps.find(s => s.id === sourceId);
+      const fields = source ? (WF_IN_FIELDS[source.action] || ["value"]) : ["value"];
+      out("wf_edge_field", fields.map(f => '<option value="' + f + '">' + f + "</option>").join(""));
+    }
+  },
+  /// Re-render from the textarea. An invalid document is not silently dropped:
+  /// the canvas keeps the last valid document and says so.
+  _syncFromJson() {
+    const doc = this._parse();
+    if (!doc || !Array.isArray(doc.steps)) {
+      this._status("The JSON has a syntax error — the canvas still shows the last valid document.");
+      return;
+    }
+    const changed = JSON.stringify(doc) !== JSON.stringify(this.doc);
+    this.doc = doc;
+    this.selected = (doc.steps || []).some(s => s.id === this.selected) ? this.selected : null;
+    this.activeNode = (doc.steps || []).some(s => s.id === this.activeNode) ? this.activeNode : null;
+    this._render();
+    if (changed) this._soon();
+  },
+  /// Rewrite the document from a canvas edit, then mirror + re-validate.
+  _commit(doc, message) {
+    this.doc = doc;
+    this._write(doc);
+    this._render();
+    if (message) this._status(message);
+    this._soon();
+  },
+  addStep(kind, at) {
+    const doc = this.doc || this._parse() || { name: "workflow", version: 1, steps: [] };
+    if (!Array.isArray(doc.steps)) doc.steps = [];
+    const template = WF_TEMPLATES[kind];
+    if (!template) return;
+    const id = this._nextId(doc, kind.slice(0, 4));
+    const step = template.make(id, doc);
+    doc.steps.push(step);
+    if (at) this.layout[id] = at;
+    else this.layout[id] = this._slot(doc.steps.length - 1);
+    this.selected = id;
+    this.activeNode = id;
+    this._commit(doc, "Added step " + id + " (" + step.action + ")");
+  },
+  moveNode(id, direction) {
+    const place = this._positions(this.doc)[id];
+    if (!place) return;
+    const delta = { left: [-WF_STEP, 0], right: [WF_STEP, 0], up: [0, -WF_STEP], down: [0, WF_STEP] }[direction];
+    if (!delta) return;
+    this.layout[id] = { x: Math.max(0, place.x + delta[0]), y: Math.max(0, place.y + delta[1]) };
+    this._saveLayout();
+    this._render();
+    this._status("Moved step " + id + " " + direction);
+  },
+  deleteNode(id) {
+    const doc = this.doc;
+    if (!doc) return;
+    doc.steps = (doc.steps || []).filter(step => step.id !== id);
+    delete this.layout[id];
+    if (this.selected === id) this.selected = null;
+    if (this.activeNode === id) this.activeNode = doc.steps.length ? doc.steps[0].id : null;
+    this._saveLayout();
+    this._commit(doc, "Deleted step " + id);
+  },
+  editNode(id) {
+    const step = (this.doc && this.doc.steps || []).find(s => s.id === id);
+    if (!step) return;
+    const textarea = $("wf_doc");
+    const json = JSON.stringify(this.doc, null, 2);
+    const at = json.indexOf('"' + id + '"');
+    textarea.focus();
+    if (at >= 0) textarea.setSelectionRange(at, at + id.length + 2);
+    this._status("Opened step " + id + " in the JSON mirror");
+  },
+  unlink(id) {
+    const doc = this.doc;
+    const step = (doc && doc.steps || []).find(s => s.id === id);
+    if (!step) return;
+    if (step.action === "passive_scan") delete step.on;
+    if (step.action === "transform") step.input = "";
+    this._commit(doc, "Removed the connection into " + id);
+  },
+  addEdge() {
+    const doc = this.doc;
+    if (!doc) return;
+    const from = v("wf_edge_from"), to = v("wf_edge_to"), field = v("wf_edge_field") || "value";
+    const target = (doc.steps || []).find(s => s.id === to);
+    const source = (doc.steps || []).find(s => s.id === from);
+    if (!target || !source || source === target) { this._status("Pick two different steps."); return; }
+    if (target.action === "passive_scan") {
+      if (source.action !== "request") { this._status("passive_scan can only read a request step's response."); return; }
+      target.on = source.id;
+    } else if (target.action === "transform") {
+      target.input = "$" + source.id + "." + field;
+    } else {
+      this._status("A " + target.action + " step takes no input — only passive_scan and transform do.");
+      return;
+    }
+    this._commit(doc, "Connected " + source.id + " → " + target.id);
+  },
+  addRequest(){ this.addStep("request"); },
+  addPassive(){ this.addStep("passive_scan"); },
+  addActive(){ this.addStep("active_scan"); },
+  addTransform(){ this.addStep("transform"); },
   starter(){ this._write({name:"recon-pipeline",version:1,steps:[
     {id:"seed",action:"request",url:"https://x.test/"},
     {id:"passive",action:"passive_scan",on:"seed"},
-    {id:"enc",action:"transform",input:"$seed.status",op:"base64-encode"}]}); },
-  async validate(){ const doc=this._parse(); if(!doc){ err("o_wfbuilder",new Error("document is not valid JSON")); return; }
-    const j=await api("/api/workflow_validate",{doc});
-    let h=j.valid ? '<p class="hint"><span class="badge ok">Valid</span> '+esc(j.name||"")+' ('+(j.steps||[]).length+' step(s))</p>'
-                  : '<div class="err">✗ invalid — '+(j.errors||[]).length+' problem(s)</div>';
-    if((j.steps||[]).length){ h+='<div class="tablewrap"><table><thead><tr><th>#</th><th>Action</th><th>Id</th></tr></thead><tbody>';
-      j.steps.forEach((s,i)=>{ h+='<tr><td>'+(i+1)+'</td><td><span class="badge">'+esc(s.action)+'</span></td><td class="mono">'+esc(s.id)+'</td></tr>'; });
-      h+='</tbody></table></div>'; }
-    if(!j.valid&&(j.errors||[]).length){ h+='<ul>'+j.errors.map(e=>'<li>'+esc(e)+'</li>').join("")+'</ul>'; }
-    out("o_wfbuilder",h); }
+    {id:"enc",action:"transform",input:"$seed.status",op:"base64-encode"}]});
+    this._loadLayout(); this._syncFromJson(); },
+  /// Group the server's error strings by the step they name ("step `id`: …"),
+  /// so each node can show its own problems inline instead of only a list.
+  _groupErrors(list) {
+    return (list || []).map(message => {
+      const match = /step `([^`]+)`/.exec(message);
+      return { step: match ? match[1] : null, message };
+    });
+  },
+  async validate(){ const doc=this.doc || this._parse(); if(!doc){ err("o_wfbuilder",new Error("document is not valid JSON")); return; }
+    let j;
+    try { j = await api("/api/workflow_validate",{doc}); }
+    catch (e) {
+      this.errors = [];
+      out("o_wfbuilder", '<p class="err" role="alert">' + esc(e.message || String(e)) + " — the document was not checked.</p>");
+      return;
+    }
+    this.errors = this._groupErrors(j.errors);
+    let h = j.valid
+      ? '<p class="statusline"><span class="badge ok">Valid</span> ' + esc(j.name || "") + " · " + (j.steps || []).length + " step(s) — the server-side validator accepted this document.</p>"
+      : '<div class="err" role="alert">✗ invalid — ' + (j.errors || []).length + " problem(s) to fix</div>";
+    if ((j.steps || []).length) {
+      h += '<div class="tablewrap"><table><caption class="sr-only">Validated steps</caption><thead><tr><th>#</th><th>Action</th><th>Id</th></tr></thead><tbody>'
+        + j.steps.map((s, i) => "<tr><td>" + (i + 1) + '</td><td><span class="badge">' + esc(s.action) + '</span></td><td class="mono">' + esc(s.id) + "</td></tr>").join("")
+        + "</tbody></table></div>";
+    }
+    if (!j.valid && (j.errors || []).length) {
+      h += '<ul class="variant-list">' + j.errors.map(e => "<li>" + esc(e) + "</li>").join("") + "</ul>";
+    }
+    out("o_wfbuilder", h);
+    this._render();
+    this._status(j.valid
+      ? "Valid workflow: " + (j.steps || []).length + " step(s)."
+      : "Validation found " + (j.errors || []).length + " problem(s) — see the list.");
+  },
+  _validateSoon: null,
+  /// The debounced re-validation, created on first use rather than only in
+  /// `enter()` — a canvas edit can arrive before that hook has ever run (the
+  /// palette button, a JSON keystroke in a restored session).
+  _soon() { if (!this._validateSoon) this._validateSoon = debounce(() => this.validate(), 450); return this._validateSoon(); },
+  enter() {
+    this._loadLayout();
+    if (!this.doc) {
+      if (!v("wf_doc")) this.starter();
+      else this._syncFromJson();
+    } else this._render();
+    const doc = this.doc;
+    this._renderEdges(doc);
+  },
+  /// Everything that can happen before `enter()` runs (an offline boot, a
+  /// restored section) funnels through here, so the canvas is never blank.
+  _ensure() {
+    if (!this.doc) {
+      if (!v("wf_doc")) this.starter();
+      else this._syncFromJson();
+    }
+    this._render();
+  },
+  /// One-time wiring for the parts that live outside a node's own element: the
+  /// HTML5 drag-and-drop surface (palette → canvas) and the drop target. Node
+  /// drag and keys are bound per node in `_render`, because `_render` replaces
+  /// the nodes wholesale.
+  _wire() {
+    const canvas = $("wf-canvas");
+    if (!canvas || canvas.dataset.wfReady) return;
+    canvas.dataset.wfReady = "1";
+    canvas.addEventListener("dragover", event => {
+      if (!event.dataTransfer.types.includes("application/x-camio-step")) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      canvas.classList.add("is-dragover");
+    });
+    canvas.addEventListener("dragleave", () => canvas.classList.remove("is-dragover"));
+    canvas.addEventListener("drop", event => {
+      canvas.classList.remove("is-dragover");
+      const kind = event.dataTransfer.getData("application/x-camio-step");
+      if (!WF_TEMPLATES[kind]) return;
+      event.preventDefault();
+      const box = canvas.getBoundingClientRect();
+      // Drop point lands where the pointer is, minus half a node so the node
+      // centres on the cursor instead of starting at it.
+      this.addStep(kind, {
+        x: Math.max(0, Math.round(event.clientX - box.left + canvas.scrollLeft - WF_NODE_W / 2)),
+        y: Math.max(0, Math.round(event.clientY - box.top + canvas.scrollTop - WF_NODE_H / 2))
+      });
+      this._status("Dropped a " + kind + " step onto the canvas");
+    });
+    for (const palette of document.querySelectorAll("[data-wf-palette]")) {
+      palette.addEventListener("dragstart", event => {
+        event.dataTransfer.setData("application/x-camio-step", palette.dataset.wfPalette);
+        event.dataTransfer.effectAllowed = "copy";
+      });
+    }
+  },
+  /// Pointer drag-to-reposition for one node element. Bound per node.
+  _bindNodeDrag(node, id) {
+    node.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      if (event.target.closest("button")) return; // a node action, not a drag
+      const canvas = $("wf-canvas");
+      const box = canvas.getBoundingClientRect();
+      const startX = event.clientX, startY = event.clientY;
+      const originX = node.offsetLeft, originY = node.offsetTop;
+      let moved = false;
+      node.setPointerCapture(event.pointerId);
+      const onMove = move => {
+        if (!moved && Math.abs(move.clientX - startX) + Math.abs(move.clientY - startY) < 3) return;
+        moved = true;
+        node.style.left = Math.max(0, originX + move.clientX - startX) + "px";
+        node.style.top = Math.max(0, originY + move.clientY - startY) + "px";
+        this._drawEdges(this.doc);
+      };
+      const onUp = () => {
+        node.removeEventListener("pointermove", onMove);
+        node.removeEventListener("pointerup", onUp);
+        node.removeEventListener("pointercancel", onUp);
+        if (!moved) return;
+        this.selected = id;
+        this.layout[id] = { x: node.offsetLeft, y: node.offsetTop };
+        this._saveLayout();
+        this._render();
+        this._status("Moved step " + id + " to " + this.layout[id].x + ", " + this.layout[id].y);
+      };
+      node.addEventListener("pointermove", onMove);
+      node.addEventListener("pointerup", onUp);
+      node.addEventListener("pointercancel", onUp);
+    });
+  },
+  /// Keyboard operation for one node element: roving tabindex navigation,
+  /// Ctrl+arrows to reposition, Enter to open in the JSON, Delete to remove.
+  _bindNodeKeys(node, id, index) {
+    node.addEventListener("focus", () => { this.activeNode = id; });
+    node.addEventListener("keydown", event => {
+      const steps = (this.doc && this.doc.steps) || [];
+      const at = steps.findIndex(step => step.id === id);
+      if (event.key === "ArrowDown" && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        event.preventDefault();
+        const next = steps[Math.min(steps.length - 1, at + 1)];
+        if (next) { this.activeNode = next.id; this._render(); this._focusNode(next.id); }
+        return;
+      }
+      if (event.key === "ArrowUp" && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        event.preventDefault();
+        const prev = steps[Math.max(0, at - 1)];
+        if (prev) { this.activeNode = prev.id; this._render(); this._focusNode(prev.id); }
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.startsWith("Arrow")) {
+        event.preventDefault();
+        this.moveNode(id, event.key.replace("Arrow", "").toLowerCase());
+        this._focusNode(id);
+        return;
+      }
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        this.editNode(id);
+        return;
+      }
+      if ((event.key === "Delete" || event.key === "Backspace") && event.target === node) {
+        event.preventDefault();
+        this.deleteNode(id);
+        return;
+      }
+      if (event.key === "Escape") { this.selected = null; this._render(); return; }
+    });
+  },
+  _focusNode(id) {
+    const node = $("wf-canvas") && $("wf-canvas").querySelector('[data-wf-node="' + CSS.escape(id) + '"]');
+    if (node) node.focus();
+  },
+  _append(step){ const doc=this.doc || this._parse(); if(!doc){ err("o_wfbuilder",new Error("the current JSON is invalid — fix it or click starter")); return; }
+    doc.name=doc.name||"workflow"; doc.steps=doc.steps||[];
+    doc.steps.push(Object.assign({id:this._nextId(doc,step.action.slice(0,4))},step)); this._write(doc); this._syncFromJson(); }
 };
 
+/// Debounced JSON-mirror → canvas sync, shared by the textarea listener.
+const wfSync = debounce(() => S.wfbuilder._syncFromJson(), 250);
 S.fuzz = {
   html: pageHead("Automate / Fuzz", "Mark insertion points with <code>§…§</code> (e.g. <code>id=§1§</code>). <b>Plan</b> previews count; <b>Run</b> executes.", '<span class="badge state-open">Active</span>')
     + '<div class="card"><div class="row"><div class="narrow"><label for="f_m">Method</label><input id="f_m" value="GET"></div>'
@@ -490,6 +1342,101 @@ S.convert = {
     out("o_convert",'<div class="card"><p class="hint">'+j.output_len+' bytes · '+esc(j.steps.join(" → "))+'</p><label>Text output</label><pre class="out">'+esc(j.output_text)+'</pre><label>Hex output</label><pre class="out">'+esc(j.output_hex)+'</pre></div>'); }catch(e){err("o_convert",e);} }
 };
 
+/* F08 — the shared binary editor. It edits raw bytes, and every import/export
+   goes through `/api/convert` (the same transform pipeline the CLI, the MCP
+   server and F12 workflows use), so what it shows and what Camio sends are the
+   same bytes by construction, not by a second code path. */
+S.hexeditor = {
+  html: pageHead("Hex editor", "A two-pane hex + ASCII editor for binary message bodies. Load and export through the shared <code>/api/convert</code> transforms (<code>hex</code>, <code>base64</code>) — the same pipeline the CLI and workflows use. Use <b>Send to Repeater</b> to carry the bytes into a request.")
+    + '<div class="card"><div class="hex-toolbar">'
+    + button("Load hex", 'data-action="hexeditor.loadHex"', "ghost small")
+    + button("Load base64", 'data-action="hexeditor.loadBase64"', "ghost small")
+    + button("Export hex", 'data-action="hexeditor.exportHex"')
+    + button("Export base64", 'data-action="hexeditor.exportBase64"')
+    + '<span class="spacer"></span>'
+    + button("Copy hex", 'data-action="hexeditor.copyHex"', "ghost small")
+    + button("Copy as text", 'data-action="hexeditor.copyText"', "ghost small")
+    + button("Send to Repeater", 'data-action="hexeditor.toRepeater"', "go small")
+    + "</div>"
+    + '<div id="hex-editor-host"></div>'
+    + '<p class="hex-status" id="hex-editor-status" role="status" aria-live="polite"></p>'
+    + '<p class="hint" id="hex-editor-help">Keyboard: <kbd>Tab</kbd> between the hex and ASCII panes · <kbd>0</kbd>–<kbd>9</kbd>/<kbd>a</kbd>–<kbd>f</kbd> set a nibble · typing in the ASCII pane writes that character\'s bytes · arrows move the cursor (<kbd>Shift</kbd> extends the selection, <kbd>Ctrl</kbd>+arrows move a whole byte) · <kbd>Home</kbd>/<kbd>End</kbd> jump the row · <kbd>Backspace</kbd>/<kbd>Delete</kbd> remove · <kbd>Insert</kbd> inserts · <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the selection.</p>'
+    + "</div>"
+    + '<div class="card"><label for="hx_in">Paste hex or base64 to load</label>'
+    + '<textarea id="hx_in" rows="4" class="mono" spellcheck="false" placeholder="64 65 6c 6c 6f   (hex — spaces and newlines are ignored)"></textarea>'
+    + '<p class="hint">Loading runs the text through the server transform, so the bytes you get are the bytes Camio\'s own decoder produces.</p>'
+    + '<div class="out" id="o_hexeditor"></div></div>',
+  editor: null,
+  enter() {
+    if (!this.editor) {
+      this.editor = hexEditor($("hex-editor-host"), { bytes: utf8Of("Hello, Camio"), label: "message" });
+      this.editor.status($("hex-editor-status"));
+    }
+    this.editor.focus("hex");
+  },
+  bytes() { return this.editor ? this.editor.bytes : new Uint8Array(0); },
+  async loadHex() {
+    try {
+      const j = await api("/api/convert", { input: v("hx_in"), steps: "hex-decode" });
+      const bytes = bytesFromHex(j.output_hex);
+      this.editor.set(bytes);
+      out("o_hexeditor", '<p class="hint">Loaded ' + bytes.length.toLocaleString() + " byte(s) through hex-decode (server round-trip: " + esc(j.steps.join(" → ")) + ").</p>");
+      announce("Loaded " + bytes.length + " bytes from hex");
+    } catch (e) { err("o_hexeditor", e); }
+  },
+  async loadBase64() {
+    try {
+      const j = await api("/api/convert", { input: v("hx_in").trim(), steps: "base64-decode" });
+      const bytes = bytesFromHex(j.output_hex);
+      this.editor.set(bytes);
+      out("o_hexeditor", '<p class="hint">Loaded ' + bytes.length.toLocaleString() + " byte(s) through base64-decode.</p>");
+      announce("Loaded " + bytes.length + " bytes from base64");
+    } catch (e) { err("o_hexeditor", e); }
+  },
+  async exportHex() {
+    try {
+      // A byte-level round-trip through the shared pipeline: the hex goes in,
+      // the server decodes it to bytes and re-encodes it, and the output has to
+      // match what the editor holds. (Encoding the *text* with a bare `hex`
+      // step would only prove the transform runs, not that the bytes agree —
+      // so this composes hex-decode + hex.) The server emits no separators, so
+      // both sides are compared without them.
+      const hex = hexOf(this.bytes()).replace(/\s+/g, "");
+      const j = await api("/api/convert", { input: hex, steps: "hex-decode,hex" });
+      const back = String(j.output_text || "").replace(/\s+/g, "");
+      const verdict = back === hex
+        ? "byte-identical round-trip"
+        : "MISMATCH — the server decoded these bytes differently; do not trust the export";
+      out("o_hexeditor", '<div class="card"><p class="hint">' + this.bytes().length.toLocaleString() + " byte(s) · " + esc(j.steps.join(" → ")) + " · " + esc(verdict) + "</p>"
+        + '<label for="hx_out">Hex</label><textarea id="hx_out" rows="6" class="mono" spellcheck="false">' + esc(j.output_text) + "</textarea>"
+        + '<div class="toolbar"><button class="ghost small" data-action="hexeditor.copyOut">Copy hex</button></div></div>');
+    } catch (e) { err("o_hexeditor", e); }
+  },
+  async exportBase64() {
+    try {
+      const j = await api("/api/convert", { input: hexOf(this.bytes()), steps: "hex-decode,base64" });
+      out("o_hexeditor", '<div class="card"><p class="hint">' + this.bytes().length.toLocaleString() + " byte(s) · " + esc(j.steps.join(" → ")) + "</p>"
+        + '<label for="hx_out">Base64</label><textarea id="hx_out" rows="6" class="mono" spellcheck="false">' + esc(j.output_text) + "</textarea>"
+        + '<div class="toolbar"><button class="ghost small" data-action="hexeditor.copyOut">Copy output</button></div></div>');
+    } catch (e) { err("o_hexeditor", e); }
+  },
+  copyHex() { copyText(hexOf(this.bytes()), null); },
+  copyText() { copyText(textOf(this.bytes()), null); },
+  copyOut() { copyText(v("hx_out"), null); },
+  toRepeater() {
+    const bytes = this.bytes();
+    if (!isUtf8(bytes)) {
+      out("o_hexeditor", '<p class="notice-inline" role="alert">These bytes are not valid UTF-8, and a request body travels as text: '
+        + "the U+FFFD replacement characters shown in the Repeater are what will be sent, not these bytes. "
+        + "Send the payload URL- or base64-encoded if the target needs the exact bytes.</p>");
+    }
+    // The Repeater section must exist before the tab is loaded into it, or the
+    // body-editor hand-off has no DOM to land in.
+    show("replay");
+    S.replay.openHex(bytes);
+  }
+};
+
 S.jwt = {
   html: pageHead("JWT", "Decode header and payload locally, or audit the token for common weaknesses (jwt_tool-style). Decoding never verifies a signature.")
     + '<div class="card"><label for="jw_t">Token</label><textarea id="jw_t" placeholder="eyJhbGciOi..."></textarea>'
@@ -499,7 +1446,7 @@ S.jwt = {
     + '<div class="toolbar"><button class="go" data-action="jwt.run">Decode token</button>'
     + '<button data-action="jwt.analyze">Audit for weaknesses</button></div></div><div class="out" id="o_jwt"></div>',
   async run(){ try{const j=await api("/api/jwt",{token:v("jw_t").trim()});
-    out("o_jwt",'<div class="split-pane"><div class="pane-box"><h3>Header</h3><pre class="out">'+esc(j.header)+'</pre></div><div class="pane-box"><h3>Payload <span class="badge state-open">Unverified</span></h3><pre class="out">'+esc(j.payload)+'</pre></div></div>'); }catch(e){err("o_jwt",e);} },
+    out("o_jwt",'<div class="split-pane"><div class="pane-box"><h2 class="sub">Header</h2><pre class="out">'+esc(j.header)+'</pre></div><div class="pane-box"><h2 class="sub">Payload <span class="badge state-open">Unverified</span></h2><pre class="out">'+esc(j.payload)+'</pre></div></div>'); }catch(e){err("o_jwt",e);} },
   async analyze(){
     const j = await api("/api/jwt",{op:"analyze",token:v("jw_t").trim(),wordlist:v("jw_wordlist")||undefined});
     let h = '<p class="statusline">Algorithm <b class="mono">'+esc(j.alg||"—")+'</b> · '
@@ -509,7 +1456,7 @@ S.jwt = {
     h += issues.length ? '<div class="tablewrap"><table><thead><tr><th>Severity</th><th>Weakness</th><th>Detail</th></tr></thead><tbody>'
       + issues.map(i=>'<tr><td><span class="pill '+sevClass(String(i.severity).toLowerCase())+'">'+esc(i.severity)+'</span></td><td>'+esc(i.title)+'</td><td>'+esc(i.detail)+'</td></tr>').join("")
       + '</tbody></table></div>' : '<p class="ok">No weaknesses found from this analysis.</p>';
-    h += '<div class="split-pane"><div class="pane-box"><h3>Header</h3><pre class="out">'+esc(j.header)+'</pre></div><div class="pane-box"><h3>Payload</h3><pre class="out">'+esc(j.payload)+'</pre></div></div>';
+    h += '<div class="split-pane"><div class="pane-box"><h2 class="sub">Header</h2><pre class="out">'+esc(j.header)+'</pre></div><div class="pane-box"><h2 class="sub">Payload</h2><pre class="out">'+esc(j.payload)+'</pre></div></div>';
     out("o_jwt", h);
   }
 };
@@ -535,7 +1482,7 @@ S.scope = {
     + '<div class="out" id="o_check"></div>'
     + '<div class="card"><label>Add a rule</label>'
     + '<div class="row"><div class="grow"><input id="sp_new" class="mono" placeholder=\'req.host.cont:"target.example.com"\'></div>'
-    + '<select id="sp_mode"><option value="include">include</option><option value="exclude">exclude</option></select>'
+    + '<select id="sp_mode" aria-label="Rule mode"><option value="include">include</option><option value="exclude">exclude</option></select>'
     + '<button class="go" data-action="scope.add">Add rule</button></div>'
     + '<div class="hint">A CamioQL expression the rule matches, e.g. <code>req.host.eq:"a.test"</code>. Exclude always wins over include.</div></div>'
     + '<div class="toolbar"><button data-action="scope.reload">Refresh rules</button><span class="grow"></span><span class="hint" id="sp_count"></span></div>'
@@ -625,7 +1572,7 @@ S.payloads = {
     // The database catalogue, with each category's size so an operator can pick
     // one without opening it first.
     const cats = j.categories || [];
-    h += '</div><h3>Payload database</h3><p class="hint">'+esc(j.category_count)+' categor'
+    h += '</div><h2 class="sub">Payload database</h2><p class="hint">'+esc(j.category_count)+' categor'
       + (j.category_count===1?"y":"ies")+' · '+Number(j.db_payloads||0).toLocaleString()+' base payload(s)</p><div class="pack-grid">';
     for(const c of cats){
       h+='<div class="pack-card"><div class="pack-card-head"><strong>'+esc(c.name)+'</strong><span class="badge">'+esc(c.size)+' items</span></div>'
@@ -676,7 +1623,7 @@ S.report = {
   html: pageHead("Report export", "Export technical documentation reports locally or generate executive PDFs via <code>camio-pro</code>.")
     + '<div class="split-pane">'
     + '<div class="pane-box">'
-    + '<h3><span>Docs &amp; Technical Reports</span><span class="badge state-confirmed">Free · Open Source</span></h3>'
+    + '<h2 class="sub"><span>Docs &amp; Technical Reports</span><span class="badge state-confirmed">Free · Open Source</span></h2>'
     + '<p class="hint">Export technical reports in Markdown (<code>.md</code>), JSON, HTML, or SARIF locally.</p>'
     + '<div class="row"><div><label for="rp_format">Format</label><select id="rp_format"><option value="markdown">Markdown (.md)</option><option value="json">JSON</option><option value="html">HTML</option><option value="sarif">SARIF</option></select></div>'
     + '<div><label for="rp_status">Status</label><select id="rp_status">' + stateOptions("", true) + '</select></div>'
@@ -685,7 +1632,7 @@ S.report = {
     + '<div class="out" id="o_report"></div>'
     + '</div>'
     + '<div class="pane-box">'
-    + '<h3><span>Management PDF Report</span><span class="badge pro">Pro · Licensed</span></h3>'
+    + '<h2 class="sub"><span>Management PDF Report</span><span class="badge pro">Pro · Licensed</span></h2>'
     + '<p class="hint">Executive risk posture, attack-chain impact narratives, and prioritized remediation PDF via <code>camio-pro</code>.</p>'
     + '<div id="pro-license-status" class="statusline">Checking camio-pro status…</div>'
     + '<label for="rp_license">License key (optional if CAMIO_PRO_LICENSE / ~/.config/camio/license.key is set)</label>'
@@ -767,11 +1714,11 @@ S.copilot = {
     + '<div class="notice">Optional and BYO: set <code>NVIDIA_API_KEY</code> (NVIDIA NIM), <code>OPENAI_API_KEY</code>, or run a local Ollama. No telemetry; the key is read from the environment and never logged. Prompts built from captured traffic are treated as untrusted data.</div>'
     + '<div class="split-pane">'
     + '<div class="pane-box">'
-    + '<h3>Context</h3>'
+    + '<h2 class="sub">Context</h2>'
     + '<label for="cp_ex">Exchange ID (optional)</label><input id="cp_ex" type="number" min="1" placeholder="e.g. 42">'
     + '<label for="cp_ctx">Or inline request / context snippet</label><textarea id="cp_ctx" rows="6" class="mono"></textarea>'
     + '<label for="cp_q">Goal, payload, or question</label><textarea id="cp_q" rows="4" placeholder="What high-signal tests, auth bypasses, or payload mutations should I try next?"></textarea>'
-    + '<h3>Task</h3>'
+    + '<h2 class="sub">Task</h2>'
     + '<label for="cp_task">Mode</label><select id="cp_task">'
     + '<option value="copilot">Copilot — free guidance from your context</option>'
     + '<option value="attack-plan">Attack plan — a prioritised multi-step plan</option>'
@@ -788,7 +1735,7 @@ S.copilot = {
     + '<div class="toolbar"><button class="go" data-action="copilot.run">Run</button></div>'
     + '</div>'
     + '<div class="pane-box">'
-    + '<h3>Result</h3>'
+    + '<h2 class="sub">Result</h2>'
     + '<div id="o_copilot"><p class="hint">Choose a mode and run it.</p></div>'
     + '</div></div>',
   async run(){
@@ -951,9 +1898,9 @@ S.useragent = {
 
 S.captcha = {
   html: pageHead("CAPTCHA", "Detect CAPTCHA widgets in HTML, or solve a local image CAPTCHA with the OCR backend. Detection is passive; solving is local and never sends the image anywhere.", '<span class="badge state-completed">Passive</span>')
-    + '<div class="card"><h3>Detect</h3><label for="cap_body">Response / HTML</label><textarea id="cap_body" class="tall"></textarea>'
+    + '<div class="card"><h2 class="sub">Detect</h2><label for="cap_body">Response / HTML</label><textarea id="cap_body" class="tall"></textarea>'
     + '<div class="toolbar"><button class="go" data-action="captcha.run">Detect CAPTCHA</button></div></div><div class="out" id="o_captcha"></div>'
-    + '<div class="card"><h3>Solve an image CAPTCHA</h3>'
+    + '<div class="card"><h2 class="sub">Solve an image CAPTCHA</h2>'
     + '<label for="cap_img">Image file</label><input id="cap_img" type="file" accept="image/*">'
     + '<div class="row"><div><label for="cap_alpha">Alphabet</label><select id="cap_alpha"><option value="digits">digits</option><option value="alphanum" selected>alphanum</option></select></div>'
     + '<div><label for="cap_backend">Backend</label><select id="cap_backend"><option value="builtin">builtin (no tesseract)</option><option value="tesseract">tesseract</option></select></div></div>'
@@ -983,12 +1930,12 @@ S.captcha = {
 
 S.pow = {
   html: pageHead("PoW", "Detect anti-bot proof-of-work walls from a response, or solve a known challenge locally. Detection is passive; solving is pure local arithmetic.", '<span class="badge state-completed">Passive</span>')
-    + '<div class="card"><h3>Detect</h3><label for="pow_body">Response / HTML</label><textarea id="pow_body" class="tall"></textarea>'
+    + '<div class="card"><h2 class="sub">Detect</h2><label for="pow_body">Response / HTML</label><textarea id="pow_body" class="tall"></textarea>'
     + '<div class="row"><div class="grow"><label for="pow_server">Server header (optional)</label><input id="pow_server" placeholder="anubis"></div>'
     + '<div class="grow"><label for="pow_by">X-Powered-By (optional)</label><input id="pow_by"></div></div>'
     + '<p class="hint">Some walls are only identifiable by their headers.</p>'
     + '<div class="toolbar"><button class="go" data-action="pow.run">Detect PoW</button></div></div><div class="out" id="o_pow"></div>'
-    + '<div class="card"><h3>Solve</h3><label for="pow_ch">Challenge</label><input id="pow_ch" class="mono">'
+    + '<div class="card"><h2 class="sub">Solve</h2><label for="pow_ch">Challenge</label><input id="pow_ch" class="mono">'
     + '<div class="row"><div class="narrow"><label for="pow_diff">Difficulty</label><input id="pow_diff" type="number" value="4" min="1" max="32"></div>'
     + '<div class="btn-row-end"><label class="chk"><input type="checkbox" id="pow_hashcash"> Hashcash grammar</label></div></div>'
     + '<div class="toolbar"><button data-action="pow.solve">Solve locally</button></div></div><div class="out" id="o_pow_solve"></div>',
@@ -1029,18 +1976,42 @@ S.sbom = {
   save(){ if(!this._last){ err("o_sbom",new Error("generate the SBOM first")); return; } download("camio.cdx.json", JSON.stringify(this._last,null,2)); }
 };
 
+/* F14 — finding retest. The button on the Findings surface (and in the triage
+   editor) carries the finding id here; the send still needs the operator's
+   Confirm, because the server gates it exactly like the CLI — a retest is real
+   traffic against a scope-decided target, not a read. */
 S.retest = {
-  html: pageHead("Retest finding", "Replays a finding's evidence request and re-runs checks to verify if it still reproduces.", '<span class="badge state-open">Active</span>')
+  html: pageHead("Retest finding", "Replays a finding's evidence request and re-runs the active + passive checks to verify whether it still reproduces.", '<span class="badge state-open">Active</span>')
     + '<div class="card"><label for="rt_id">Finding id</label><input id="rt_id" type="number" min="1" placeholder="e.g. 12">'
     + '<div class="chk-stack">'
     + '<label class="chk"><input type="checkbox" id="rt_mark"> Set the finding status from the result (confirmed / fixed)</label>'
     + '<label class="chk"><input type="checkbox" id="rt_c"> Confirm (re-send the request — authorized targets only)</label>'
     + '</div>'
-    + '<div class="toolbar"><button class="go" data-action="retest.run">Retest finding</button></div></div><div class="out" id="o_retest"></div>',
+    + '<div class="toolbar"><button class="go" data-action="retest.run">Retest finding</button></div>'
+    + '<p class="hint">The outcome is a verdict, not a colour: <b>STILL PRESENT</b> means the same rule fired again on the replayed evidence request; <b>Not reproduced</b> means it did not. A retest whose probes were never answered cannot conclude anything, and marking is refused in that case rather than reported as fixed.</p>'
+    + '</div><div class="out" id="o_retest" role="status" aria-live="polite"></div>',
+  /// Arriving from the Findings surface with a specific finding: fill the id,
+  /// leave Confirm unticked so the send is still an explicit decision, and put
+  /// focus on the control that starts it.
+  openFor(id) {
+    if (!Number.isFinite(id) || id <= 0) return;
+    show("retest", { enter: false });
+    if ($("rt_id")) $("rt_id").value = String(id);
+    if ($("rt_c")) $("rt_c").checked = false;
+    const confirmBox = $("rt_c");
+    if (confirmBox) confirmBox.focus();
+    const runButton = document.querySelector('[data-action="retest.run"]');
+    if (runButton) runButton.focus();
+    output("o_retest", '<p class="notice">Finding #' + esc(id) + " loaded. Tick <b>Confirm (re-send the request)</b> and press <b>Retest finding</b> — a retest is real traffic to a scope-decided target.</p>");
+  },
   async run(){ try{ const j=await api("/api/retest",{finding_id:Number(v("rt_id")),mark:ck("rt_mark"),confirm:ck("rt_c")});
     if(j.status==="confirmation_required"){ out("o_retest",'<p class="notice">'+esc(j.reason)+' — would replay '+esc(j.preview.method)+' '+esc(j.preview.url)+' (scope '+esc(j.scope)+'). Tick <b>Confirm</b> and run again.</p>'); return; }
     const cls=j.still_present?"bad":"ok";
-    out("o_retest",'<div class="card"><p>Finding #'+esc(j.finding_id)+' (<span class="mono">'+esc(j.rule||j.title)+'</span>) → <span class="badge '+cls+'">'+(j.still_present?"STILL PRESENT":"Not reproduced")+'</span>'+(j.marked?' · status set to <b>'+esc(j.marked)+'</b>':'')+'</p></div>'); }catch(e){err("o_retest",e);} }
+    const verdict=j.still_present?"STILL PRESENT":"Not reproduced";
+    out("o_retest",'<div class="card"><p>Finding #'+esc(j.finding_id)+' (<span class="mono">'+esc(j.rule||j.title)+'</span>) → <span class="badge '+cls+'">'+verdict+'</span>'+(j.marked?' · status set to <b>'+esc(j.marked)+'</b>':'')+'</p>'
+      + '<p class="hint">'+esc(j.engine||"")+(j.fingerprint_matched?" (fingerprint-matched)":"")+' · '+(j.probes_answered||0)+' probe(s) answered'+(j.probes_refused?' · '+esc(j.probes_refused)+' refused':"")+'</p></div>');
+    announce("Retest of finding #"+j.finding_id+": "+verdict);
+  }catch(e){err("o_retest",e);} }
 };
 
 S.dast = {
@@ -1102,7 +2073,7 @@ S.proxy = {
     + '<button data-action="proxy.status">Refresh</button>'
     + '<button data-action="proxy.exportCa">Export CA</button></div></div>'
     + '<div class="out" id="o_proxy_status"></div>'
-    + '<div class="card"><h3>Intercept queue</h3>'
+    + '<div class="card"><h2 class="sub">Intercept queue</h2>'
     + '<p class="hint">A held request can be edited before it is forwarded, or dropped. Responses must be enabled at start to be held.</p>'
     + '<div class="toolbar"><button data-action="proxy.peek">Show held</button>'
     + '<button data-action="proxy.forward">Forward</button><button data-action="proxy.drop">Drop</button>'
@@ -1146,7 +2117,7 @@ S.proxy = {
   async stop(){ const j = await api("/api/proxy", {op:"stop"}); out("o_proxy_status",'<p>'+esc(j.stopped?"Proxy stopped.":"Already stopped.")+'</p>'); await this.status(); },
   async exportCa(){
     const j = await api("/api/proxy/ca", {op:"export"});
-    out("o_proxy_status", '<div class="card"><h3>Intercept CA certificate</h3>'
+    out("o_proxy_status", '<div class="card"><h2 class="sub">Intercept CA certificate</h2>'
       + '<p class="hint">' + esc(j.import_hint || "") + "</p>"
       + '<button class="ghost" data-action="proxy.downloadCa">Download camio-ca.pem</button>'
       + '<pre class="out mono small">' + esc(j.pem || "") + "</pre></div>");
@@ -1264,11 +2235,11 @@ S.oast = {
 
 S.backup = {
   html: pageHead("Backup and verify", "Take a consistent copy of the workspace database, or verify an exported evidence bundle's checksums. Both travel as base64 downloads: the workbench never names a file on your disk.")
-    + '<div class="card"><h3>Backup</h3>'
+    + '<div class="card"><h2 class="sub">Backup</h2>'
     + '<p class="hint">A sealed backup is XChaCha20-Poly1305 with a key derived from <code>$CAMIO_BACKUP_PASSPHRASE</code> — read from the environment, exactly as the CLI does, so it never appears in a request body.</p>'
     + '<label class="chk"><input type="checkbox" id="bk_seal"> Seal the backup with the passphrase</label>'
     + '<div class="toolbar"><button class="go" data-action="backup.run">Make backup</button></div></div><div class="out" id="o_backup"></div>'
-    + '<div class="card"><h3>Verify an evidence bundle</h3>'
+    + '<div class="card"><h2 class="sub">Verify an evidence bundle</h2>'
     + '<label for="bk_bundle">Exported bundle JSON</label><textarea id="bk_bundle" rows="6" class="mono" placeholder=\'{"schema_version":1,"report":…}\'></textarea>'
     + '<div class="toolbar"><button class="go" data-action="backup.verify">Verify checksums</button></div></div><div class="out" id="o_verify"></div>',
   async run(){
@@ -1320,26 +2291,147 @@ S.audit = {
     out("o_audit",h+'</tbody></table></div>'); }catch(e){err("o_audit",e);} }
 };
 
+/* F18 — collections: named groups that span exchanges, findings and tasks.
+   Wired to the existing `/api/collection` ops (list / show / add / remove /
+   delete). One gap is reported rather than faked: that endpoint has **no
+   create op** — it deliberately resolves instead of minting, so a typo'd name
+   cannot silently absorb an item (the CLI and this UI agree on that). The
+   Create button therefore names the missing server capability and gives the
+   CLI command that works today, instead of pretending a collection appeared. */
 S.collection = {
-  html: pageHead("Collections", "Named groups spanning exchanges, findings, and tasks. Deleting a collection never touches the referenced rows.")
-    + '<div class="card"><div class="row"><div><label for="co_name">Name</label><input id="co_name" placeholder="idor-on-orders"></div>'
-    + '<div><label for="co_kind">Kind</label><select id="co_kind"><option>exchange</option><option>finding</option><option>task</option></select></div>'
-    + '<div><label for="co_id">Item id</label><input id="co_id" type="number" min="1"></div></div>'
-    + '<div class="toolbar"><button class="go" data-action="collection.run">List</button>'
-    + '<button class="ghost" data-action="collection.show">Show</button>'
-    + '<button class="ghost" data-action="collection.add">Add item</button>'
-    + '<button class="ghost" data-action="collection.rm">Remove item</button>'
-    + '<button class="ghost" data-action="collection.del">Delete collection</button></div></div><div class="out" id="o_collection"></div>',
-  async run(){ try{ const j=await api("/api/collection",{op:"list"});
-    if(!j.collections.length){ out("o_collection",'<p class="hint">No collections.</p>'); return; }
-    out("o_collection",'<div class="tablewrap"><table><thead><tr><th>#</th><th>Name</th><th>Items</th></tr></thead><tbody>'+j.collections.map(c=>'<tr><td>'+esc(c.id)+'</td><td>'+esc(c.name)+'</td><td>'+esc(c.item_count)+'</td></tr>').join("")+'</tbody></table></div>'); }catch(e){err("o_collection",e);} },
-  async show(){ try{ const j=await api("/api/collection",{op:"show",name:v("co_name")});
-    out("o_collection",'<p class="hint">'+esc(v("co_name"))+'</p>'+(j.items.length?'<pre class="out">'+j.items.map(i=>esc(i.kind+" #"+i.ref_id)).join("\n")+'</pre>':'<p class="hint">empty</p>')); }catch(e){err("o_collection",e);} },
-  async add(){ try{ await api("/api/collection",{op:"add",name:v("co_name"),kind:v("co_kind"),id:Number(v("co_id"))}); this.show(); }catch(e){err("o_collection",e);} },
-  async rm(){ try{ await api("/api/collection",{op:"remove",name:v("co_name"),kind:v("co_kind"),id:Number(v("co_id"))}); this.show(); }catch(e){err("o_collection",e);} },
-  async del(){ try{ await api("/api/collection",{op:"delete",name:v("co_name")}); this.run(); }catch(e){err("o_collection",e);} }
+  html: pageHead("Collections", "Named groups spanning exchanges, findings, and tasks — the cross-cutting unit above a label. Deleting a collection never touches the referenced rows.")
+    + '<div class="card"><div class="row"><div class="grow"><label for="co_name">Collection name</label>'
+    + '<input id="co_name" list="co_names" placeholder="idor-on-orders" autocomplete="off"><datalist id="co_names"></datalist></div>'
+    + '<div><label for="co_kind">Member kind</label><select id="co_kind"><option>exchange</option><option>finding</option><option>task</option></select></div>'
+    + '<div class="narrow"><label for="co_id">Item id</label><input id="co_id" type="number" min="1" placeholder="12"></div></div>'
+    + '<div class="toolbar">'
+    + button("List collections", 'data-action="collection.run"', "go small")
+    + button("Show members", 'data-action="collection.show"', "ghost small")
+    + button("Add member", 'data-action="collection.add"', "ghost small")
+    + button("Create collection", 'data-action="collection.create"', "ghost small")
+    + button("Delete collection", 'data-action="collection.del" id="co-delete"', "ghost small")
+    + "</div>"
+    + '<p class="hint">Members are added by kind + id. <b>Create</b> tells you if this workbench\'s API cannot mint one yet; <b>Delete</b> asks twice before it removes a collection (its rows are never touched).</p>'
+    + '<p class="statusline" id="co_status" role="status" aria-live="polite"></p></div>'
+    + '<div class="out" id="o_collection" role="region" aria-label="Collections"></div>',
+  armedDelete: null,
+  _status(message) { const el = $("co_status"); if (el) el.textContent = message; announce(message); },
+  async run() {
+    // A refresh also disarms: an armed delete whose collection has already
+    // gone must not stay in the "press again to delete" state.
+    if (this.armedDelete) this._armDelete(this.armedDelete, false);
+    this.armedDelete = null;
+    try {
+      const j = await api("/api/collection", { op: "list" });
+      const names = j.collections.map(c => c.name);
+      out("co_names", names.map(name => '<option value="' + esc(name) + '"></option>').join(""));
+      if (!j.collections.length) { out("o_collection", '<p class="hint">No collections yet.</p>'); return; }
+      out("o_collection", '<div class="tablewrap"><table><caption class="sr-only">Collections with member counts</caption><thead><tr><th>#</th><th>Name</th><th>Members</th><th>Open</th><th>Delete</th></tr></thead><tbody>'
+        + j.collections.map(c => '<tr><td>' + esc(c.id) + '</td><td class="mono">' + esc(c.name) + '</td><td>' + esc(c.item_count) + "</td><td>"
+          + button("Members", 'data-collection-show="' + esc(c.name) + '" aria-label="Show members of ' + esc(c.name) + '"', "ghost small") + "</td><td>"
+          + button("Delete", 'data-collection-delete="' + esc(c.name) + '" aria-label="Delete collection ' + esc(c.name) + '"', "ghost small")
+          + "</td></tr>").join("") + "</tbody></table></div>");
+      this._status(j.collections.length + " collection(s).");
+    } catch (e) { err("o_collection", e); }
+  },
+  async show(name = v("co_name")) {
+    if (!name.trim()) { this._status("Enter a collection name first."); return; }
+    try {
+      const j = await api("/api/collection", { op: "show", name });
+      const openers = { exchange: "exchange", finding: "finding", task: "task" };
+      const rows = j.items.map(item => {
+        const kind = esc(item.kind), ref = esc(item.ref_id);
+        const opener = openers[item.kind] === "exchange" ? button("Open exchange", 'data-exchange="' + ref + '"', "ghost small")
+          : openers[item.kind] === "finding" ? button("Triage finding", 'data-finding="' + ref + '"', "ghost small")
+          : button("Open task", 'data-task="' + ref + '"', "ghost small");
+        return '<tr><td><span class="collection-member-kind">' + kind + '</span></td><td class="mono">#' + ref + "</td><td>" + opener + "</td><td>"
+          + button("Remove", 'data-collection-remove="' + esc(name) + '" data-collection-kind="' + kind + '" data-collection-id="' + ref + '"', "ghost small") + "</td></tr>";
+      }).join("");
+      out("o_collection", '<h2 class="sub">' + esc(name) + "</h2>"
+        + (j.items.length
+          ? '<div class="tablewrap"><table><caption class="sr-only">Members of ' + esc(name) + '</caption><thead><tr><th>Kind</th><th>Item</th><th>Open</th><th>Remove</th></tr></thead><tbody>' + rows + "</tbody></table></div>"
+          : '<p class="hint">This collection is empty — add a member above.</p>')
+        + '<div class="toolbar"><button class="ghost small" data-action="collection.run">Back to the list</button></div>');
+      this._status(name + " has " + j.items.length + " member(s).");
+    } catch (e) { err("o_collection", e); }
+  },
+  async add() {
+    const name = v("co_name").trim();
+    if (!name) { this._status("Enter a collection name first."); return; }
+    const id = Number(v("co_id"));
+    if (!id) { this._status("Enter the item id to add."); return; }
+    try {
+      const j = await api("/api/collection", { op: "add", name, kind: v("co_kind"), id });
+      this._status((j.added ? "Added " : "Already in the collection: ") + v("co_kind") + " #" + id);
+      await this.show(name);
+    } catch (e) { err("o_collection", e); }
+  },
+  async removeMember(name, kind, id) {
+    try {
+      await api("/api/collection", { op: "remove", name, kind, id });
+      this._status("Removed " + kind + " #" + id + " from " + name);
+      await this.show(name);
+    } catch (e) { err("o_collection", e); }
+  },
+  /// Two-step delete: the first press arms every delete control for that
+  /// collection (visible label change + status line), the second press
+  /// executes. Naming the collection in the armed label is what makes the
+  /// confirmation meaningful rather than a generic dialog.
+  _deleteButtons(name) {
+    const all = Array.from(document.querySelectorAll("[data-collection-delete]"));
+    const matches = all.filter(button => button.dataset.collectionDelete === name);
+    if (!$("co-delete") || v("co_name").trim() === name) matches.push($("co-delete"));
+    return matches;
+  },
+  _armDelete(name, armed) {
+    for (const button of this._deleteButtons(name)) {
+      if (armed) {
+        if (!button.dataset.idleLabel) button.dataset.idleLabel = button.textContent.trim();
+        button.textContent = "Confirm delete " + name + "?";
+        button.setAttribute("aria-describedby", "co_status");
+      } else {
+        button.textContent = button.dataset.idleLabel || "Delete";
+        button.removeAttribute("aria-describedby");
+        delete button.dataset.idleLabel;
+      }
+      button.classList.toggle("collection-arm", armed);
+    }
+  },
+  async del(name = v("co_name")) {
+    if (!name.trim()) { this._status("Enter a collection name to delete."); return; }
+    if (this.armedDelete !== name) {
+      this.armedDelete = name;
+      this._armDelete(name, true);
+      this._status("Press Delete again to remove the collection " + name + " — its exchanges, findings and tasks are never touched.");
+      return;
+    }
+    try {
+      await api("/api/collection", { op: "delete", name });
+      this.armedDelete = null;
+      this._armDelete(name, false);
+      this._status("Deleted collection " + name + ".");
+      await this.run();
+    } catch (e) { this._armDelete(name, false); err("o_collection", e); }
+  },
+  /// Honest missing-capability path: this endpoint resolves names and refuses
+  /// to mint one, and there is no create op to call. Say so, and name the
+  /// command that does the job today.
+  async create() {
+    const name = v("co_name").trim();
+    if (!name) { this._status("Enter a name for the new collection."); return; }
+    let existing = [];
+    try { existing = (await api("/api/collection", { op: "list" })).collections.map(c => c.name); }
+    catch (e) { err("o_collection", e); return; }
+    if (existing.includes(name)) { this._status("A collection named " + name + " already exists — add members to it."); return; }
+    out("o_collection", '<div class="notice" role="status">'
+      + "<b>This workbench cannot create a collection.</b> The web <code>/api/collection</code> endpoint resolves names and "
+      + "deliberately refuses to mint one (so a typo cannot silently absorb an item), and it exposes no create operation. "
+      + "Create it from the CLI instead:<br><code>camio collection new " + esc(name) + "</code><br>"
+      + "then add members here — the list refreshes as soon as it exists.</div>");
+    this._status("Create “" + name + "” with: camio collection new " + name);
+  },
+  async enter() { await this.run(); }
 };
-
 S.baseline = {
   html: pageHead("Baselines", "Pin a stored exchange as a baseline, then diff later exchanges against it to see what changed.")
     + '<div class="card"><div class="row"><div><label for="bl_name">Name</label><input id="bl_name" placeholder="prod"></div>'
@@ -1475,10 +2567,10 @@ S.status = {
     '<div class="hero-compact"><div>',
     '<div class="eyebrow"><span class="pulse" aria-hidden="true"></span>Workspace overview</div>',
     '<h1 id="overview-name" tabindex="-1">Local workspace</h1><p class="hint" id="overview-hint">Review traffic and evidence stored in this project.</p>',
-    '<div class="hero-actions"><button class="go" data-go="import">Import traffic</button><button class="ghost" data-go="replay">Open Repeater</button><button class="ghost" data-go="history">Browse history <span class="arrow" aria-hidden="true">→</span></button></div></div>',
+    '<div class="hero-actions"><button class="go" data-go="import">Import traffic</button><button class="ghost" data-go="replay">Open Repeater</button><button class="ghost" data-go="history">Browse history <svg class="ico arrow" viewBox="0 0 16 16" aria-hidden="true" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h9M9 5l3 3-3 3"/></svg></button></div></div>',
     '<div class="instrument"><div class="term-bar"><span></span><span></span><span></span><i>Request transport</i></div><dl id="overview-transport"><dt>Status</dt><dd>Connecting…</dd></dl></div></div>',
-    '<div class="metrics" id="metrics" aria-label="Workspace totals"></div>',
-    '<div id="overview-severity" aria-label="Findings by severity"></div>',
+    '<div class="metrics" id="metrics" role="group" aria-label="Workspace totals"></div>',
+    '<div id="overview-severity" role="group" aria-label="Findings by severity"></div>',
     '<div class="dashboard-lower"><div class="panel"><div class="panel-head"><h2>Recent traffic</h2><button class="ghost small" data-go="history">View history</button></div><div id="overview-traffic"></div></div>',
     '<div class="panel"><div class="panel-head"><h2>Review tasks</h2><button class="ghost small" data-go="tasks">View tasks</button></div><div class="panel-body task-list" id="overview-tasks"></div></div></div>'
   ].join(""),
@@ -1497,7 +2589,7 @@ S.status = {
         ["integrations", "Imported artifacts", workspace.artifacts, "plug"],
         ["library", "Saved exchanges", workspace.saved_exchanges, "bookmark"]
       ].map(([view, label, count, ico]) =>
-        '<button class="metric" data-go="' + view + '"><span class="metric-head">' + iconSvg(ico) + '<span class="arrow" aria-hidden="true">↗</span></span>'
+        '<button class="metric" data-go="' + view + '"><span class="metric-head">' + iconSvg(ico) + '<svg class="ico arrow" viewBox="0 0 16 16" aria-hidden="true" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11L11 5M6 5h5v5"/></svg></span>'
         + "<strong>" + Number(count).toLocaleString() + "</strong><small>" + label + "</small></button>").join(""));
       const sev = data.severity_counts || [];
       out("overview-severity", sev.length
@@ -1638,7 +2730,7 @@ S.scan = {
     + '<div><label for="sc_limit">Exchanges to examine</label><input id="sc_limit" type="number" min="1" max="1000" value="200"></div></div>'
     + '<label class="chk"><input type="checkbox" id="sc_save" checked> Add findings to triage</label><div class="toolbar"><button class="go" data-action="scan.run">Start review</button>'
     + '<button class="ghost" data-go="tasks">View tasks</button></div></div><div id="o_scan"></div>'
-    + '<div class="card"><h3>One-shot scan</h3>'
+    + '<div class="card"><h2 class="sub">One-shot scan</h2>'
     + '<p class="hint">A synchronous scan that returns its findings in the page. The background review above is versioned and cancellable; this one answers immediately and can be narrowed by check.</p>'
     + '<div class="row"><div class="grow"><label for="sc_only">Only these checks (comma-separated ids)</label><input id="sc_only" class="mono" placeholder="missing-security-headers,sensitive-path-exposure"></div>'
     + '<div class="grow"><label for="sc_exclude">Exclude these checks</label><input id="sc_exclude" class="mono"></div>'
@@ -1698,7 +2790,8 @@ S.tasks = {
     + '<div class="toolbar" id="task-report-controls" hidden><label class="sr-only" for="task-report-format">Review report format</label><select id="task-report-format" class="toolbar-select">'
     + '<option value="markdown">Markdown</option><option value="json">JSON</option><option value="html">HTML</option><option value="sarif">SARIF</option></select>'
     + '<button class="ghost" data-action="tasks.report">Export run report</button><button class="ghost" data-action="tasks.bundle">Export evidence bundle</button>'
-    + '<span id="task-report-feedback" role="status"></span></div><div class="out" id="o_tasks"></div>',
+    + '<span id="task-report-feedback" role="status"></span></div>'
+    + '<p class="statusline" id="task-live" role="status" aria-live="polite"></p><div class="out" id="o_tasks"></div>',
   selected: null,
   offset: 0,
   nextOffset: null,
@@ -1709,7 +2802,17 @@ S.tasks = {
     this.polling = true;
     try {
       const data = await api("review/tasks", {});
+      const wasActive = this.active;
       this.active = data.tasks.some(task => ["pending", "running"].includes(task.state));
+      // Announce a *transition*, not every poll: a live region that restates
+      // "running, 3 of 12" every 1.2 s is noise, and one that never speaks
+      // hides the only moment that matters.
+      if (wasActive !== undefined && wasActive !== this.active) {
+        const label = this.active ? "A review is running." : "No review is running.";
+        const live = $("task-live");
+        if (live) live.textContent = label;
+        announce(label);
+      }
       const listing = data.tasks.length ? taskLinks(data.tasks) : '<div class="empty"><p>No review runs yet.</p></div>';
       if (listing !== this.lastListing) {
         out("task-list", listing);
@@ -1731,7 +2834,7 @@ S.tasks = {
     $("task-report-controls").hidden = active;
     $("previous-review-results").hidden = this.offset === 0;
     $("next-review-results").hidden = next_offset === null;
-    const details = '<div class="card"><h3>Passive review #' + esc(task.id) + " " + badge(task.state) + "</h3>"
+    const details = '<div class="card"><h2 class="sub">Passive review #' + esc(task.id) + " " + badge(task.state) + "</h2>"
       + '<progress aria-label="Exchanges examined" max="' + esc(task.limit) + '" value="' + esc(task.examined) + '"></progress><p class="statusline">'
       + esc(task.examined) + " examined · " + esc(task.scanned) + " matched · " + esc(task.findings) + " findings"
       + (task.skipped_large ? " · " + task.skipped_large + " oversized exchanges skipped" : "")
@@ -1967,9 +3070,11 @@ S.findings = {
     if (!finding) return;
     this.selected = id;
     $("finding-editor").hidden = false;
-    out("finding-editor", '<div class="card"><h3>Triage #' + esc(id) + " · " + esc(finding.title) + '</h3><label for="edit-state">Status</label>'
+    out("finding-editor", '<div class="card"><h2 class="sub">Triage #' + esc(id) + " · " + esc(finding.title) + '</h2><label for="edit-state">Status</label>'
       + '<select id="edit-state">' + stateOptions(finding.state) + '</select><label for="edit-note">Review notes</label><textarea id="edit-note" maxlength="4096">'
-      + esc(finding.note) + '</textarea><div class="toolbar"><button class="go" data-action="findings.save">Save triage</button><button class="ghost" data-action="findings.close">Close</button></div><div id="triage-status" role="status"></div></div>');
+      + esc(finding.note) + '</textarea><div class="toolbar"><button class="go" data-action="findings.save">Save triage</button>'
+      + '<button class="ghost" data-retest-finding="' + esc(id) + '">Retest this finding</button>'
+      + '<button class="ghost" data-action="findings.close">Close</button></div><div id="triage-status" role="status"></div></div>');
     $("edit-state").focus();
   },
   close() { $("finding-editor").hidden = true; this.selected = null; },
@@ -2002,7 +3107,7 @@ S.import = {
       const content = await selectedText("im_file", "im_content");
       out("o_import", loading);
       const result = await api("import", { content, save, format: v("im_format"), base: v("im_base") });
-      out("o_import", '<div class="card"><h3>' + esc(result.format) + " · " + esc(result.imported) + " exchanges</h3><p>" + (save ? result.stored + " stored" : "Preview")
+      out("o_import", '<div class="card"><h2 class="sub">' + esc(result.format) + " · " + esc(result.imported) + " exchanges</h2><p>" + (save ? result.stored + " stored" : "Preview")
         + "</p>" + (result.warnings.length ? "<ul>" + result.warnings.map(warning => "<li>" + esc(warning) + "</li>").join("") + "</ul>" : "") + "</div>");
       if (save) { S.history.result = null; S.query.result = null; }
       announce(save ? result.stored + " exchanges imported" : "Archive preview loaded");
@@ -2039,7 +3144,7 @@ S.integrations = {
     const content = await selectedText("tool-file", "tool-content");
     out("o_integrations", loading);
     const result = await api("artifacts/import", { format: v("tool-format"), version: v("tool-version") || null, content, save });
-    out("o_integrations", '<div class="card"><h3>' + esc(titleCase(result.format)) + " evidence</h3><p>" + result.records + " records · " + result.skipped + " skipped"
+    out("o_integrations", '<div class="card"><h2 class="sub">' + esc(titleCase(result.format)) + " evidence</h2><p>" + result.records + " records · " + result.skipped + " skipped"
       + (result.existing ? " · Already stored" : result.artifact_id ? " · Stored" : " · Preview") + '</p><p class="mono hint">SHA-256 ' + esc(result.sha256) + "</p>"
       + (result.warnings.length ? "<ul>" + result.warnings.map(warning => "<li>" + esc(warning) + "</li>").join("") + "</ul>" : "")
       + (result.sample.length ? observationTable(result.sample) : "") + "</div>");
@@ -2070,7 +3175,7 @@ S.integrations = {
   async details() {
     const result = await api("artifacts/observations", { id: this.selected, before: this.cursor });
     this.nextObservation = result.next_before;
-    out("artifact-details", '<div class="card"><h3>Artifact #' + esc(this.selected) + '</h3><div class="toolbar">'
+    out("artifact-details", '<div class="card"><h2 class="sub">Artifact #' + esc(this.selected) + '</h2><div class="toolbar">'
       + button("Download original", 'data-action="integrations.raw"')
       + (this.cursor ? button("Newest observations", 'data-action="integrations.latestObservations"') : "")
       + (result.next_before ? button("Older observations", 'data-action="integrations.moreObservations"') : "")
@@ -2255,7 +3360,7 @@ S.analyze = {
   async run() {
     const result = await api("analyze-js", { code: v("js-source") });
     const items = values => values.length ? "<ul>" + values.map(value => "<li>" + esc(value) + "</li>").join("") + "</ul>" : '<p class="hint">None detected.</p>';
-    out("o_analyze", '<div class="split-pane"><div class="pane-box"><h3>Secret categories</h3>' + items(result.secrets) + '</div><div class="pane-box"><h3>Referenced paths</h3>' + items(result.endpoints) + "</div></div>");
+    out("o_analyze", '<div class="split-pane"><div class="pane-box"><h2 class="sub">Secret categories</h2>' + items(result.secrets) + '</div><div class="pane-box"><h2 class="sub">Referenced paths</h2>' + items(result.endpoints) + "</div></div>");
   }
 };
 
@@ -2281,7 +3386,7 @@ S.policy = {
     + '<div><label for="fp_format">Render as</label><select id="fp_format"><option value="user-js" selected>Firefox prefs (user.js)</option><option value="camoufox">Camoufox engine config</option><option value="json">Full profile (JSON)</option></select></div>'
     + '<div><label for="fp_os">OS persona</label><select id="fp_os"><option value="">default (windows)</option><option value="windows">windows</option><option value="macos">macos</option><option value="linux">linux</option></select></div>'
     + '<div class="btn-row-end"><button class="go" data-action="policy.run">Render policy</button></div></div></div><div class="out" id="o_policy"></div>'
-    + '<div class="card"><h3>Random persona pool</h3>'
+    + '<div class="card"><h2 class="sub">Random persona pool</h2>'
     + '<p class="hint">A coherent OS, GPU, hardware and screen drawn from real-world distributions. A fixed seed reproduces the same identities; without one each run is a fresh, unpredictable set.</p>'
     + '<div class="row"><div><label for="fp_count">Count (≤50)</label><input id="fp_count" type="number" value="3" min="1" max="50"></div>'
     + '<div><label for="fp_seed">Seed (optional)</label><input id="fp_seed" class="mono"></div>'
@@ -2373,14 +3478,14 @@ S.projects = {
 
 S.settings = {
   html: pageHead("Workspace settings", "Manage project identity, interface density, motion preferences, and local storage.")
-    + '<div class="card"><h3>Project</h3><label for="workspace-input">Workspace name</label>'
+    + '<div class="card"><h2 class="sub">Project</h2><label for="workspace-input">Workspace name</label>'
     + '<div class="row"><div class="grow"><input id="workspace-input" maxlength="120"></div>'
     + '<div class="btn-row-end"><button class="go" data-action="settings.rename">Save name</button></div></div><div class="out" id="o_settings"></div></div>'
-    + '<div class="card"><h3>Interface</h3><div class="chk-stack">'
+    + '<div class="card"><h2 class="sub">Interface</h2><div class="chk-stack">'
     + '<label class="chk"><input id="reduce-motion" type="checkbox"> Reduce motion (disables background animation &amp; transitions)</label>'
     + '<label class="chk"><input id="compact-density" type="checkbox"> Compact density (tighter padding for high-volume tables)</label>'
     + '</div></div>'
-    + '<div class="card"><h3>Local store</h3><div class="mono" id="settings-db">Connecting…</div></div>',
+    + '<div class="card"><h2 class="sub">Local store</h2><div class="mono" id="settings-db">Connecting…</div></div>',
   async enter() {
     $("reduce-motion").checked = document.documentElement.dataset.motion === "reduced";
     $("compact-density").checked = document.documentElement.dataset.density === "compact";
@@ -2724,6 +3829,17 @@ async function act(target, run, errorId) {
 }
 
 document.addEventListener("click", event => {
+  // The skip link must move focus, not navigate: `#main` is also the app's hash
+  // namespace, so following the href hands the router a hash that names no
+  // surface and it "helpfully" bounces the operator back to Overview — the one
+  // panel the skip link was trying to get them out from behind.
+  const skip = event.target.closest("a.skip");
+  if (skip) {
+    event.preventDefault();
+    const main = $("main");
+    if (main) { main.focus({ preventScroll: true }); window.scrollTo(0, 0); }
+    return;
+  }
   const target = event.target.closest("button");
   if (!target) return;
   const data = target.dataset;
@@ -2837,6 +3953,33 @@ document.addEventListener("click", event => {
     $("inspector").close(); show("activescan"); if ($("as_url")) $("as_url").value = data.sendActivescan;
   } else if (data.sendCopilot) {
     $("inspector").close(); show("copilot"); if ($("cp_ex")) $("cp_ex").value = data.sendCopilot;
+  } else if (data.wfPalette) {
+    // The keyboard path of the palette: activate = append at the next free
+    // slot. The drag path is handled by the canvas drop listener.
+    S.wfbuilder._ensure();
+    S.wfbuilder.addStep(data.wfPalette);
+  } else if (data.wfMove) {
+    const [id, direction] = data.wfMove.split("|");
+    S.wfbuilder.moveNode(id, direction);
+  } else if (data.wfDelete) {
+    S.wfbuilder.deleteNode(data.wfDelete);
+  } else if (data.wfEdit) {
+    S.wfbuilder.editNode(data.wfEdit);
+  } else if (data.wfUnlink) {
+    S.wfbuilder.unlink(data.wfUnlink);
+  } else if (data.collectionShow) {
+    $("co_name").value = data.collectionShow;
+    S.collection.show();
+  } else if (data.collectionDelete) {
+    S.collection.del(data.collectionDelete);
+  } else if (data.collectionRemove) {
+    S.collection.removeMember(data.collectionRemove, data.collectionKind, Number(data.collectionId));
+  } else if (data.retestFinding) {
+    // The findings → retest hand-off: carry the id, then let the operator make
+    // the send decision on the retest surface (the server requires confirm).
+    S.retest.openFor(Number(data.retestFinding));
+  } else if (data.replayBodyMode) {
+    S.replay.setBodyMode(data.replayBodyMode);
   }
 });
 
@@ -2862,6 +4005,9 @@ document.addEventListener("input", event => {
   if (event.target.id === "nav-filter") {
     renderNav(event.target.value);
   }
+  // The JSON mirror drives the canvas, so a keystroke there re-renders it —
+  // debounced, because a paste of a large document is one event, not sixty.
+  if (event.target.id === "wf_doc") { if (S.wfbuilder.doc) wfSync(); else S.wfbuilder._ensure(); }
   if (event.target.id === "workflow-json") {
     S.workflows.jsonDirty = true;
     S.workflows.sync();
@@ -2943,8 +4089,8 @@ S.profiles = {
     + '<button class="go" data-action="profiles.preview">Preview profile</button></div></div>'
     + '<p class="hint">A seeded persona is reproducible: the same seed rebuilds the same identity, so a session can be re-run or shared. Without one, each roll is a fresh, unpredictable one — the same identity twice is a pattern.</p>'
     + '</div>'
-    + '<div class="card"><h3>Profile</h3><div id="prof-preview">' + loading + '</div></div>'
-    + '<div class="card"><h3>Launch</h3><div class="row">'
+    + '<div class="card"><h2 class="sub">Profile</h2><div id="prof-preview">' + loading + '</div></div>'
+    + '<div class="card"><h2 class="sub">Launch</h2><div class="row">'
     + '<div class="grow"><label for="prof_url">URL</label><input id="prof_url" class="mono" placeholder="https://app.example.com/"></div>'
     + '<div class="narrow"><label for="prof_name">Profile dir</label><input id="prof_name" class="mono" value="default"></div>'
     + '<div class="btn-row-end"><button class="go" data-action="profiles.launch">Launch with this identity</button></div></div>'
@@ -3138,8 +4284,8 @@ S.analyzejs = {
     out("o_analyzejs", loading);
     try {
       const j = await api("analyzejs", { body: v("aj_body") });
-      out("o_analyzejs", '<div class="split-pane"><div class="pane-box"><h3>Secret categories</h3>' + ulList(j.secrets || [])
-        + '</div><div class="pane-box"><h3>Referenced endpoints</h3>' + ulList(j.endpoints || []) + "</div></div>");
+      out("o_analyzejs", '<div class="split-pane"><div class="pane-box"><h2 class="sub">Secret categories</h2>' + ulList(j.secrets || [])
+        + '</div><div class="pane-box"><h2 class="sub">Referenced endpoints</h2>' + ulList(j.endpoints || []) + "</div></div>");
     } catch (e) { err("o_analyzejs", e); }
   }
 };
@@ -3163,7 +4309,7 @@ S.macros = {
 S.libraryapi = {
   html: pageHead("Library", "Saved exchanges and saved CamioQL queries — the REST surface behind the inspector bookmarks.")
     + '<div class="card"><div class="toolbar"><button class="go" data-action="libraryapi.list">Refresh library</button></div><div id="o_libraryapi"></div></div>'
-    + '<div class="card"><h3>Save an exchange</h3><div class="row">'
+    + '<div class="card"><h2 class="sub">Save an exchange</h2><div class="row">'
     + '<div class="narrow"><label for="sv_id">Exchange id</label><input id="sv_id" type="number" min="1" placeholder="42"></div>'
     + '<div><label for="sv_label">Label</label><input id="sv_label" maxlength="120" placeholder="auth-bypass"></div>'
     + '<div><label for="sv_note">Note</label><input id="sv_note" maxlength="4096" placeholder="why this exchange matters"></div></div>'
