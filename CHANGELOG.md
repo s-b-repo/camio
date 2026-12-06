@@ -4,7 +4,14 @@ All notable changes to Camio are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project uses semantic
 versioning once it reaches 1.0.
 
-## [Unreleased]
+## [0.7.0] — 2026-12-06
+
+Camio can now **chain attacks end to end** — step 2 is built from step 1's
+response, not from the state the chain started in — and the managed browser
+presents as a stock install instead of a fork. Underneath, a full security audit
+of every crate, with the findings that need design changes recorded rather than
+silently dropped. All four front ends (CLI, web workbench, desktop app, MCP) run
+the same chains behind the same gate.
 
 ### Added
 
