@@ -102,12 +102,18 @@ pub fn extract_from_exchange(
                 }
             }
             TokenExtractor::Regex { var, pattern } => {
-                if let Ok(re) = Regex::new(pattern) {
-                    if let Some(caps) = re.captures(&body_text) {
-                        if let Some(m) = caps.get(1).or_else(|| caps.get(0)) {
-                            vars.insert(var.clone(), m.as_str().to_string());
+                match Regex::new(pattern) {
+                    Ok(re) => {
+                        if let Some(caps) = re.captures(&body_text) {
+                            if let Some(m) = caps.get(1).or_else(|| caps.get(0)) {
+                                vars.insert(var.clone(), m.as_str().to_string());
+                            }
                         }
                     }
+                    // A rule whose pattern will not compile leaves its variable
+                    // unresolved, and the flow then fails downstream with a
+                    // message that does not mention the regex — name it.
+                    Err(e) => eprintln!("camio: extractor for `{var}` has an invalid regex: {e}"),
                 }
             }
         }

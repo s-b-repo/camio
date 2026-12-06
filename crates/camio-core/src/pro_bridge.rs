@@ -15,6 +15,11 @@ use std::process::{Command, Stdio};
 
 const MAX_PRO_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Wall-clock budget for one `camio-pro ipc` call. A hung child used to block
+/// the calling thread forever — the UI and MCP server both call in from their
+/// own single thread, so a hang froze the surface with no way out.
+const PRO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProStatus {
     pub available: bool,
@@ -174,12 +179,12 @@ fn invoke_pro(payload: &Value) -> Result<Value, String> {
         .spawn()
         .map_err(|e| format!("launching {}: {e}", bin.display()))?;
 
-    let input = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let input = serde_json::to_vec(payload).map_err(|e| crate::error_text(&e))?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let (out_bytes, err_bytes) = std::thread::scope(|s| {
+    let (out_bytes, out_truncated, err_bytes) = std::thread::scope(|s| {
         let in_handle = s.spawn(move || {
             if let Some(mut pipe) = stdin {
                 // audit-allow: B5 — write failure surfaces via child status/stdout
@@ -194,20 +199,78 @@ fn invoke_pro(payload: &Value) -> Result<Value, String> {
             }
             buf
         });
-        let mut out = Vec::new();
-        if let Some(pipe) = stdout {
-            // audit-allow: B5 — EOF/short read handled below on parse
-            let _ = pipe.take(MAX_PRO_OUTPUT_BYTES as u64).read_to_end(&mut out);
-        }
+        let out_handle = s.spawn(move || -> (Vec<u8>, bool) {
+            let mut out = Vec::new();
+            let Some(pipe) = stdout else {
+                return (out, false);
+            };
+            // `Take::limit()` reports the **remaining** allowance, not what was used:
+            // `Read::read` decrements it, so a *successful* read of output
+            // smaller than the cap leaves `limit() > 0`, and a child that hits
+            // the cap leaves `limit() == 0`.
+            //
+            // The test is therefore `== 0`, and it was inverted. That was a
+            // two-sided bug: every successful `camio-pro` call reported
+            // "produced more than 32 MiB bytes of output" and failed
+            // (`pro_status`, `generate_management_pdf`, `team_discover`,
+            // `team_sync`), while genuinely oversized output reported *no*
+            // truncation and a **truncated JSON document was silently parsed** —
+            // the exact failure the flag exists to prevent.
+            //
+            // The pipe is then drained: `take` stops at the cap and returns,
+            // leaving the child blocked writing into a full pipe until the
+            // 120 s reap kills it (see `drain_after_cap`).
+            let mut limited = pipe.take(MAX_PRO_OUTPUT_BYTES as u64);
+            // audit-allow: B5 — a read failure leaves `out` short, which the
+            // truncation flag and the parse below both catch.
+            let _ = limited.read_to_end(&mut out);
+            let truncated = limited.limit() == 0;
+            if truncated {
+                // Keep reading and discard: the child must be able to finish
+                // writing so it exits on its own instead of hanging for the
+                // full timeout. `plugins::drain_capped` already does this.
+                let mut sink = Vec::new();
+                let _ = limited.take(64 * 1024 * 1024).read_to_end(&mut sink);
+            }
+            (out, truncated)
+        });
         // audit-allow: B5
         let _ = in_handle.join();
         let err = err_handle.join().unwrap_or_default();
-        (out, err)
+        let (out, truncated) = out_handle.join().unwrap_or_default();
+        (out, truncated, err)
     });
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("waiting on camio-pro: {e}"))?;
+    // Wait with a wall-clock budget instead of blocking forever: a child that
+    // hangs (or never closes its stdout) used to pin this thread permanently.
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if start.elapsed() >= PRO_TIMEOUT {
+                    crate::reap(&mut child);
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("waiting on camio-pro: {e}")),
+        }
+    };
+    if out_truncated {
+        return Err(format!(
+            "camio-pro produced more than {MAX_PRO_OUTPUT_BYTES} bytes of output"
+        ));
+    }
+    let status = match status {
+        Some(status) => status,
+        None => {
+            return Err(format!(
+                "camio-pro did not finish within {}s and was terminated",
+                PRO_TIMEOUT.as_secs()
+            ));
+        }
+    };
     let parsed: Value = serde_json::from_slice(&out_bytes).map_err(|_| {
         let err_msg = String::from_utf8_lossy(&err_bytes).trim().to_string();
         if err_msg.is_empty() {

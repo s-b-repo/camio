@@ -17,4 +17,7 @@ sha2.workspace = true
 # Hardened XML reader for enumerating XML-body injection points (F10). Same
 # pinned 0.41 the importer uses (RUSTSEC-2026-0194/0195 fixed).
 quick-xml.workspace = true
+# Canonical URL parsing for the chain runner's redirect signal (plan §16 "one
+# canonical parser"). Same pinned 2.5.4 already in the workspace tree.
+url.workspace = true
 regex.workspace = true

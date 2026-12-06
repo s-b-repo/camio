@@ -26,7 +26,7 @@ pub mod ws;
 
 /// The pinned Camoufox release Camio is built and tested against. Bump this in
 /// lock-step with `camio_core::ALIGNED_FIREFOX_MAJOR`.
-pub const PINNED_VERSION: &str = "158.0.1-beta.41";
+pub const PINNED_VERSION: &str = camio_core::PINNED_CAMOUFOX_VERSION;
 
 /// Build the release asset name for the current platform/arch.
 pub fn asset_name() -> Result<String> {
@@ -233,7 +233,34 @@ pub struct LaunchOptions {
     /// Enable the WebDriver BiDi remote agent on this loopback port so Camio can
     /// connect and capture/intercept traffic (plan §5, F05). `None` leaves it off.
     pub remote_debugging_port: Option<u16>,
+    /// Open the initial URL in a kiosk-style app window rather than a normal
+    /// browsing window. Used by `camio app`, which wraps the local workbench UI
+    /// in a native-feeling window with no browser chrome.
+    pub app_window: bool,
 }
+
+/// Environment variables the launched browser is allowed to inherit.
+///
+/// A browser needs very little from the process that starts it, and everything
+/// else it inherits is a secret it did not ask for. The list is therefore an
+/// allowlist, not a blocklist — see [`Camoufox::build_command`].
+///
+/// `HOME` is the browser's own profile root, `PATH` lets it spawn helper
+/// processes, `DISPLAY`/`WAYLAND_DISPLAY` put it on the operator's screen, and
+/// `XDG_*` are how it finds its session, runtime and data directories.
+pub const BROWSER_ENV_PASSTHROUGH: &[&str] = &[
+    "HOME",
+    "PATH",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_SESSION_TYPE",
+    "LANG",
+    "LC_ALL",
+];
 
 /// A located Camoufox installation.
 #[derive(Debug, Clone)]
@@ -278,6 +305,12 @@ impl Camoufox {
         if opts.headless {
             cmd.arg("-headless");
         }
+        if opts.app_window {
+            // Firefox/Camoufox kiosk mode: one full-window URL, no chrome. This
+            // is what makes the local workbench feel like a desktop app rather
+            // than a tab.
+            cmd.arg("-kiosk");
+        }
         if let Some(port) = opts.remote_debugging_port {
             // Firefox/Camoufox remote agent: serves WebDriver BiDi on loopback
             // at ws://127.0.0.1:<port>/session for Camio's capture transport.
@@ -293,6 +326,42 @@ impl Camoufox {
         }
         // Timezone also via TZ so OS-level calls agree with the persona.
         cmd.env("TZ", &profile.persona.timezone);
+        // The browser is handed an explicit environment, not the parent's.
+        //
+        // It inherited everything: an AI provider key, `HTTPS_PROXY` /
+        // `ALL_PROXY` credentials, CI tokens, `SSH_AUTH_SOCK` — all of it
+        // reaching the process that will render untrusted pages and run any
+        // extension the profile carries. That is a secret-exposure path that
+        // exists only because nobody wrote it down: nothing the browser needs
+        // comes from the operator's shell.
+        //
+        // The passthrough list is what a browser actually needs to *display*
+        // (HOME for its own profile root, PATH to find its child processes,
+        // DISPLAY/WAYLAND_DISPLAY and XDG_* for the window) plus the persona's
+        // TZ. Everything else — every credential-shaped variable — is dropped.
+        for name in BROWSER_ENV_PASSTHROUGH {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd.env_remove("CAMIO_AI_KEY");
+        cmd.env_remove("CAMIO_BACKUP_PASSPHRASE");
+        cmd.env_remove("CAMIO_TEAM_SECRET");
+        cmd.env_remove("CAMIO_PRO_LICENSE");
+        // An upstream proxy's credentials are the operator's egress choice, so
+        // `HTTP_PROXY`/`ALL_PROXY` are *not* in the passthrough list above —
+        // silently rerouting the browser's traffic through a credential-bearing
+        // proxy is exactly the kind of indirect leak this prevents.
+        for proxy_var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(proxy_var);
+        }
         cmd
     }
 

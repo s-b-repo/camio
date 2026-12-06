@@ -165,7 +165,8 @@ impl AiClient {
         let resp = rb
             .send()
             .await
-            .map_err(|e| AiError::Transport(e.to_string()))?;
+            // `{e:#}` keeps anyhow's context chain.
+            .map_err(|e| AiError::Transport(format!("{e:#}")))?;
 
         let status = resp.status().as_u16();
 

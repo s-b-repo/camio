@@ -143,9 +143,16 @@ impl Store {
     pub fn save_query(&self, name: &str, expression: &str) -> Result<()> {
         let name = name.trim();
         let expression = expression.trim();
+        // A plain name: the stored value is shown in every UI and exported into
+        // reports, and separators make it look like a path (or a traversal)
+        // when it is only a label.
         ensure!(
-            !name.is_empty() && name.len() <= 100 && !name.contains(char::is_control),
-            "enter a query name of up to 100 bytes"
+            !name.is_empty()
+                && name.len() <= 100
+                && !name.contains(char::is_control)
+                && !name.contains('/')
+                && !name.contains('\\'),
+            "enter a query name of up to 100 bytes, without path separators"
         );
         ensure!(
             !expression.is_empty() && expression.len() <= 1024,

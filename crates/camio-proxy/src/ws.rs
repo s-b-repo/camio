@@ -27,6 +27,15 @@ pub struct Frame {
     pub fin: bool,
     /// Preserved RSV1..RSV3 bits (`first_byte & 0x70`).
     pub rsv: u8,
+    /// The frame exactly as it arrived on the wire, mask and all.
+    ///
+    /// This is what makes an *unedited* frame byte-identical on the way out.
+    /// Re-encoding it instead re-masks a client frame with whatever key the
+    /// encoder happens to use, which discards the client's per-frame random mask
+    /// — RFC 6455 §5.3 masks exist precisely so frames are not stable
+    /// ciphertext, so a constant mask is a traffic-analysis tell — and corrupts
+    /// a client frame that arrived *unmasked* into masked garbage.
+    pub wire: Vec<u8>,
 }
 
 impl Frame {
@@ -108,7 +117,10 @@ pub fn incomplete_frame_len(bytes: &[u8]) -> Option<usize> {
             if n > MAX_EDITABLE_PAYLOAD as u64 {
                 return None; // handled as oversized passthrough
             }
-            n as usize
+            // A declared length above `u32::MAX` wraps to a small `usize` on a
+            // 32-bit target, so the frame would be decoded from a truncated
+            // length. `try_from` makes that impossible.
+            usize::try_from(n).ok()?
         }
         other => other,
     };
@@ -179,7 +191,7 @@ pub fn decode_frames(bytes: &[u8], from_server: bool) -> (Vec<Frame>, usize) {
                     // allocating for a hostile frame.
                     return (out, offset);
                 }
-                n as usize
+                usize::try_from(n).unwrap_or(usize::MAX)
             }
             other => other,
         };
@@ -200,6 +212,9 @@ pub fn decode_frames(bytes: &[u8], from_server: bool) -> (Vec<Frame>, usize) {
                 *b ^= mask[i % 4];
             }
         }
+        // Keep the original bytes: an unedited frame must go out exactly as it
+        // came in, mask key included.
+        let wire = bytes[offset..cursor + payload_len].to_vec();
         offset = cursor + payload_len;
         out.push(Frame {
             from_server,
@@ -207,6 +222,7 @@ pub fn decode_frames(bytes: &[u8], from_server: bool) -> (Vec<Frame>, usize) {
             payload,
             fin,
             rsv,
+            wire,
         });
     }
     (out, offset)
@@ -295,7 +311,10 @@ pub fn rewrite_frames(
                 continue;
             }
         }
-        out.extend_from_slice(&frame.encode());
+        // Nothing was edited, so forward the original bytes verbatim — the
+        // client's own mask key and the exact framing it chose. Only an edited
+        // payload is re-framed.
+        out.extend_from_slice(&frame.wire);
     }
     // Bytes that are not frame data (a probe, garbage after the upgrade) are
     // forwarded verbatim instead of being buffered forever — EXCEPT an oversized
@@ -399,6 +418,60 @@ mod tests {
         assert_eq!(out, binary, "binary frames must not be edited");
     }
 
+    /// The defect this pins: a client frame's **own mask key** must survive the
+    /// relay. Re-encoding an unedited frame re-masked it with the encoder's key,
+    /// so every client→server frame left with a fixed mask — RFC 6455 §5.3's
+    /// whole purpose is that frames are not stable ciphertext — and a client
+    /// frame that arrived *unmasked* was corrupted into masked garbage.
+    #[test]
+    fn an_unedited_frame_keeps_its_own_mask_key() {
+        // Build a masked text frame with a distinctive, non-default key.
+        let payload = b"secret";
+        let mask_key = [0xde, 0xad, 0xbe, 0xef];
+        let mut wire = Vec::new();
+        wire.push(0x81); // FIN + opcode 1 (text)
+        wire.push(0x80 | payload.len() as u8); // MASK bit + length
+        wire.extend_from_slice(&mask_key);
+        for (i, b) in payload.iter().enumerate() {
+            wire.push(b ^ mask_key[i % 4]);
+        }
+        let (frames, consumed) = decode_frames(&wire, false);
+        assert_eq!(consumed, wire.len());
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, payload);
+
+        let (out, _) = rewrite_frames(&wire, false, &PassthroughEditor);
+        // Byte-identical, mask key included.
+        assert_eq!(out, wire);
+        assert_eq!(&out[2..6], &mask_key, "the client's mask key was replaced");
+        // And the *old* behaviour differs here: re-encoding with the encoder's
+        // own key produces different bytes for the same payload, which is
+        // exactly the tell this removes.
+        let re_encoded = frames[0].encode();
+        assert_ne!(
+            re_encoded, wire,
+            "re-encoding must not be what the passthrough path does"
+        );
+    }
+
+    /// An *edited* frame is still re-framed, so interception keeps working —
+    /// the fix only changes what happens when nothing was edited.
+    #[test]
+    fn an_edited_frame_is_still_re_framed() {
+        struct SwapEditor;
+        impl FrameEditor for SwapEditor {
+            // audit-allow: B13
+            fn edit(&self, _frame: &Frame) -> Option<Vec<u8>> {
+                Some(b"replaced".to_vec())
+            }
+        }
+        let wire = client_frame(b"original");
+        let (out, consumed) = rewrite_frames(&wire, false, &SwapEditor);
+        assert_eq!(consumed, wire.len());
+        assert_eq!(out, client_frame(b"replaced"));
+        assert_ne!(out, wire);
+    }
+
     #[test]
     fn passthrough_is_byte_identical() {
         let wire = client_frame(b"untouched");
@@ -414,6 +487,7 @@ mod tests {
             payload: b"line one\nline two\tend".to_vec(),
             fin: true,
             rsv: 0,
+            wire: b"line one\nline two\tend".to_vec(),
         };
         let preview = frame.preview(40);
         assert!(!preview.contains('\n'), "preview was {preview:?}");

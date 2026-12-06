@@ -22,6 +22,8 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Tasks, "Tasks"),
             (Surface::Workflows, "Workflows"),
             (Surface::Library, "Library"),
+            (Surface::Collection, "Collections"),
+            (Surface::Baseline, "Baselines"),
         ],
     ),
     (
@@ -30,6 +32,9 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Sitemap, "Target"),
             (Surface::Inventory, "Assets"),
             (Surface::Discover, "Discover"),
+            (Surface::Label, "Labels"),
+            (Surface::Audit, "Audit log"),
+            (Surface::Crawl, "Crawl"),
         ],
     ),
     (
@@ -40,6 +45,8 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Query, "CamioQL"),
             (Surface::MatchReplace, "Match & Replace"),
             (Surface::Browser, "Browser"),
+            (Surface::Profiles, "Profiles"),
+            (Surface::Diff, "Diff"),
         ],
     ),
     (
@@ -49,6 +56,8 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Fuzz, "Intruder"),
             (Surface::Macro, "Auth macros"),
             (Surface::Sequencer, "Sequencer"),
+            (Surface::Chains, "Attack chains"),
+            (Surface::Retest, "Retest"),
         ],
     ),
     (
@@ -58,8 +67,10 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Recon, "Attack surface"),
             (Surface::ActiveScan, "Active scan"),
             (Surface::Autopilot, "Autopilot"),
+            (Surface::Dast, "Headless DAST"),
             (Surface::Findings, "Findings"),
             (Surface::Report, "Report"),
+            (Surface::WorkflowBuilder, "Workflow builder"),
             (Surface::Team, "Team sync (Pro)"),
             (Surface::Import, "Import"),
             (Surface::Integrations, "Integrations"),
@@ -74,6 +85,13 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::AnalyzeJs, "Analyze JS"),
             (Surface::Scope, "Scope"),
             (Surface::Payloads, "Payloads"),
+            (Surface::Combo, "Combo"),
+            (Surface::Encode, "Encode"),
+            (Surface::EncodeChain, "Encode chain"),
+            (Surface::FaviconHash, "Favicon hash"),
+            (Surface::UserAgent, "User-Agent"),
+            (Surface::Captcha, "CAPTCHA"),
+            (Surface::Pow, "PoW"),
             (Surface::Ai, "AI"),
         ],
     ),
@@ -83,6 +101,7 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Fingerprint, "Transport"),
             (Surface::Plugins, "Extensions"),
             (Surface::Settings, "Settings"),
+            (Surface::Sbom, "SBOM"),
         ],
     ),
 ];
@@ -117,6 +136,11 @@ pub(super) struct Workbench {
     task_rows: Vec<TaskRow>,
     artifact_format: ArtifactFormat,
     artifacts: Vec<ArtifactSummary>,
+    /// Whether another page of artifacts exists. Derived from a
+    /// `PAGE_SIZE + 1` lookahead, not from `artifacts.len() == 50`: a page that
+    /// is exactly full with nothing after it used to show an "Older" button that
+    /// re-fetched the same rows forever.
+    artifact_has_next: bool,
     artifact_before: Option<i64>,
     artifact_selected: Option<i64>,
     artifact_cursor: Option<i64>,
@@ -163,6 +187,7 @@ impl Default for Workbench {
             task_rows: Vec::new(),
             artifact_format: ArtifactFormat::Httpx,
             artifacts: Vec::new(),
+            artifact_has_next: false,
             artifact_before: None,
             artifact_selected: None,
             artifact_cursor: None,
@@ -1786,10 +1811,14 @@ impl CamioApp {
     fn refresh_artifacts(&mut self) {
         match self.open().and_then(|store| {
             store
-                .artifacts(self.workbench.artifact_before)
+                .artifacts_page(self.workbench.artifact_before)
                 .map_err(message)
         }) {
-            Ok(artifacts) => self.workbench.artifacts = artifacts,
+            Ok((artifacts, next)) => {
+                // Cursor for the *next* page, not "the last row I happen to have".
+                self.workbench.artifact_has_next = next.is_some();
+                self.workbench.artifacts = artifacts;
+            }
             Err(error) => self.out = Output::Error(error),
         }
     }
@@ -1891,7 +1920,7 @@ impl CamioApp {
                 self.workbench.artifact_before = None;
                 self.refresh_artifacts();
             }
-            if self.workbench.artifacts.len() == 50 && ui.button("Older artifacts").clicked() {
+            if self.workbench.artifact_has_next && ui.button("Older artifacts").clicked() {
                 self.workbench.artifact_before =
                     self.workbench.artifacts.last().map(|artifact| artifact.id);
                 self.refresh_artifacts();

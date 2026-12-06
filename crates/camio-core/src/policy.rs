@@ -184,9 +184,14 @@ impl Policy {
         if matches!(class, ActionClass::Active | ActionClass::Destructive)
             && !scope.has_explicit_targets()
         {
+            // The refusal has to be actionable, not just explanatory: no UI
+            // surface can add an include rule mid-session, so the only ways out
+            // are the launch flags. Naming them turns a dead end into a
+            // decision the operator can act on.
             return PolicyOutcome::Deny(
-                "automated testing requires explicit project targets — add an include rule \
-                 to the project scope before running discovery, scans, or campaigns"
+                "automated testing requires explicit project targets — this workspace has no \
+                 include rule. Restart with `--scope-include 'req.host.cont:\"<host>\"' \
+                 (repeatable), or use the Scope check surface to evaluate a URL first"
                     .to_string(),
             );
         }

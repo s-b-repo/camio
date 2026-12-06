@@ -15,14 +15,19 @@
 
 mod browser;
 mod inventory;
-mod plugins;
+mod offensive;
+mod organize;
+mod profiles;
+mod supply;
 mod theme;
+mod utility;
 mod workbench;
 mod workflows;
 
 use camio_ai::{AiClient, AiConfig, Message};
 use camio_automate::{AttackType, Baseline, Campaign, PayloadSet};
 use camio_convert::Transform;
+use camio_core::plugins::Plugin;
 use camio_core::{
     ActionClass, Body, FingerprintProfile, HttpExchange, HttpRequest, MatchReplaceRule,
     MatchTarget, Policy, PolicyOutcome, Query, RuleSet, Scope, SiteMap, Source,
@@ -33,7 +38,6 @@ use camio_proxy::{
 };
 use camio_request::{matched_engine, DryRunEngine, FingerprintSpec, RequestEngine};
 use camio_store::Store;
-use plugins::Plugin;
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -62,7 +66,7 @@ pub fn run(cfg: AppConfig) -> Result<(), String> {
         options,
         Box::new(|_cc| Ok(Box::new(CamioApp::new(cfg)))),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| camio_core::error_text(&e))
 }
 
 /// The durable sink for background tasks (plan §4.2): every task lifecycle
@@ -148,7 +152,10 @@ impl camio_tasks::TaskSink for TaskStoreSink {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// The rail's selectable panes. `Debug` is derived so the wiring tests can name
+/// a surface in a failure message — without it, "the rail label and the title
+/// lookup disagree" could not say which one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Surface {
     Status,
     Workflows,
@@ -183,8 +190,30 @@ enum Surface {
     Ai,
     Proxy,
     Browser,
+    Profiles,
     Plugins,
     Settings,
+    // Ported for native/web parity — see `organize`, `utility`, `offensive`,
+    // and `supply` (plan §7: the web workbench had surfaces the native app did
+    // not, which is exactly the "gap" the plan calls out).
+    Collection,
+    Baseline,
+    Label,
+    Audit,
+    Chains,
+    Retest,
+    Crawl,
+    Dast,
+    WorkflowBuilder,
+    Combo,
+    Encode,
+    EncodeChain,
+    FaviconHash,
+    UserAgent,
+    Captcha,
+    Pow,
+    Diff,
+    Sbom,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,6 +312,11 @@ struct CamioApp {
     workbench: workbench::Workbench,
     inventory: inventory::InventoryPane,
     workflows: workflows::WorkflowView,
+    // The eighteen surfaces ported for native/web parity (plan §7 "no gaps").
+    organize: organize::OrganizePane,
+    utility: utility::UtilityPane,
+    offensive: offensive::OffensivePane,
+    supply: supply::SupplyPane,
     // request builder & tabbed Repeater
     url: String,
     method: String,
@@ -318,6 +352,7 @@ struct CamioApp {
     archive_pending: Option<mpsc::Receiver<Result<(String, bool), String>>>,
     // browser
     browser_bin: String,
+    profiles: profiles::ProfilePane,
     install_root: String,
     marionette: bool,
     // plugins
@@ -336,6 +371,8 @@ struct CamioApp {
     // analyze-js / active-scan
     js_blob: String,
     active_save: bool,
+    /// The active-scan worker channel while a scan runs on a thread.
+    active_pending: Option<mpsc::Receiver<Result<Vec<camio_core::Finding>, String>>>,
     // autopilot
     ap_fuzz: bool,
     // report export (0=md, 1=json, 2=html, 3=sarif)
@@ -388,7 +425,7 @@ impl CamioApp {
             }
         };
         let plugins_dir = "plugins".to_string();
-        let plugins = plugins::discover(std::path::Path::new(&plugins_dir));
+        let plugins = camio_core::plugins::discover(std::path::Path::new(&plugins_dir));
         // CAMIO_THEME unset means "use the built-in theme".
         // audit-allow: B4
         // Optional deep-link / theme override via env (also handy for scripting).
@@ -418,6 +455,10 @@ impl CamioApp {
             bg_texture: None,
             workbench: workbench::Workbench::default(),
             inventory: inventory::InventoryPane::default(),
+            organize: organize::OrganizePane::default(),
+            utility: utility::UtilityPane::default(),
+            offensive: offensive::OffensivePane::default(),
+            supply: supply::SupplyPane::default(),
             workflows: workflows::WorkflowView::default(),
             url: String::new(),
             method: "GET".to_string(),
@@ -447,6 +488,7 @@ impl CamioApp {
             import_save: true,
             archive_pending: None,
             browser_bin: String::new(),
+            profiles: profiles::ProfilePane::default(),
             install_root: "vendor/camoufox/dist".to_string(),
             marionette: true,
             plugins_dir,
@@ -479,6 +521,7 @@ impl CamioApp {
             ai_pending: None,
             js_blob: String::new(),
             active_save: true,
+            active_pending: None,
             ap_fuzz: false,
             report_fmt: 0,
             nuclei_url: String::new(),
@@ -585,7 +628,7 @@ impl CamioApp {
             let rows = self
                 .open()?
                 .query_metadata(&q, 5000)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| camio_core::error_text(&*e))?;
             Ok::<_, String>(SiteMap::build(&rows))
         })();
         self.out = match res {
@@ -615,7 +658,7 @@ impl CamioApp {
                 return Err("enter a pipeline, e.g. base64,gzip".into());
             }
             camio_convert::apply_pipeline(self.convert_in.as_bytes(), &steps)
-                .map_err(|e| e.to_string())
+                .map_err(|e| camio_core::error_text(&e))
         })();
         self.out = match res {
             Ok(out) => {
@@ -688,7 +731,7 @@ impl CamioApp {
                 self.mr_replace.clone(),
                 None,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| camio_core::error_text(&e))?;
             let mut req = self.built_request()?;
             let before = req.raw();
             let n = RuleSet::new().with(rule).apply_to_request(&mut req);
@@ -884,7 +927,7 @@ impl CamioApp {
                 sets,
                 budget,
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| camio_core::error_text(&e))
         })();
         self.out = match res {
             Ok(plan) => Output::Text(format!(
@@ -907,7 +950,7 @@ impl CamioApp {
                 sets,
                 budget: Some(budget),
             };
-            let plan = camio_automate::plan(&campaign).map_err(|e| e.to_string())?;
+            let plan = camio_automate::plan(&campaign).map_err(|e| camio_core::error_text(&e))?;
             let clean = strip_clean(&base);
             let decision = self
                 .cfg
@@ -935,7 +978,8 @@ impl CamioApp {
                     plan.projected_requests
                 ));
             }
-            let generated = camio_automate::generate(&campaign).map_err(|e| e.to_string())?;
+            let generated =
+                camio_automate::generate(&campaign).map_err(|e| camio_core::error_text(&e))?;
             let baseline = self
                 .engine
                 .send(clean, Source::Automate)
@@ -1080,18 +1124,23 @@ impl CamioApp {
         }
         match browser::resolve_binary(&self.browser_bin, &self.install_root) {
             Some(bin) => {
+                // Launch with the profile the Profiles surface currently
+                // describes, not a separate one built elsewhere: the two paths
+                // must hand the browser and the matched engine one identity.
+                let profile = self.profiles.profile();
                 let profile_dir = PathBuf::from("profiles/default");
                 match browser::launch(
                     &bin,
-                    &self.cfg.profile,
+                    &profile,
                     &profile_dir,
                     url.trim(),
                     self.marionette,
+                    &self.theme,
                 ) {
                     Ok(l) => {
                         self.out = Output::Text(format!(
                             "Launched {} (pid {}) at {}\nfingerprint profile: {} ({})\nautomation (marionette): {}\n\nThe browser's about:config fingerprint prefs were written to {}/user.js, so browser and tool traffic share one identity (plan §6.3).",
-                            l.binary.display(), l.pid, url.trim(), self.cfg.profile.name, self.cfg.profile.camoufox_build,
+                            l.binary.display(), l.pid, url.trim(), profile.name, profile.camoufox_build,
                             if l.marionette { "enabled (127.0.0.1:2828) — agent-drivable" } else { "off" },
                             profile_dir.display()
                         ));
@@ -1111,7 +1160,7 @@ impl CamioApp {
     fn run_plugin(&mut self) {
         match self.selected_plugin.and_then(|i| self.plugins.get(i)) {
             Some(p) => {
-                self.out = match plugins::run(p, &self.plugin_input) {
+                self.out = match camio_core::plugins::run(p, &self.plugin_input) {
                     Ok(o) => Output::Text(o),
                     Err(e) => Output::Error(e),
                 };
@@ -1121,7 +1170,7 @@ impl CamioApp {
     }
 
     fn reload_plugins(&mut self) {
-        self.plugins = plugins::discover(std::path::Path::new(self.plugins_dir.trim()));
+        self.plugins = camio_core::plugins::discover(std::path::Path::new(self.plugins_dir.trim()));
         self.selected_plugin = None;
     }
 
@@ -1186,6 +1235,13 @@ impl CamioApp {
                 | Surface::Tasks
                 | Surface::Library
                 | Surface::Settings
+                // Ported for native/web parity: the read-only organizing
+                // surfaces, which load from the store on entry like the other
+                // list surfaces above.
+                | Surface::Collection
+                | Surface::Baseline
+                | Surface::Label
+                | Surface::Audit
         ) {
             egui::ScrollArea::vertical()
                 .id_salt(surface)
@@ -1346,7 +1402,28 @@ impl CamioApp {
             Surface::Ai => self.ai_surface(ui),
             Surface::Proxy => self.proxy_surface(ui),
             Surface::Browser => self.browser_surface(ui),
+            Surface::Profiles => self.profiles_surface(ui),
             Surface::Plugins => self.plugins_surface(ui),
+            // Ported for native/web parity (plan §7 "no gaps"): the web
+            // workbench had these surfaces and the native app did not.
+            Surface::Collection => self.collection_surface(ui),
+            Surface::Baseline => self.baseline_surface(ui),
+            Surface::Label => self.label_surface(ui),
+            Surface::Audit => self.audit_surface(ui),
+            Surface::Chains => self.chains_surface(ui),
+            Surface::Retest => self.retest_surface(ui),
+            Surface::Crawl => self.crawl_surface(ui),
+            Surface::Dast => self.dast_surface(ui),
+            Surface::WorkflowBuilder => self.workflow_builder_surface(ui),
+            Surface::Combo => self.combo_surface(ui),
+            Surface::Encode => self.encode_surface(ui),
+            Surface::EncodeChain => self.encode_chain_surface(ui),
+            Surface::FaviconHash => self.favicon_hash_surface(ui),
+            Surface::Sbom => self.sbom_surface(ui),
+            Surface::UserAgent => self.user_agent_surface(ui),
+            Surface::Captcha => self.captcha_surface(ui),
+            Surface::Pow => self.pow_surface(ui),
+            Surface::Diff => self.diff_surface(ui),
             // `Status` is handled by the scroll-area path above; a new variant
             // should render nothing rather than panic the UI thread.
             _ => {}
@@ -2092,7 +2169,7 @@ impl CamioApp {
                 self.start_ai(camio_ai::nl_to_camioql(&self.ai_prompt));
             }
             if ui.add_enabled(!busy, egui::Button::new("Explain latest exchange")).clicked() {
-                match self.open().and_then(|s| s.recent(1).map_err(|e| e.to_string())) {
+                match self.open().and_then(|s| s.recent(1).map_err(|e| camio_core::error_text(&*e))) {
                     Ok(v) if !v.is_empty() => {
                         self.start_ai(camio_ai::explain_exchange(&v[0]))
                     }
@@ -2105,7 +2182,7 @@ impl CamioApp {
                 self.start_ai(camio_ai::suggest_tests(&context));
             }
             if ui.button("Attack chains").clicked() {
-                match self.open().and_then(|s| s.list_findings().map_err(|e| e.to_string())) {
+                match self.open().and_then(|s| s.list_findings().map_err(|e| camio_core::error_text(&*e))) {
                     Ok(fs) => {
                         let chains = camio_automate::suggest_attack_chains(&fs);
                         if chains.is_empty() {
@@ -2259,7 +2336,7 @@ impl CamioApp {
     fn findings_context(&self) -> String {
         match self
             .open()
-            .and_then(|s| s.list_findings().map_err(|e| e.to_string()))
+            .and_then(|s| s.list_findings().map_err(|e| camio_core::error_text(&*e)))
         {
             Ok(fs) if !fs.is_empty() => {
                 let mut s = String::from("Findings recorded so far:\n");
@@ -2292,8 +2369,8 @@ impl CamioApp {
         let cfg = self.ai_config.clone();
         std::thread::spawn(move || {
             let result = AiClient::new(cfg)
-                .map_err(|e| e.to_string())
-                .and_then(|c| c.chat(&messages).map_err(|e| e.to_string()));
+                .map_err(|e| camio_core::error_text(&e))
+                .and_then(|c| c.chat(&messages).map_err(|e| camio_core::error_text(&e)));
             // The AI pane moved on before the reply arrived (new question, or
             // the surface changed), so there is no receiver to answer to.
             camio_core::expected(tx.send(result));
@@ -2311,13 +2388,35 @@ impl CamioApp {
         self.request_builder(ui);
         ui.checkbox(&mut self.confirm, "confirm (run the active test)");
         ui.checkbox(&mut self.active_save, "save findings");
-        if ui.button("Run active scan").clicked() {
-            self.run_active_scan();
-        }
+        ui.horizontal(|ui| {
+            let armed = ui
+                .add_enabled(
+                    self.active_pending.is_none(),
+                    egui::Button::new("Run active scan"),
+                )
+                .clicked();
+            if armed {
+                self.run_active_scan(ui.ctx());
+            }
+            // A spinner that actually animates: the scan runs on a worker, so
+            // this frame keeps painting while the probes go out.
+            if self.active_pending.is_some() {
+                ui.spinner();
+                ui.label(egui::RichText::new("probing…").small().weak());
+            }
+        });
     }
 
-    fn run_active_scan(&mut self) {
-        let res = (|| {
+    fn run_active_scan(&mut self, ctx: &egui::Context) {
+        use camio_active::Sender;
+
+        if self.active_pending.is_some() {
+            return;
+        }
+        // Everything the worker needs, owned before it starts: the base request
+        // is built and the policy gate decided *here*, so a refusal is immediate
+        // rather than a silent round-trip through a thread.
+        let gate = (|| {
             let base = self.built_request()?;
             let decision = self
                 .cfg
@@ -2329,98 +2428,132 @@ impl CamioApp {
                 decision,
                 self.confirm,
             ) {
-                PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
-                PolicyOutcome::NeedsConfirmation(r) => {
-                    return Err(format!(
-                        "{r}. Tick 'confirm' to run (scope {}).",
-                        decision.as_str()
-                    ))
-                }
-                PolicyOutcome::Allow => {}
+                PolicyOutcome::Deny(r) => Err(format!("refused: {r}")),
+                PolicyOutcome::NeedsConfirmation(r) => Err(format!(
+                    "{r}. Tick 'confirm' to run (scope {}).",
+                    decision.as_str()
+                )),
+                PolicyOutcome::Allow => Ok(base),
             }
-            let store = std::cell::RefCell::new(self.open()?);
-            let engine = self.engine.as_ref();
-            let scope = &self.cfg.scope;
-            let findings = {
-                // A `Cell` counter: `send` is handed to the scanner as a shared
-                // reference, so the closure must be `Fn` and cannot mutate
-                // captured locals directly.
-                let unstored = std::cell::Cell::new(0usize);
-                let send = |req: HttpRequest| -> Option<HttpExchange> {
-                    if !scope
-                        .decide(&HttpExchange::new(req.clone(), Source::Scanner))
-                        .is_sendable()
-                    {
-                        return None; // never send out of scope (plan §16)
-                    }
-                    // The URL for the failure log: `engine::send` takes the
-                    // request by value, so it is captured before the move.
-                    let target = req.url.clone();
-                    match engine.send(req, Source::Scanner) {
-                        Ok(mut ex) => {
-                            // Adopt the stored row id so findings link to evidence.
-                            match store.borrow_mut().insert(&ex) {
-                                Ok(id) => ex.id = id,
-                                Err(_) => unstored.set(unstored.get() + 1),
-                            }
-                            Some(ex)
-                        }
-                        Err(e) => {
-                            // Every skipped request is one fewer probe against
-                            // the target; the finding list is silently weaker
-                            // without this line.
-                            eprintln!("camio: active-scan probe to {target} was not sent: {e}");
-                            None
-                        }
-                    }
-                };
-                let findings = camio_active::run_active(&base, &send);
-                let dropped = unstored.get();
-                if dropped > 0 {
-                    eprintln!(
-                        "camio: {dropped} scanned exchanges could not be stored; \
-                         they will not appear in history"
-                    );
-                }
-                findings
-            };
-            if self.active_save {
-                let mut unsaved = 0usize;
-                for f in &findings {
-                    if store.borrow_mut().insert_finding(f).is_err() {
-                        unsaved += 1;
-                    }
-                }
-                if unsaved > 0 {
-                    // The worst case of silent loss: a confirmed finding that
-                    // the operator believes is saved but is not in the store.
-                    eprintln!(
-                        "camio: {unsaved} of {} findings could not be saved",
-                        findings.len()
-                    );
-                }
-            }
-            Ok::<_, String>(findings)
         })();
-        self.out = match res {
-            Ok(findings) if findings.is_empty() => {
-                Output::Text("active scan complete — no issues confirmed".into())
+        let base = match gate {
+            Ok(base) => base,
+            Err(e) => {
+                self.out = Output::Error(e);
+                return;
             }
-            Ok(findings) => Output::Table {
-                cols: vec!["Severity".into(), "Confidence".into(), "Title".into()],
-                rows: findings
-                    .iter()
-                    .map(|f| {
-                        vec![
-                            format!("{:?}", f.severity).to_lowercase(),
-                            format!("{:?}", f.confidence).to_lowercase(),
-                            f.title.clone(),
-                        ]
-                    })
-                    .collect(),
-            },
-            Err(e) => Output::Error(e),
         };
+
+        let profile = self.cfg.profile.clone();
+        let scope = self.cfg.scope.clone();
+        let db = self.cfg.db.clone();
+        let save = self.active_save;
+        let ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("camio-active-scan".into())
+            .spawn(move || {
+                let result = (|| {
+                    // A fresh engine from the same profile, exactly like the
+                    // chain worker: no reaching across threads for the UI's
+                    // engine, and no silent fallback to a stock TLS client.
+                    let engine = camio_request::matched_engine(&profile)
+                        .map_err(|e| camio_core::error_text(&e))?;
+                    let store = std::cell::RefCell::new(
+                        Store::open(&db).map_err(|e| camio_core::error_text(&*e))?,
+                    );
+                    // The one place scope is re-enforced on every probe: the
+                    // scanner never widens what is reachable (plan §16).
+                    let send: &Sender = &|req: HttpRequest| -> Option<HttpExchange> {
+                        if !scope
+                            .decide(&HttpExchange::new(req.clone(), Source::Scanner))
+                            .is_sendable()
+                        {
+                            return None;
+                        }
+                        match engine.send(req, Source::Scanner) {
+                            Ok(mut ex) => {
+                                // Adopt the stored row id so findings link to
+                                // real evidence.
+                                if let Ok(id) = store.borrow_mut().insert(&ex) {
+                                    ex.id = id;
+                                }
+                                Some(ex)
+                            }
+                            Err(_) => None,
+                        }
+                    };
+                    let findings = camio_active::run_active(&base, send);
+                    if save {
+                        let mut unsaved = 0usize;
+                        for f in &findings {
+                            if store.borrow_mut().insert_finding(f).is_err() {
+                                unsaved += 1;
+                            }
+                        }
+                        // The worst case of silent loss: a confirmed finding the
+                        // operator believes is saved but is not in the store.
+                        if unsaved > 0 {
+                            eprintln!(
+                                "camio: {unsaved} of {} findings could not be saved",
+                                findings.len()
+                            );
+                        }
+                    }
+                    Ok::<_, String>(findings)
+                })();
+                camio_core::expected(tx.send(result));
+                ctx.request_repaint();
+            });
+        match thread {
+            Ok(_) => {
+                self.active_pending = Some(rx);
+                self.out = Output::Text("Running active scan…".into());
+            }
+            Err(error) => self.out = Output::Error(error.to_string()),
+        }
+    }
+
+    /// Poll the active-scan worker and fold its findings back into the UI.
+    pub fn poll_active(&mut self) -> bool {
+        let Some(rx) = self.active_pending.as_ref() else {
+            return false;
+        };
+        let out = match rx.try_recv() {
+            Ok(res) => {
+                self.active_pending = None;
+                Some(match res {
+                    Ok(findings) if findings.is_empty() => {
+                        Output::Text("active scan complete — no issues confirmed".into())
+                    }
+                    Ok(findings) => Output::Table {
+                        cols: vec!["Severity".into(), "Confidence".into(), "Title".into()],
+                        rows: findings
+                            .iter()
+                            .map(|f| {
+                                vec![
+                                    format!("{:?}", f.severity).to_lowercase(),
+                                    format!("{:?}", f.confidence).to_lowercase(),
+                                    f.title.clone(),
+                                ]
+                            })
+                            .collect(),
+                    },
+                    Err(e) => Output::Error(e),
+                })
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.active_pending = None;
+                Some(Output::Error("The scan worker stopped.".into()))
+            }
+        };
+        if let Some(out) = out {
+            self.out = out;
+            true
+        } else {
+            false
+        }
     }
 
     fn autopilot_surface(&mut self, ui: &mut egui::Ui) {
@@ -2684,18 +2817,50 @@ impl CamioApp {
                 &opts,
                 || ctx.is_cancelled(),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| camio_core::error_text(&e))?;
             let findings = camio_integrations::nuclei_to_findings(&raw);
-            let mut store = Store::open(&db).map_err(|e| e.to_string())?;
+            let mut store = Store::open(&db).map_err(|e| camio_core::error_text(&*e))?;
             let n = store
                 .insert_findings(&findings)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| camio_core::error_text(&*e))?;
             Ok(format!("{n} new finding(s) saved to {}", db.display()))
         });
         self.out = Output::Text(format!(
             "Started Nuclei as task #{} — see the Tasks surface for progress.",
             id.0
         ));
+    }
+
+    /// The Profiles & Personas surface: pick the identity, see exactly what it
+    /// produces, and launch *that* profile.
+    fn profiles_surface(&mut self, ui: &mut egui::Ui) {
+        let mut launch = |profile: &camio_core::FingerprintProfile| -> String {
+            match browser::resolve_binary(&self.browser_bin, &self.install_root) {
+                Some(bin) => {
+                    let profile_dir = PathBuf::from("profiles/default");
+                    match browser::launch(
+                        &bin,
+                        profile,
+                        &profile_dir,
+                        "about:blank",
+                        self.marionette,
+                        &self.theme,
+                    ) {
+                        Ok(l) => format!(
+                            "launched {} (pid {}) with profile `{}`",
+                            l.binary.display(),
+                            l.pid,
+                            profile.name
+                        ),
+                        Err(e) => format!("launch failed: {e}"),
+                    }
+                }
+                None => {
+                    "no LibreWolf/Camoufox/Firefox binary found (Settings → browser binary)".into()
+                }
+            }
+        };
+        profiles::ui(ui, &mut self.profiles, &mut launch);
     }
 
     fn browser_surface(&mut self, ui: &mut egui::Ui) {
@@ -3040,6 +3205,18 @@ impl eframe::App for CamioApp {
         }
 
         self.poll_archive();
+        // The chain worker reports live progress; repaint while it runs so the
+        // spinner animates instead of freezing on the first frame.
+        if self.poll_active() {
+            self.workbench.history.invalidate();
+        } else if self.active_pending.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(90));
+        }
+        if self.poll_chains() {
+            self.workbench.history.invalidate();
+        } else if self.offensive.chains_pending.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(90));
+        }
 
         let panel = self.theme.panel_color();
         let accent = self.theme.accent_color();
@@ -3152,14 +3329,35 @@ fn surface_from_name(s: &str) -> Option<Surface> {
         "payloads" => Surface::Payloads,
         "import" => Surface::Import,
         "activescan" | "active" => Surface::ActiveScan,
-        "attacksurface" | "surface" => Surface::Recon,
+        "recon" | "attacksurface" | "surface" => Surface::Recon,
         "report" => Surface::Report,
         "team" | "sync" => Surface::Team,
         "autopilot" => Surface::Autopilot,
         "analyzejs" | "js" => Surface::AnalyzeJs,
         "ai" => Surface::Ai,
+        // Ported for native/web parity — the same ids the web workbench uses,
+        // so a link or deep link resolves on both front ends.
+        "collection" | "collections" => Surface::Collection,
+        "baseline" | "baselines" => Surface::Baseline,
+        "label" | "labels" => Surface::Label,
+        "audit" | "audit-log" => Surface::Audit,
+        "chains" | "attack-chains" => Surface::Chains,
+        "retest" => Surface::Retest,
+        "crawl" => Surface::Crawl,
+        "dast" => Surface::Dast,
+        "wfbuilder" | "workflow-builder" => Surface::WorkflowBuilder,
+        "combo" => Surface::Combo,
+        "encode" => Surface::Encode,
+        "encodechain" | "encode-chain" => Surface::EncodeChain,
+        "faviconhash" | "favicon-hash" => Surface::FaviconHash,
+        "useragent" | "user-agent" => Surface::UserAgent,
+        "captcha" => Surface::Captcha,
+        "pow" => Surface::Pow,
+        "diff" => Surface::Diff,
+        "sbom" => Surface::Sbom,
         "proxy" => Surface::Proxy,
         "browser" => Surface::Browser,
+        "profiles" | "profile" | "personas" => Surface::Profiles,
         "plugins" => Surface::Plugins,
         "settings" => Surface::Settings,
         _ => return None,
@@ -3244,5 +3442,118 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod surface_wiring_tests {
+    use super::*;
+    use workbench::NAV;
+
+    /// Every surface the rail advertises must resolve back to itself and have a
+    /// non-fallback title — otherwise a rail entry opens the wrong pane, or a
+    /// surface exists that nothing can reach.
+    #[test]
+    fn every_rail_entry_resolves_back_to_itself_with_a_real_title() {
+        for (surface, label) in NAV.iter().flat_map(|(_, items)| items.iter()) {
+            assert_eq!(
+                workbench::title(*surface),
+                *label,
+                "the rail label and the title lookup disagree for {surface:?}"
+            );
+            // `title` falls back to "Overview" for anything it cannot find, so a
+            // fallback would mean this surface is unreachable.
+            assert_ne!(
+                workbench::title(*surface),
+                "Overview",
+                "{surface:?} is in the rail but has no title"
+            );
+        }
+    }
+
+    /// No surface is listed twice, which would make the rail ambiguous.
+    #[test]
+    fn no_surface_appears_twice_in_the_rail() {
+        let mut seen = Vec::new();
+        for (surface, _) in NAV.iter().flat_map(|(_, items)| items.iter()) {
+            assert!(
+                !seen.contains(surface),
+                "{surface:?} is listed twice in the rail"
+            );
+            seen.push(*surface);
+        }
+    }
+
+    /// Every rail entry is deep-linkable by the same id the web workbench uses,
+    /// so a URL or `camio app <surface>` resolves on both front ends.
+    #[test]
+    fn every_rail_entry_is_deep_linkable() {
+        for (surface, _) in NAV.iter().flat_map(|(_, items)| items.iter()) {
+            let debug = format!("{surface:?}").to_ascii_lowercase();
+            // The ids `surface_from_name` accepts: the variant's own lower-case
+            // name, plus the kebab-case spelling.
+            let kebab = format!("{surface:?}")
+                .chars()
+                .enumerate()
+                .flat_map(|(i, c)| {
+                    if c.is_uppercase() && i > 0 {
+                        vec!['-', c.to_ascii_lowercase()]
+                    } else {
+                        vec![c.to_ascii_lowercase()]
+                    }
+                })
+                .collect::<String>();
+            let resolved = surface_from_name(&debug)
+                .or_else(|| surface_from_name(&kebab))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{surface:?} cannot be resolved by any spelling \
+                         (`{debug}` / `{kebab}`) — it is not deep-linkable"
+                    )
+                });
+            assert_eq!(
+                resolved, *surface,
+                "`{kebab}` resolved to {resolved:?}, not {surface:?}"
+            );
+        }
+    }
+
+    /// The eighteen surfaces ported for parity are all reachable — the regression
+    /// guard for the class where a `Surface` variant exists but no rail entry
+    /// and no dispatch arm make it openable.
+    #[test]
+    fn every_ported_surface_is_reachable() {
+        let ported = [
+            Surface::Collection,
+            Surface::Baseline,
+            Surface::Label,
+            Surface::Audit,
+            Surface::Chains,
+            Surface::Retest,
+            Surface::Crawl,
+            Surface::Dast,
+            Surface::WorkflowBuilder,
+            Surface::Combo,
+            Surface::Encode,
+            Surface::EncodeChain,
+            Surface::FaviconHash,
+            Surface::UserAgent,
+            Surface::Captcha,
+            Surface::Pow,
+            Surface::Diff,
+            Surface::Sbom,
+        ];
+        let rail: Vec<Surface> = NAV
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|(s, _)| *s))
+            .collect();
+        for surface in ported {
+            assert!(
+                rail.contains(&surface),
+                "{surface:?} is not in the rail, so nothing can open it"
+            );
+            let label = workbench::title(surface);
+            assert_ne!(label, "Overview", "{surface:?} has no title");
+        }
     }
 }

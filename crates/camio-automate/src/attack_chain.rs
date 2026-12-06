@@ -33,6 +33,22 @@ pub struct AttackChain {
     /// The chain's severity, as a [`Severity::as_str`] token
     /// (`info`/`low`/`medium`/`high`/`critical`).
     pub severity: String,
+    /// The finding `rule` ids that gated this chain — the same set
+    /// [`suggest_attack_chains`] tested, carried so a consumer never has to
+    /// re-derive them from the *display name*. Re-deriving them by substring
+    /// mis-linked evidence three ways: `"sql injection …"` does not contain
+    /// `sqli`, `"cross-origin data theft …"` does not contain `cors`, and the
+    /// CRLF chain's name contains `xss` — so a CRLF chain listed reflected-XSS
+    /// findings as its supporting evidence.
+    pub rules: Vec<String>,
+}
+
+impl AttackChain {
+    /// Attach the gating rule ids.
+    pub(crate) fn rules(mut self, ids: &[&str]) -> Self {
+        self.rules = ids.iter().map(|s| (*s).to_string()).collect();
+        self
+    }
 }
 
 /// Does `present` contain `id`?
@@ -69,39 +85,47 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
     //    remote code execution, so the chain severity is escalated to Critical
     //    regardless of how the individual finding was rated.
     if has(&present, "ssti") {
-        chains.push(AttackChain {
-            name: "Template injection → RCE".to_string(),
-            steps: vec![
-                "Confirm the template engine and its evaluation context".to_string(),
-                "Break out of the template sandbox into the host language".to_string(),
-                "Achieve remote code execution on the application server".to_string(),
-            ],
-            rationale: "Server-side template injection evaluates attacker input as \
+        chains.push(
+            AttackChain {
+                rules: Vec::new(),
+                name: "Template injection → RCE".to_string(),
+                steps: vec![
+                    "Confirm the template engine and its evaluation context".to_string(),
+                    "Break out of the template sandbox into the host language".to_string(),
+                    "Achieve remote code execution on the application server".to_string(),
+                ],
+                rationale: "Server-side template injection evaluates attacker input as \
                  template code; most engines expose a route from expression \
                  evaluation to arbitrary code execution."
-                .to_string(),
-            severity: Severity::Critical.as_str().to_string(),
-        });
+                    .to_string(),
+                severity: Severity::Critical.as_str().to_string(),
+            }
+            .rules(&["ssti"]),
+        );
     }
 
     // 2. Path traversal → file read → disclosure → secondary exploitation.
     if has(&present, "path-traversal") {
-        chains.push(AttackChain {
-            name: "Arbitrary file read → secret/source disclosure → secondary exploitation"
-                .to_string(),
-            steps: vec![
-                "Read arbitrary files outside the web root via the traversal".to_string(),
-                "Disclose configuration, credentials, keys, or application source".to_string(),
-                "Reuse the disclosed secrets/source to reach a deeper compromise".to_string(),
-            ],
-            rationale: "Reading files outside the intended directory leaks secrets and \
+        chains.push(
+            AttackChain {
+                rules: Vec::new(),
+                name: "Arbitrary file read → secret/source disclosure → secondary exploitation"
+                    .to_string(),
+                steps: vec![
+                    "Read arbitrary files outside the web root via the traversal".to_string(),
+                    "Disclose configuration, credentials, keys, or application source".to_string(),
+                    "Reuse the disclosed secrets/source to reach a deeper compromise".to_string(),
+                ],
+                rationale: "Reading files outside the intended directory leaks secrets and \
                  source code, which in turn enable authentication bypass, SSRF, or \
                  code execution against adjacent services."
-                .to_string(),
-            severity: max_severity(findings, &["path-traversal"])
-                .as_str()
-                .to_string(),
-        });
+                    .to_string(),
+                severity: max_severity(findings, &["path-traversal"])
+                    .as_str()
+                    .to_string(),
+            }
+            .rules(&["path-traversal"]),
+        );
     }
 
     // 3. Open redirect + a security-header / CSP weakness → token/credential theft.
@@ -115,20 +139,25 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
         if has(&present, "missing-security-headers") {
             triggers.push("missing-security-headers");
         }
-        chains.push(AttackChain {
-            name: "Open redirect → OAuth/token or credential theft".to_string(),
-            steps: vec![
-                "Craft a link that redirects through the trusted origin to an attacker host"
-                    .to_string(),
-                "Capture OAuth codes/tokens or credentials leaked in the redirect flow".to_string(),
-                "Replay the stolen token/credential to take over the account".to_string(),
-            ],
-            rationale: "An open redirect on a trusted origin, unconstrained by CSP or the \
+        chains.push(
+            AttackChain {
+                rules: Vec::new(),
+                name: "Open redirect → OAuth/token or credential theft".to_string(),
+                steps: vec![
+                    "Craft a link that redirects through the trusted origin to an attacker host"
+                        .to_string(),
+                    "Capture OAuth codes/tokens or credentials leaked in the redirect flow"
+                        .to_string(),
+                    "Replay the stolen token/credential to take over the account".to_string(),
+                ],
+                rationale: "An open redirect on a trusted origin, unconstrained by CSP or the \
                  missing security headers, lets an attacker siphon OAuth codes, bearer \
                  tokens, or credentials during the redirect."
-                .to_string(),
-            severity: max_severity(findings, &triggers).as_str().to_string(),
-        });
+                    .to_string(),
+                severity: max_severity(findings, &triggers).as_str().to_string(),
+            }
+            .rules(&["open-redirect"]),
+        );
     }
 
     // 4. Reflected XSS + a cross-origin / CSP weakness → data exfiltration.
@@ -142,95 +171,150 @@ pub fn suggest_attack_chains(findings: &[Finding]) -> Vec<AttackChain> {
         if has(&present, "weak-csp") {
             triggers.push("weak-csp");
         }
-        chains.push(AttackChain {
-            name: "Reflected XSS → cross-origin data exfiltration / session theft".to_string(),
-            steps: vec![
-                "Deliver the reflected-XSS payload to a victim session".to_string(),
-                "Use the CORS/CSP weakness to read cross-origin responses from script".to_string(),
-                "Exfiltrate session tokens or sensitive data to an attacker endpoint".to_string(),
-            ],
-            rationale: "Script execution combined with a permissive CORS policy or weak CSP \
+        chains.push(
+            AttackChain {
+                rules: Vec::new(),
+                name: "Reflected XSS → cross-origin data exfiltration / session theft".to_string(),
+                steps: vec![
+                    "Deliver the reflected-XSS payload to a victim session".to_string(),
+                    "Use the CORS/CSP weakness to read cross-origin responses from script"
+                        .to_string(),
+                    "Exfiltrate session tokens or sensitive data to an attacker endpoint"
+                        .to_string(),
+                ],
+                rationale: "Script execution combined with a permissive CORS policy or weak CSP \
                  lets the injected code read cross-origin data and steal the victim's \
                  session."
-                .to_string(),
-            severity: max_severity(findings, &triggers).as_str().to_string(),
-        });
+                    .to_string(),
+                severity: max_severity(findings, &triggers).as_str().to_string(),
+            }
+            .rules(&["reflected-xss", "cors-misconfig", "weak-csp"]),
+        );
     }
 
     // 5. CORS misconfiguration alone → cross-origin data theft.
     if has(&present, "cors-misconfig") {
-        chains.push(AttackChain {
-            name: "Cross-origin data theft (worse with credentials)".to_string(),
-            steps: vec![
-                "Host an attacker page that issues cross-origin requests to the target".to_string(),
-                "Read the responses that the misconfigured CORS policy exposes".to_string(),
-                "Escalate to full account data theft when credentials are reflected".to_string(),
-            ],
-            rationale: "A permissive Access-Control-Allow-Origin (especially with \
+        chains.push(
+            AttackChain {
+                rules: Vec::new(),
+                name: "Cross-origin data theft (worse with credentials)".to_string(),
+                steps: vec![
+                    "Host an attacker page that issues cross-origin requests to the target"
+                        .to_string(),
+                    "Read the responses that the misconfigured CORS policy exposes".to_string(),
+                    "Escalate to full account data theft when credentials are reflected"
+                        .to_string(),
+                ],
+                rationale: "A permissive Access-Control-Allow-Origin (especially with \
                  credentials) lets any attacker origin read authenticated responses on \
                  behalf of a logged-in victim."
-                .to_string(),
-            severity: max_severity(findings, &["cors-misconfig"])
-                .as_str()
-                .to_string(),
-        });
+                    .to_string(),
+                severity: max_severity(findings, &["cors-misconfig"])
+                    .as_str()
+                    .to_string(),
+            }
+            .rules(&["cors-misconfig"]),
+        );
     }
 
     // 6. CRLF injection → cache poisoning → stored XSS.
     if has(&present, "crlf-injection") {
-        chains.push(AttackChain {
-            name: "Header injection → cache poisoning → stored XSS".to_string(),
-            steps: vec![
-                "Inject CRLF sequences to split the response and forge headers/body".to_string(),
-                "Poison a shared cache with the attacker-controlled response".to_string(),
-                "Serve stored XSS to every user hitting the poisoned cache entry".to_string(),
-            ],
-            rationale: "CRLF injection lets an attacker forge response headers and body; a \
+        chains.push(
+            AttackChain {
+                rules: Vec::new(),
+                name: "Header injection → cache poisoning → stored XSS".to_string(),
+                steps: vec![
+                    "Inject CRLF sequences to split the response and forge headers/body"
+                        .to_string(),
+                    "Poison a shared cache with the attacker-controlled response".to_string(),
+                    "Serve stored XSS to every user hitting the poisoned cache entry".to_string(),
+                ],
+                rationale: "CRLF injection lets an attacker forge response headers and body; a \
                  poisoned cache then distributes the malicious (XSS) response to other \
                  users."
-                .to_string(),
-            severity: max_severity(findings, &["crlf-injection"])
-                .as_str()
-                .to_string(),
-        });
+                    .to_string(),
+                severity: max_severity(findings, &["crlf-injection"])
+                    .as_str()
+                    .to_string(),
+            }
+            .rules(&["crlf-injection"]),
+        );
     }
 
     // 7. Host-header injection + open redirect → password-reset-link hijack.
     if has(&present, "host-header-injection") && has(&present, "open-redirect") {
-        chains.push(AttackChain {
-            name: "Host poisoning → password-reset-link hijack".to_string(),
-            steps: vec![
-                "Poison the Host header so generated links point at an attacker domain".to_string(),
-                "Trigger a password-reset (or similar) email containing the poisoned link"
-                    .to_string(),
-                "Capture the reset token when the victim follows the redirected link".to_string(),
-            ],
-            rationale: "When the application builds absolute links from the Host header and \
+        chains.push(
+            AttackChain {
+                rules: Vec::new(),
+                name: "Host poisoning → password-reset-link hijack".to_string(),
+                steps: vec![
+                    "Poison the Host header so generated links point at an attacker domain"
+                        .to_string(),
+                    "Trigger a password-reset (or similar) email containing the poisoned link"
+                        .to_string(),
+                    "Capture the reset token when the victim follows the redirected link"
+                        .to_string(),
+                ],
+                rationale: "When the application builds absolute links from the Host header and \
                  an open redirect masks the destination, a password-reset token can be \
                  steered to an attacker-controlled host."
-                .to_string(),
-            severity: max_severity(findings, &["host-header-injection", "open-redirect"])
-                .as_str()
-                .to_string(),
-        });
+                    .to_string(),
+                severity: max_severity(findings, &["host-header-injection", "open-redirect"])
+                    .as_str()
+                    .to_string(),
+            }
+            .rules(&["host-header-injection", "open-redirect"]),
+        );
     }
 
     // 8. Error-based SQLi → auth bypass / data exfiltration.
     if has(&present, "error-based-sqli") {
-        chains.push(AttackChain {
-            name: "SQL injection → auth bypass / data exfiltration".to_string(),
-            steps: vec![
-                "Confirm the injection via error-based feedback and map the query".to_string(),
-                "Bypass authentication or enumerate the schema through the injection".to_string(),
-                "Exfiltrate credentials and sensitive records from the database".to_string(),
-            ],
-            rationale: "An error-based SQL injection gives direct control over the query, \
+        chains.push(
+            AttackChain {
+                rules: Vec::new(),
+                name: "SQL injection → auth bypass / data exfiltration".to_string(),
+                steps: vec![
+                    "Confirm the injection via error-based feedback and map the query".to_string(),
+                    "Bypass authentication or enumerate the schema through the injection"
+                        .to_string(),
+                    "Exfiltrate credentials and sensitive records from the database".to_string(),
+                ],
+                rationale: "An error-based SQL injection gives direct control over the query, \
                  enabling authentication bypass and bulk extraction of database contents."
-                .to_string(),
-            severity: max_severity(findings, &["error-based-sqli"])
-                .as_str()
-                .to_string(),
-        });
+                    .to_string(),
+                severity: max_severity(findings, &["error-based-sqli"])
+                    .as_str()
+                    .to_string(),
+            }
+            .rules(&["error-based-sqli"]),
+        );
+    }
+
+    // 9. Blind SSRF (OAST-confirmed) → internal network access.
+    // Without this the self-hosted OAST collector's confirmed callback had no
+    // chain to belong to, so the strongest evidence Camio produces was never
+    // escalated into an exploitation path.
+    if has(&present, "oast-ssrf") {
+        chains.push(
+            AttackChain {
+                rules: Vec::new(),
+                name: "Blind SSRF → internal network access".to_string(),
+                steps: vec![
+                    "Re-plant the OAST token to confirm the server-side fetch is repeatable"
+                        .to_string(),
+                    "Point the fetch at internal hosts, metadata endpoints and admin ports"
+                        .to_string(),
+                    "Read responses through the blind channel to map the internal network"
+                        .to_string(),
+                ],
+                rationale: "An OAST-confirmed callback proves the server fetched an \
+                     attacker-supplied URL, so it can also be aimed at hosts only it can \
+                     reach — cloud metadata, internal admin panels, adjacent services."
+                    .to_string(),
+                severity: max_severity(findings, &["oast-ssrf"]).as_str().to_string(),
+            }
+            .rules(&["oast-ssrf"]),
+        );
     }
 
     chains
@@ -256,30 +340,30 @@ pub fn verify_attack_chains(
     chains
         .into_iter()
         .map(|chain| {
+            // Match on the rule ids the chain was gated by, never on the display
+            // name: "SQL injection → …" does not contain "sqli", "Cross-origin
+            // data theft …" does not contain "cors", and the CRLF chain's name
+            // contains "xss" — so name matching dropped real evidence and
+            // attached the wrong findings.
             let mut ids: Vec<i64> = findings
                 .iter()
-                .filter(|f| {
-                    let Some(rule) = f.rule.as_deref() else {
-                        return false;
-                    };
-                    let lower = chain.name.to_ascii_lowercase();
-                    (lower.contains("template") && rule == "ssti")
-                        || (lower.contains("file read") && rule == "path-traversal")
-                        || (lower.contains("redirect") && rule == "open-redirect")
-                        || (lower.contains("xss") && rule == "reflected-xss")
-                        || (lower.contains("cors") && rule == "cors-misconfig")
-                        || (lower.contains("crlf") && rule == "crlf-injection")
-                        || (lower.contains("host") && rule == "host-header-injection")
-                        || (lower.contains("sqli") && rule == "error-based-sqli")
-                        || (lower.contains("ssrf") && rule.contains("ssrf"))
+                .filter(|f| match f.rule.as_deref() {
+                    Some(rule) => chain.rules.iter().any(|r| r == rule),
+                    None => false,
                 })
                 .filter(|f| f.id.0 > 0)
                 .map(|f| f.id.0)
                 .collect();
             ids.sort_unstable();
             ids.dedup();
-            let oast_confirmed =
-                oast_interactions > 0 && chain.name.to_ascii_lowercase().contains("ssrf");
+            // OAST confirmation is meaningful only for a chain whose rules are
+            // OAST/SSRF-based; it used to test the chain *name* for "ssrf",
+            // which no chain contained, so it was always false.
+            let oast_confirmed = oast_interactions > 0
+                && chain
+                    .rules
+                    .iter()
+                    .any(|r| r.contains("ssrf") || r.contains("oast"));
             VerifiedAttackChain {
                 chain,
                 supporting_finding_ids: ids,
@@ -297,8 +381,14 @@ mod tests {
     /// Build a minimal [`Finding`] carrying just a rule id and a severity — the
     /// only fields [`suggest_attack_chains`] reads.
     fn finding(rule: &str, severity: Severity) -> Finding {
+        finding_with_id(rule, severity, 0)
+    }
+
+    /// Same, with a persisted id — [`verify_attack_chains`] only links findings
+    /// that exist (`id > 0`).
+    fn finding_with_id(rule: &str, severity: Severity, id: i64) -> Finding {
         Finding {
-            id: FindingId(0),
+            id: FindingId(id),
             title: rule.to_string(),
             severity,
             confidence: Confidence::Firm,
@@ -418,5 +508,57 @@ mod tests {
         assert!(json.contains("\"severity\":\"critical\""));
         let back: AttackChain = serde_json::from_str(&json).unwrap();
         assert_eq!(back, chains[0]);
+    }
+
+    /// The old filter keyed off the chain's *display name*, which mis-linked
+    /// evidence both ways: "SQL injection → …" does not contain "sqli" (so the
+    /// SQLi chain always reported no supporting findings) and the CRLF chain's
+    /// name contains "xss" (so it listed reflected-XSS findings). Matching on
+    /// the gating rule ids fixes both.
+    #[test]
+    fn findings_are_linked_by_rule_never_by_display_name() {
+        let findings = [
+            finding_with_id("error-based-sqli", Severity::High, 1),
+            finding_with_id("reflected-xss", Severity::High, 2),
+            finding_with_id("crlf-injection", Severity::Medium, 3),
+        ];
+        let verified = verify_attack_chains(&findings, 0);
+        let get = |needle: &str| {
+            verified
+                .iter()
+                .find(|c| c.chain.name.contains(needle))
+                .expect(needle)
+        };
+        // SQLi evidence reaches the SQLi chain.
+        assert_eq!(
+            get("SQL injection").supporting_finding_ids,
+            vec![1],
+            "the SQLi chain must cite the SQLi finding"
+        );
+        // The CRLF chain cites CRLF, not the reflected XSS finding — even though
+        // its name says "→ stored XSS".
+        assert_eq!(
+            get("Header injection").supporting_finding_ids,
+            vec![3],
+            "the CRLF chain must not claim another rule's finding"
+        );
+    }
+
+    /// OAST confirmation only applies to an OAST/SSRF-based chain, and there is
+    /// now a chain for the collector's confirmed callback to escalate into.
+    #[test]
+    fn oast_interactions_confirm_only_the_blind_ssrf_chain() {
+        let findings = [finding_with_id("oast-ssrf", Severity::High, 7)];
+        let verified = verify_attack_chains(&findings, 3);
+        let ssrf = verified
+            .iter()
+            .find(|c| c.chain.name.contains("Blind SSRF"))
+            .expect("a confirmed blind SSRF must produce a chain");
+        assert!(ssrf.oast_confirmed);
+        assert_eq!(ssrf.supporting_finding_ids, vec![7]);
+
+        // With no interactions, nothing is confirmed.
+        let quiet = verify_attack_chains(&findings, 0);
+        assert!(quiet.iter().all(|c| !c.oast_confirmed));
     }
 }

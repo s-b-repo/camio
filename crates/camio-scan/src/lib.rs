@@ -300,7 +300,14 @@ struct Aggregated {
 }
 
 /// Merge `finding` into `agg` under its `(host, title)` key: union evidence and
-/// keep the highest severity, or insert a new bucket.
+/// keep the highest severity **and** the highest confidence, or insert a new
+/// bucket.
+///
+/// Confidence is promoted alongside severity. Promoting one and not the other
+/// produced "High severity / Tentative confidence" from a Medium/Tentative and a
+/// High/Firm finding sharing a title — a reviewer filtering on `Firm` then missed
+/// a finding the run had actually confirmed, with nothing recorded that two
+/// confidences ever existed.
 fn upsert(agg: &mut Vec<Aggregated>, host: &str, mut finding: Finding) {
     if let Some(entry) = agg
         .iter_mut()
@@ -313,6 +320,9 @@ fn upsert(agg: &mut Vec<Aggregated>, host: &str, mut finding: Finding) {
         }
         if finding.severity > entry.finding.severity {
             entry.finding.severity = finding.severity;
+        }
+        if finding.confidence > entry.finding.confidence {
+            entry.finding.confidence = finding.confidence;
         }
     } else {
         agg.push(Aggregated {
@@ -327,7 +337,8 @@ fn upsert(agg: &mut Vec<Aggregated>, host: &str, mut finding: Finding) {
 mod tests {
     use super::*;
     use camio_core::{
-        Body, Confidence, ExchangeId, HeaderList, HttpRequest, HttpResponse, HttpVersion, Source,
+        Body, Confidence, ExchangeId, FindingId, HeaderList, HttpRequest, HttpResponse,
+        HttpVersion, Source,
     };
 
     fn html_exchange(id: i64, url: &str, extra_headers: &[(&str, &str)]) -> HttpExchange {
@@ -346,6 +357,50 @@ mod tests {
         let mut ex = HttpExchange::new(HttpRequest::get(url), Source::Scanner).with_response(resp);
         ex.id = ExchangeId(id);
         ex
+    }
+
+    /// Promoting severity without confidence produced "High / Tentative" from a
+    /// Medium/Tentative and a High/Firm finding sharing a title, so a reviewer
+    /// filtering on `Firm` missed a finding the run had confirmed.
+    #[test]
+    fn dedup_promotes_confidence_with_severity() {
+        let host = "target.test";
+        let mk = |sev: Severity, conf: Confidence, title: &str| {
+            Finding {
+                id: FindingId(0),
+                title: title.to_string(),
+                severity: sev,
+                confidence: conf,
+                detail: String::new(),
+                evidence: Vec::new(),
+                created_at_ms: 0,
+                rule: None,
+            }
+            .with_rule("missing-security-headers")
+        };
+        let mut agg: Vec<super::Aggregated> = Vec::new();
+        super::upsert(
+            &mut agg,
+            host,
+            mk(
+                Severity::Medium,
+                Confidence::Tentative,
+                "Missing security headers",
+            ),
+        );
+        super::upsert(
+            &mut agg,
+            host,
+            mk(Severity::High, Confidence::Firm, "Missing security headers"),
+        );
+        assert_eq!(agg.len(), 1, "same host + title collapses");
+        let merged = &agg[0].finding;
+        assert_eq!(merged.severity, Severity::High);
+        assert_eq!(
+            merged.confidence,
+            Confidence::Firm,
+            "confidence must be promoted too, or a Firm finding reads as Tentative"
+        );
     }
 
     #[test]

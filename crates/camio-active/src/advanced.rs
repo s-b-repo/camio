@@ -86,13 +86,21 @@ const TRAVERSAL_PROBES: &[&str] = &[
 
 /// `/etc/passwd` and `win.ini` signatures. A reflected traversal *path* never
 /// matches these — only the file's actual contents do.
-fn traversal_signature() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+///
+/// `OnceLock<Option<Regex>>`, not `OnceLock<Regex>`: this crate documents that it
+/// has no `expect`/`unwrap`/`panic!` outside tests, because an active check runs
+/// on operator-supplied input and a (practically impossible) pattern change
+/// should degrade to "no finding", not abort the check.
+fn traversal_signature() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         // `root:x:0:0:` style passwd line, or a win.ini section header.
-        Regex::new(r"(?i)root:[^:\r\n]*:0:0:|\[(extensions|fonts|mci extensions)\]|; for 16-bit app support")
-            .expect("static traversal regex is valid")
+        Regex::new(
+            r"(?i)root:[^:\r\n]*:0:0:|\[(extensions|fonts|mci extensions)\]|; for 16-bit app support",
+        )
+        .ok()
     })
+    .as_ref()
 }
 
 /// Injects directory-traversal sequences and reports an input whose response
@@ -116,7 +124,9 @@ impl ActiveCheck for PathTraversal {
                 let probe = with_param(base, kind, &name, probe_value);
                 let Some(ex) = send(probe) else { continue };
                 let Some(resp) = &ex.response else { continue };
-                if traversal_signature().is_match(&resp.body.as_text()) {
+                // A pattern that failed to compile degrades to "no finding" rather than
+                // aborting a check running on operator-supplied input.
+                if traversal_signature().is_some_and(|re| re.is_match(&resp.body.as_text())) {
                     out.push(finding(
                         format!("Path traversal / LFI (`{name}`)"),
                         Severity::High,

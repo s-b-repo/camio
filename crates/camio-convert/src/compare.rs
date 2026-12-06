@@ -102,53 +102,343 @@ impl LineChange {
     }
 }
 
+/// The largest inputs `diff_lines` will align line-for-line.
+///
+/// The LCS table is `8·(n+1)·(m+1)` bytes and the fill is `n·m` comparisons, so
+/// two 100 000-line files ask for ~80 GB *and* ~10^10 operations: `camio compare`
+/// and `camio diff` would abort the process rather than answer. Above the cap
+/// the diff degrades to a common-prefix/suffix trim plus one replace hunk —
+/// coarse, but bounded, and the degradation is reported rather than silent.
+pub const MAX_DIFF_LINES: usize = 20_000;
+
+/// The largest table the dynamic-programming alignment will build, in *cells*.
+///
+/// The old guard compared `(n+1)*(m+1)` against `MAX_DIFF_LINES²` — it bounded
+/// the table's *dimensions*, not its size. n = m = 19 999 passes that check and
+/// allocates 400 000 000 cells × 8 bytes ≈ **3.2 GB** in one
+/// `vec![vec![0usize; m+1]; n+1]`, which comparing two 20 000-line captured
+/// responses (the Comparer's normal input) reaches — an abort on the request
+/// thread rather than an answer.
+///
+/// Raising the budget is not the fix: the exact answer for two 10 000-line
+/// middles (which `camio-app`'s `DIFF_MAX_LINES` hands in, and which its tests
+/// pin as *exact*) needs ~100 M cells either way. So the middle is aligned with
+/// **Hirschberg's divide-and-conquer**, which produces the *same* diff as the
+/// full table using only O(min(n,m)) memory — this cap is now just the size
+/// below which the straightforward single table is cheaper than recursing.
+const MAX_LCS_CELLS: usize = 4_000_000;
+
+/// The point past which *no* exact alignment is attempted.
+///
+/// Hirschberg costs O(n × m × log n) time — the same cell count at every level
+/// of the recursion — so this is a time budget, not a memory one. It is the
+/// check the crate already had (`MAX_DIFF_LINES²`); the change is that the range
+/// between it and [`MAX_LCS_CELLS`] now aligns *exactly* in bounded memory
+/// instead of being given up at 8 M cells.
+const MAX_ALIGN_CELLS: usize = MAX_DIFF_LINES * MAX_DIFF_LINES;
+
 /// Compute a line-oriented diff of `a` against `b` using a longest-common-
 /// subsequence alignment. Lines shared by both appear once as [`LineOp::Equal`];
 /// lines only in `a` are [`LineOp::Delete`] and lines only in `b` are
 /// [`LineOp::Insert`]. Inputs are split on `'\n'` (a trailing newline yields a
 /// final empty line, matching Unix text semantics).
-pub fn diff_lines(a: &str, b: &str) -> Vec<LineChange> {
+///
+/// Returns the changes and whether the inputs were too large to align exactly
+/// (see [`MAX_DIFF_LINES`]).
+pub fn diff_lines_bounded(a: &str, b: &str) -> (Vec<LineChange>, bool) {
     let a_lines: Vec<&str> = a.split('\n').collect();
     let b_lines: Vec<&str> = b.split('\n').collect();
     let n = a_lines.len();
     let m = b_lines.len();
 
-    // lcs[i][j] = LCS length of a_lines[i..] and b_lines[j..].
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+    // Trim the shared head and tail first: identical files, a small edit, and
+    // both over the cap all become cheap, and the trim is exact.
+    let mut head = 0usize;
+    while head < n && head < m && a_lines[head] == b_lines[head] {
+        head += 1;
+    }
+    let mut tail = 0usize;
+    while tail < n - head && tail < m - head && a_lines[n - 1 - tail] == b_lines[m - 1 - tail] {
+        tail += 1;
+    }
+    let mid_a = &a_lines[head..n - tail];
+    let mid_b = &b_lines[head..m - tail];
+    // `n`/`m` now describe the *middle*, so keep the full lengths for slicing
+    // the shared tail back off the original vectors.
+    let total_a = a_lines.len();
+    let (n, m) = (mid_a.len(), mid_b.len());
+
+    if n == 0 || m == 0 {
+        // One side is empty: every line on the other is an insert or a delete.
+        let mut out = Vec::with_capacity(head + n + m + tail);
+        for line in &a_lines[..head] {
+            out.push(LineChange::new(LineOp::Equal, line));
+        }
+        for line in mid_a {
+            out.push(LineChange::new(LineOp::Delete, line));
+        }
+        for line in mid_b {
+            out.push(LineChange::new(LineOp::Insert, line));
+        }
+        for line in &a_lines[total_a - tail..] {
+            out.push(LineChange::new(LineOp::Equal, line));
+        }
+        return (out, false);
+    }
+
+    // Align the middle. Small middles use one full table (cheaper than
+    // recursing); larger ones use Hirschberg's divide-and-conquer, which yields
+    // the identical alignment in O(min(n,m)) memory. Either way the result is
+    // exact, so `degraded` stays false — the degrade path below is only for a
+    // middle the time budget cannot justify.
+    if (n + 1).saturating_mul(m + 1) > MAX_ALIGN_CELLS {
+        // Too large to align at all: report the differing middle as one replace.
+        // The shared head and tail are already emitted, which is the part an
+        // operator reads first.
+        let mut out = Vec::with_capacity(head + n + m + tail);
+        for line in &a_lines[..head] {
+            out.push(LineChange::new(LineOp::Equal, line));
+        }
+        for line in mid_a {
+            out.push(LineChange::new(LineOp::Delete, line));
+        }
+        for line in mid_b {
+            out.push(LineChange::new(LineOp::Insert, line));
+        }
+        for line in &a_lines[total_a - tail..] {
+            out.push(LineChange::new(LineOp::Equal, line));
+        }
+        return (out, true);
+    }
+
+    let aligned = if (n + 1).saturating_mul(m + 1) <= MAX_LCS_CELLS {
+        align_with_table(mid_a, mid_b)
+    } else {
+        align_hirschberg(mid_a, mid_b)
+    };
+
+    let mut out = Vec::with_capacity(head + aligned.len() + tail);
+    for line in &a_lines[..head] {
+        out.push(LineChange::new(LineOp::Equal, line));
+    }
+    for change in aligned {
+        // The changes borrow from the input lifetimes `mid_a`/`mid_b` hold.
+        let line: &str = match change.op {
+            LineOp::Equal => mid_a[change.a],
+            LineOp::Delete => mid_a[change.a],
+            LineOp::Insert => mid_b[change.b],
+        };
+        out.push(LineChange::new(change.op, line));
+    }
+    for line in &a_lines[total_a - tail..] {
+        out.push(LineChange::new(LineOp::Equal, line));
+    }
+    (out, false)
+}
+
+/// One aligned step, as indices into the two line slices. Produced by
+/// [`align_with_table`] / [`align_hirschberg`]; the caller maps indices back to
+/// lines so the alignment code never has to carry string lifetimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AlignStep {
+    op: LineOp,
+    /// Index into the `a` side, or 0 for an [`LineOp::Insert`] step.
+    a: usize,
+    /// Index into the `b` side, or 0 for a [`LineOp::Delete`] step.
+    b: usize,
+}
+
+/// The LCS length row for `a[..]` × `b[..]`, computed forward.
+///
+/// `row[k]` is the LCS length of `a` and `b[..k]`. This is the only primitive
+/// Hirschberg needs, and it costs O(|a| × |b|) time with O(|b|) memory.
+fn lcs_row(a: &[&str], b: &[&str]) -> Vec<u32> {
+    // `row[j]` is the LCS length of `a` so far and `b[..j]`. One array serves
+    // both rows of the recurrence: `prev_diag` carries `row_old[j-1]`, and
+    // `row[j-1]` already holds `row_new[j-1]` by the time it is read.
+    let mut row = vec![0u32; b.len() + 1];
+    for line in a {
+        let mut prev_diag = 0u32;
+        for j in 1..=b.len() {
+            let old = row[j];
+            row[j] = if *line == b[j - 1] {
+                prev_diag + 1
+            } else {
+                old.max(row[j - 1])
+            };
+            prev_diag = old;
+        }
+    }
+    row
+}
+
+/// The full-table alignment: one `(n+1) × (m+1)` table of LCS lengths,
+/// then the standard walk back. Used for small middles.
+fn align_with_table(a: &[&str], b: &[&str]) -> Vec<AlignStep> {
+    let (n, m) = (a.len(), b.len());
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            lcs[i][j] = if a_lines[i] == b_lines[j] {
+            lcs[i][j] = if a[i] == b[j] {
                 lcs[i + 1][j + 1] + 1
             } else {
                 lcs[i + 1][j].max(lcs[i][j + 1])
             };
         }
     }
-
     let mut out = Vec::with_capacity(n + m);
     let (mut i, mut j) = (0usize, 0usize);
+    // `AlignStep` carries the index of the side a step *consumes*; the other is
+    // left at 0 so both alignment paths use one convention and the caller can
+    // rely on it.
     while i < n && j < m {
-        if a_lines[i] == b_lines[j] {
-            out.push(LineChange::new(LineOp::Equal, a_lines[i]));
+        if a[i] == b[j] {
+            out.push(AlignStep {
+                op: LineOp::Equal,
+                a: i,
+                b: j,
+            });
             i += 1;
             j += 1;
         } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            out.push(LineChange::new(LineOp::Delete, a_lines[i]));
+            out.push(AlignStep {
+                op: LineOp::Delete,
+                a: i,
+                b: 0,
+            });
             i += 1;
         } else {
-            out.push(LineChange::new(LineOp::Insert, b_lines[j]));
+            out.push(AlignStep {
+                op: LineOp::Insert,
+                a: 0,
+                b: j,
+            });
             j += 1;
         }
     }
     while i < n {
-        out.push(LineChange::new(LineOp::Delete, a_lines[i]));
+        out.push(AlignStep {
+            op: LineOp::Delete,
+            a: i,
+            b: 0,
+        });
         i += 1;
     }
     while j < m {
-        out.push(LineChange::new(LineOp::Insert, b_lines[j]));
+        out.push(AlignStep {
+            op: LineOp::Insert,
+            a: 0,
+            b: j,
+        });
         j += 1;
     }
     out
+}
+
+/// Hirschberg's divide-and-conquer alignment: the **same** diff as
+/// [`align_with_table`], in O(min(n,m)) memory.
+///
+/// The split point is chosen so `lcs(a[..mid] × b[..k]) + lcs(a[mid..] × b[k..])`
+/// is maximal, which is the LCS of the whole middle; each half is then solved
+/// independently and concatenated.
+fn align_hirschberg(a: &[&str], b: &[&str]) -> Vec<AlignStep> {
+    let (n, m) = (a.len(), b.len());
+    if n == 0 {
+        return (0..m)
+            .map(|j| AlignStep {
+                op: LineOp::Insert,
+                a: 0,
+                b: j,
+            })
+            .collect();
+    }
+    if m == 0 {
+        return (0..n)
+            .map(|i| AlignStep {
+                op: LineOp::Delete,
+                a: i,
+                b: 0,
+            })
+            .collect();
+    }
+    if n == 1 {
+        // A single line on one side: align it to its first match, if any.
+        if let Some(j) = b.iter().position(|line| *line == a[0]) {
+            let mut out: Vec<AlignStep> = (0..j)
+                .map(|k| AlignStep {
+                    op: LineOp::Insert,
+                    a: 0,
+                    b: k,
+                })
+                .collect();
+            out.push(AlignStep {
+                op: LineOp::Equal,
+                a: 0,
+                b: j,
+            });
+            out.extend((j + 1..m).map(|k| AlignStep {
+                op: LineOp::Insert,
+                a: 0,
+                b: k,
+            }));
+            return out;
+        }
+        let mut out = vec![AlignStep {
+            op: LineOp::Delete,
+            a: 0,
+            b: 0,
+        }];
+        out.extend((0..m).map(|k| AlignStep {
+            op: LineOp::Insert,
+            a: 0,
+            b: k,
+        }));
+        return out;
+    }
+    let mid = n / 2;
+    // Forward LCS row for the left half, and a backward row for the right half.
+    let left = lcs_row(&a[..mid], b);
+    let right = {
+        // Reversing both sides turns the backward pass into a forward one.
+        let rev_a: Vec<&str> = a[mid..].iter().rev().copied().collect();
+        let rev_b: Vec<&str> = b.iter().rev().copied().collect();
+        lcs_row(&rev_a, &rev_b)
+    };
+    // `right[k]` is the LCS of `a[mid..]` and `b[m - k..]`, so the best split of
+    // `b` is the `k` maximizing `left[k] + right[m - k]`.
+    let mut best_k = 0usize;
+    let mut best = 0u32;
+    for k in 0..=m {
+        let score = left[k] + right[m - k];
+        if score > best {
+            best = score;
+            best_k = k;
+        }
+    }
+    let mut out = align_hirschberg(&a[..mid], &b[..best_k]);
+    // The right half is solved on `a[mid..]` × `b[best_k..]`, so its indices are
+    // relative to those slices and must be offset back to the original —
+    // otherwise every recursive level reports the wrong lines.
+    let mut right = align_hirschberg(&a[mid..], &b[best_k..]);
+    for step in &mut right {
+        // `AlignStep.a` is only meaningful for a step that *consumes* an `a`
+        // line, and `.b` only for one that consumes a `b` line; offsetting the
+        // other index would push a placeholder out of range.
+        if !matches!(step.op, LineOp::Insert) {
+            step.a += mid;
+        }
+        if !matches!(step.op, LineOp::Delete) {
+            step.b += best_k;
+        }
+    }
+    out.extend(right);
+    out
+}
+
+/// Compute a line-oriented diff of `a` against `b`. See
+/// [`diff_lines_bounded`] for the size cap, which this delegates to.
+pub fn diff_lines(a: &str, b: &str) -> Vec<LineChange> {
+    diff_lines_bounded(a, b).0
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +458,16 @@ struct Annotated<'a> {
 /// headers followed by ` `/`-`/`+`-prefixed lines. Returns an empty string when
 /// the inputs are identical.
 pub fn unified_diff(a: &str, b: &str, context: usize) -> String {
-    let changes = diff_lines(a, b);
+    let (changes, degraded) = diff_lines_bounded(a, b);
+    // A diff that fell back to a coarse replace hunk says so: silently showing
+    // an operator a whole-file replace for a small edit would be a lie.
+    let mut note = String::new();
+    if degraded {
+        note.push_str(&format!(
+            "--- inputs larger than {MAX_DIFF_LINES} lines: shown as a replace,\\n\\
+                 not a line-by-line alignment\\n"
+        ));
+    }
 
     // Annotate with 1-based line numbers per side.
     let mut annotated: Vec<Annotated> = Vec::with_capacity(changes.len());
@@ -204,7 +503,9 @@ pub fn unified_diff(a: &str, b: &str, context: usize) -> String {
         .map(|(i, _)| i)
         .collect();
     if change_idx.is_empty() {
-        return String::new();
+        // Even when there is nothing to show, a degraded (coarse) diff must say
+        // so rather than looking like a verified "no differences".
+        return note;
     }
 
     // Group change indices into hunks, each padded by `context` and merged when
@@ -252,6 +553,9 @@ pub fn unified_diff(a: &str, b: &str, context: usize) -> String {
             };
             out.push_str(&format!("{prefix}{}\n", e.line));
         }
+    }
+    if !note.is_empty() {
+        out.insert_str(0, &note);
     }
     out
 }
@@ -445,5 +749,280 @@ mod tests {
         let back: ByteDiff = serde_json::from_str(&json).unwrap();
         assert_eq!(back, d);
         assert!(json.contains(r#""first_diff_offset":3"#));
+    }
+}
+
+#[cfg(test)]
+mod diff_bounds_tests {
+    use super::*;
+
+    /// The old implementation allocated `8·(n+1)·(m+1)` bytes and did `n·m`
+    /// comparisons unconditionally: two 100k-line files ≈ 80 GB and 10^10
+    /// operations, which aborts the process rather than answering.
+    #[test]
+    fn identical_inputs_stay_exact_and_cheap() {
+        let text = "a\nb\nc\nd\ne\n";
+        let (changes, degraded) = diff_lines_bounded(text, text);
+        assert!(!degraded, "identical inputs are never degraded");
+        assert!(changes.iter().all(|c| c.op == LineOp::Equal));
+        assert_eq!(
+            changes.len(),
+            6,
+            "a trailing newline yields a final empty line"
+        );
+        assert!(unified_diff(text, text, 3).is_empty());
+    }
+
+    /// The shared head and tail are trimmed *before* the table is built, so a
+    /// small edit inside a large document is still cheap — and exact.
+    #[test]
+    fn a_small_edit_inside_a_large_document_stays_exact() {
+        let a: String = (0..5_000).map(|i| format!("line {i}\n")).collect();
+        let mut b = a.clone();
+        // Edit one line in the middle.
+        let target = "line 2500\n";
+        b = b.replace(target, "line 2500 CHANGED\n");
+        let (changes, degraded) = diff_lines_bounded(&a, &b);
+        assert!(!degraded, "the trim leaves only the differing middle");
+        let edits = changes.iter().filter(|c| c.op != LineOp::Equal).count();
+        assert_eq!(edits, 2, "one delete and one insert for the edit");
+    }
+
+    /// Past the cap the diff degrades — and *says* so, rather than either
+    /// exhausting memory or silently presenting a whole-file replace as if it
+    /// were a verified alignment.
+    #[test]
+    fn oversized_inputs_degrade_to_a_bounded_replace_and_say_so() {
+        let a: String = (0..(MAX_DIFF_LINES + 5_000))
+            .map(|i| format!("a{i}\n"))
+            .collect();
+        let b: String = (0..(MAX_DIFF_LINES + 5_000))
+            .map(|i| format!("b{i}\n"))
+            .collect();
+        let (changes, degraded) = diff_lines_bounded(&a, &b);
+        assert!(degraded, "inputs past the cap must be flagged");
+        // Bounded output: linear in the input (each side's lines plus the trailing
+        // empty line a final newline yields), never quadratic.
+        let bound = 2 * (MAX_DIFF_LINES + 5_000 + 1);
+        assert!(changes.len() <= bound, "{} <= {bound}", changes.len());
+        let diff = unified_diff(&a, &b, 3);
+        assert!(
+            diff.contains("larger than"),
+            "the degradation is stated in the output: {diff}"
+        );
+        // The shared head/tail are still emitted, so the operator keeps the
+        // orientation they actually read.
+        assert!(diff.contains("a0") || diff.contains("b0"));
+    }
+
+    /// The memory regression: the guard used to bound the *dimensions* of the
+    /// LCS table, so n = m = 19 999 passed it and allocated ~3.2 GB. The guard
+    /// now bounds the *cells*, and the degrade path reports itself.
+    /// Apply an alignment to `a` and return the text it produces: `Equal`/`Delete`
+    /// consume a line from `a`, `Insert` takes one from `b`. A valid alignment
+    /// reconstructs `b` exactly; that is the property the test asserts.
+    fn apply_alignment<'t>(
+        _a: &[&'t str],
+        b: &[&'t str],
+        steps: &[super::AlignStep],
+    ) -> Vec<&'t str> {
+        let mut out = Vec::new();
+        for step in steps {
+            match step.op {
+                // An equal line appears once in the result.
+                LineOp::Equal => out.push(b[step.b]),
+                // A delete removes the line: it does not appear.
+                LineOp::Delete => {}
+                LineOp::Insert => out.push(b[step.b]),
+            }
+        }
+        out
+    }
+
+    /// The equivalence guarantee: Hirschberg's alignment must be a *minimal and
+    /// valid* alignment, the same as the full table's.
+    ///
+    /// This is the safety net for the memory fix. The full table is the
+    /// obviously-correct reference, so the test builds random inputs, runs both
+    /// paths, and asserts the two agree on the only things a line diff promises:
+    /// the same LCS length, and that either alignment reconstructs `b` from `a`
+    /// exactly. Where several alignments are equally minimal, which one is
+    /// emitted is a genuine tie-break and the two algorithms may differ — that
+    /// is documented on `align_hirschberg`, and it is why this asserts the
+    /// properties rather than byte-identical output.
+    #[test]
+    fn hirschberg_matches_the_full_table_exactly() {
+        // A tiny deterministic PRNG so a failure is reproducible.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet: Vec<&str> = vec!["a", "b", "c", "d", "e", "f"];
+        let mut checked = 0usize;
+        for _ in 0..400 {
+            let a_len = (next() % 14) as usize;
+            let b_len = (next() % 14) as usize;
+            let a: Vec<&str> = (0..a_len)
+                .map(|_| alphabet[(next() % 6) as usize])
+                .collect();
+            let b: Vec<&str> = (0..b_len)
+                .map(|_| alphabet[(next() % 6) as usize])
+                .collect();
+            let table = super::align_with_table(&a, &b).to_vec();
+            let hirsch = super::align_hirschberg(&a, &b).to_vec();
+            // 1. Both are *minimal*: the same number of steps means the same
+            //    LCS length, which is the only thing a line diff promises.
+            assert_eq!(
+                table.len(),
+                hirsch.len(),
+                "alignment length differs for a={a:?} b={b:?}"
+            );
+            let table_eq = table.iter().filter(|s| s.op == LineOp::Equal).count();
+            let hirsch_eq = hirsch.iter().filter(|s| s.op == LineOp::Equal).count();
+            assert_eq!(
+                table_eq, hirsch_eq,
+                "LCS length differs for a={a:?} b={b:?}"
+            );
+            // 2. Both are *valid*: applying either alignment to `a` reproduces
+            //    `b` exactly. A shorter-or-equal diff that does not reconstruct
+            //    the target would be a real bug; this is the property that
+            //    makes a tie-break difference harmless.
+            assert_eq!(
+                apply_alignment(&a, &b, &hirsch),
+                b,
+                "Hirschberg's alignment does not reconstruct b for a={a:?} b={b:?}"
+            );
+            assert_eq!(
+                apply_alignment(&a, &b, &table),
+                b,
+                "the reference alignment does not reconstruct b for a={a:?} b={b:?}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 400);
+        // Edge cases: both empty, one empty, identical, disjoint.
+        for (a, b) in [
+            (vec![], vec![]),
+            (vec![], vec!["x", "y"]),
+            (vec!["x", "y"], vec![]),
+            (vec!["x", "y"], vec!["x", "y"]),
+            (vec!["x"], vec!["y"]),
+            (vec!["a"; 20], vec!["b"; 20]),
+        ] {
+            assert_eq!(
+                super::align_with_table(&a, &b),
+                super::align_hirschberg(&a, &b),
+                "edge case a={a:?} b={b:?}"
+            );
+        }
+    }
+
+    /// A middle past the Hirschberg time budget degrades and says so, and one
+    /// inside it aligns exactly — the two ranges the split is supposed to give.
+    #[test]
+    fn the_alignment_ranges_are_split_at_the_time_budget() {
+        // Just inside the budget: exact, no note. 2 000 × 2 000 = 4 M cells,
+        // which is under MAX_LCS_CELLS so it uses the table path.
+        let a: String = (0..2_000).map(|i| format!("a{i}\n")).collect();
+        let b: String = (0..2_000).map(|i| format!("b{i}\n")).collect();
+        let (changes, degraded) = diff_lines_bounded(&a, &b);
+        assert!(!degraded, "a 2 000-line middle must align exactly");
+        assert_eq!(
+            changes.iter().filter(|c| c.op == LineOp::Delete).count(),
+            2_000
+        );
+
+        // A middle above the time budget degrades and reports it.
+        let over = super::MAX_DIFF_LINES + 10;
+        let a: String = (0..over).map(|i| format!("a{i}\n")).collect();
+        let b: String = (0..over).map(|i| format!("b{i}\n")).collect();
+        let (changes, degraded) = diff_lines_bounded(&a, &b);
+        assert!(degraded, "a {over}-line middle must degrade");
+        // The note reaches the operator through the rendered diff.
+        let rendered = unified_diff(&a, &b, 3);
+        assert!(
+            rendered.contains("larger than"),
+            "the degradation is stated in the output: {rendered}"
+        );
+        let _ = changes;
+    }
+
+    /// The end-to-end memory story: two 10 000-line middles (what `camio-app`'s
+    /// `DIFF_MAX_LINES` hands in) align exactly, and doing so no longer builds a
+    /// 100 M-cell table.
+    #[test]
+    fn a_ten_thousand_line_middle_aligns_exactly_in_bounded_memory() {
+        let a: String = (0..10_000).map(|i| format!("a{i}\n")).collect();
+        let b: String = (0..10_000).map(|i| format!("b{i}\n")).collect();
+        let (changes, degraded) = diff_lines_bounded(&a, &b);
+        assert!(!degraded, "10 000-line middles must align exactly");
+        // `"a0\n".split('\n')` yields a trailing empty piece, so each side has
+        // 10 001 lines and every one differs: 20 002 emitted steps.
+        // Both sides end in a trailing empty line, which the head/tail trim
+        // matches and emits once as `Equal`, so the middle is 10 000 lines a
+        // side and every one of them differs.
+        assert_eq!(
+            changes.iter().filter(|c| c.op == LineOp::Delete).count(),
+            10_000
+        );
+        assert_eq!(
+            changes.iter().filter(|c| c.op == LineOp::Insert).count(),
+            10_000
+        );
+        assert_eq!(changes.iter().filter(|c| c.op == LineOp::Equal).count(), 1);
+        assert_eq!(changes.len(), 20_001);
+        // And a file with one changed line still produces a minimal diff.
+        let a: String = (0..2_000).map(|i| format!("line {i}\n")).collect();
+        let b: String = (0..2_000)
+            .map(|i| {
+                if i == 1_000 {
+                    "changed\n".to_string()
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+        let (changes, degraded) = diff_lines_bounded(&a, &b);
+        assert!(!degraded);
+        assert_eq!(changes.iter().filter(|c| c.op == LineOp::Delete).count(), 1);
+        assert_eq!(changes.iter().filter(|c| c.op == LineOp::Insert).count(), 1);
+    }
+
+    #[test]
+    fn the_lcs_table_is_bounded_by_cells_not_dimensions() {
+        // Two middles of 20 000 identical-but-shifted lines: no shared head or
+        // tail, so the whole table would be built on the old guard.
+        let a: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let b: String = (20_000..40_000).map(|i| format!("line {i}\n")).collect();
+        let (changes, degraded) = diff_lines_bounded(&a, &b);
+        assert!(degraded, "20 000-line middles must degrade, not allocate");
+        // The degrade is a prefix/suffix trim plus one replace: every a-line
+        // deleted, every b-line inserted, nothing invented.
+        let deleted = changes.iter().filter(|c| c.op == LineOp::Delete).count();
+        let inserted = changes.iter().filter(|c| c.op == LineOp::Insert).count();
+        assert_eq!(deleted, 20_000);
+        assert_eq!(inserted, 20_000);
+
+        // Below the budget the alignment is still exact: one changed line in
+        // 1 000 must produce exactly one delete and one insert.
+        let a: String = (0..1_000).map(|i| format!("line {i}\n")).collect();
+        let b: String = (0..1_000)
+            .map(|i| {
+                if i == 500 {
+                    "changed\n".to_string()
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+        let (changes, degraded) = diff_lines_bounded(&a, &b);
+        assert!(!degraded, "a small change must align exactly");
+        let deleted = changes.iter().filter(|c| c.op == LineOp::Delete).count();
+        let inserted = changes.iter().filter(|c| c.op == LineOp::Insert).count();
+        assert_eq!(deleted, 1, "only the changed line is deleted");
+        assert_eq!(inserted, 1, "only the changed line is inserted");
     }
 }

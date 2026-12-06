@@ -373,8 +373,9 @@ pub(super) fn dispatch(cfg: &WebConfig, path: &str, args: &Value) -> Option<Resu
                 )?)?
             }
             "/api/artifacts" => {
-                let records = store()?.artifacts(Cursor::deserialize(args)?.before)?;
-                json!({ "artifacts": records, "next_before": (records.len() == 50).then(|| records.get(49).map(|r| r.id)) })
+                let (records, next_before) =
+                    store()?.artifacts_page(Cursor::deserialize(args)?.before)?;
+                json!({ "artifacts": records, "next_before": next_before })
             }
             "/api/artifacts/observations" => {
                 let args = Artifact::deserialize(args)?;

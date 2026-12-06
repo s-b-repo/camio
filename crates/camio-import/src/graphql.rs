@@ -23,6 +23,18 @@ const MAX_SELECTION: usize = 40;
 /// Import a GraphQL introspection result, generating one request per root
 /// Query/Mutation field, each a `POST` to `endpoint`.
 pub fn import_graphql(json: &str, endpoint: &str) -> Result<ImportResult, ImportError> {
+    // The documented input cap is enforced here too. `import_bytes` bounds the
+    // *dispatch* entry points, but the JSON paths are called directly by the
+    // CLI (`camio import --graphql`) and the MCP `import_file` tool, so a file of
+    // arbitrary size used to be slurped and parsed with nothing but the
+    // post-parse operation count to stop it.
+    if json.len() > crate::MAX_IMPORT_BYTES {
+        return Err(ImportError::TooLarge(format!(
+            "input is {} bytes, over the {}-byte limit",
+            json.len(),
+            crate::MAX_IMPORT_BYTES
+        )));
+    }
     let doc: Value = serde_json::from_str(json)
         .map_err(|e| ImportError::Parse(format!("not valid JSON: {e}")))?;
 

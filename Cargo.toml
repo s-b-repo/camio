@@ -38,17 +38,18 @@ rust-version = "1.80"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 zip = "9"
 url = "2.5.4"
 base64 = "0.22.1"
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 # Authenticated encryption for encrypted workspace export (camio-core secretbox,
 # plan §F04). RustCrypto, audited; XChaCha20-Poly1305 (24-byte nonce → random
 # nonces are safe) with a PBKDF2-HMAC-SHA256 key from the passphrase.
 chacha20poly1305 = "0.10"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 getrandom = "0.3"
 regex = "1.11.1"
 # rusqlite 0.42 pulls libsqlite3-sys 0.39+, which bundles patched SQLite
@@ -58,8 +59,8 @@ flate2 = "1.0"
 # quick-xml 0.41 fixes the XML-parser DoS advisories RUSTSEC-2026-0194/0195,
 # which matter because camio-import parses untrusted Burp XML.
 quick-xml = "0.41"
-md-5 = "0.10"
-sha1 = "0.10"
+md-5 = "0.11"
+sha1 = "0.11"
 tiny_http = "0.12"
 # Minimal, zero-copy HTTP/1 parser (already in the tree via wreq) used by the
 # intercepting proxy to parse client requests off the wire.
@@ -104,7 +105,6 @@ camio-oast = { path = "crates/camio-oast", version = "0" }
 camio-integrations = { path = "crates/camio-integrations", version = "0" }
 camio-tasks = { path = "crates/camio-tasks", version = "0" }
 camio-web = { path = "crates/camio-web", version = "0" }
-camio-app = { path = "crates/camio-app", version = "0" }
 camio-mcp = { path = "crates/camio-mcp", version = "0" }
 
 [profile.release]

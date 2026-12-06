@@ -114,6 +114,18 @@ pub fn load_from_dir(dir: &Path) -> std::io::Result<PayloadDb> {
         categories.insert(name, set);
     }
 
+    // `read_dir` order is arbitrary and differs across filesystems and inode
+    // layouts, while `categories` is sorted because it is a BTreeMap. Because
+    // `scan_for_signatures` returns hits in first-seen order deduplicated by
+    // category, the *order* of InputEcho findings varied between runs on
+    // identical input — and a nondeterministic report is not a reproducible one.
+    // Sort by (category, needle), which is the same key the categories use.
+    signatures.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| a.needle.cmp(&b.needle))
+    });
+
     Ok(PayloadDb {
         categories,
         signatures,

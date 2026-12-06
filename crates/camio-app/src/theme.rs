@@ -4,8 +4,12 @@
 //! A [`Theme`] is a small, serializable description of colours, corner rounding,
 //! and an optional background image. It is applied to egui's [`egui::Visuals`]
 //! every frame (so edits in the Settings surface take effect live) and persisted
-//! to a JSON file so it survives restarts. Several presets ship, including an
-//! "Antigravity" accent and a "LibreWolf" palette.
+//! to a JSON file so it survives restarts.
+//!
+//! The theme is also handed to the managed browser: `browser::themed_userchrome`
+//! re-points the browser chrome's CSS variables at the theme's palette, so the
+//! browser an operator launches wears the same colours as the window they
+//! launched it from. Changing the theme here changes both.
 
 use egui::{Color32, Rounding, Stroke, Visuals};
 use serde::{Deserialize, Serialize};
@@ -118,8 +122,13 @@ impl Theme {
                 bg_opacity: 0.22,
                 motion: true,
             },
+            // Camio's own warm-dark palette. The previous name, "LibreWolf",
+            // described a *browser this app drives*; the browser now inherits
+            // whichever theme the operator picks (see
+            // `browser::themed_userchrome`), so a theme named after one browser
+            // reads like a browser setting rather than a Camio colour scheme.
             Theme {
-                name: "LibreWolf".into(),
+                name: "Camio Ember".into(),
                 dark: true,
                 accent: [255, 160, 70],
                 window: [18, 16, 20],
@@ -257,6 +266,9 @@ fn col([r, g, b]: [u8; 3]) -> Color32 {
 }
 
 fn scale([r, g, b]: [u8; 3], f: f32) -> [u8; 3] {
+    // Clamping the factor rather than the product: a value outside 0..=1 (a
+    // hand-edited theme file) used to wrap through `as u8`.
+    let f = f.clamp(0.0, 1.0);
     [
         (r as f32 * f) as u8,
         (g as f32 * f) as u8,
@@ -283,7 +295,29 @@ pub fn load() -> Theme {
     std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str::<Theme>(&s).ok())
+        .map(migrate_name)
         .unwrap_or_default()
+}
+
+/// Names a persisted theme carried before a preset was renamed, mapped to the
+/// current name so an operator's saved choice survives the rename instead of
+/// silently changing meaning.
+///
+/// The "LibreWolf" preset became **Camio Ember**: it described a browser the app
+/// *drives*, not a Camio colour scheme, and a theme named after one browser reads
+/// like a browser setting. A `theme.json` written by an older build therefore
+/// arrives here still naming "LibreWolf", and would otherwise show up in the
+/// picker as an entry that no longer exists in the preset list.
+const RENAMED_PRESETS: &[(&str, &str)] = &[("LibreWolf", "Camio Ember")];
+
+/// Migrate a loaded theme's preset name to its current spelling.
+fn migrate_name(mut theme: Theme) -> Theme {
+    for (from, to) in RENAMED_PRESETS {
+        if theme.name == *from {
+            theme.name = (*to).to_string();
+        }
+    }
+    theme
 }
 
 /// Persist a theme to the config path, creating the directory if needed.
@@ -292,7 +326,7 @@ pub fn save(theme: &Theme) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("creating config dir: {e}"))?;
     }
-    let json = serde_json::to_string_pretty(theme).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(theme).map_err(|e| camio_core::error_text(&e))?;
     std::fs::write(&path, json).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
@@ -303,4 +337,33 @@ pub fn load_texture(ctx: &egui::Context, path: &Path) -> Result<egui::TextureHan
     let (w, h) = rgba.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
     Ok(ctx.load_texture("camio_bg", color, egui::TextureOptions::LINEAR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A theme persisted by an older build, under a preset name that has since
+    /// been renamed, must keep its colours and pick up the new name.
+    #[test]
+    fn a_renamed_preset_is_migrated_not_dropped() {
+        let theme = Theme {
+            name: "LibreWolf".into(),
+            ..Theme::default()
+        };
+        let migrated = migrate_name(theme.clone());
+        assert_eq!(migrated.name, "Camio Ember");
+        // Colours survive: a rename must not restyle the operator's app.
+        assert_eq!(migrated.accent, theme.accent);
+        assert_eq!(migrated.window, theme.window);
+        // A current name is untouched.
+        assert_eq!(migrate_name(Theme::default()).name, Theme::default().name);
+    }
+
+    #[test]
+    fn the_ember_preset_exists_under_its_new_name() {
+        let names: Vec<String> = Theme::presets().into_iter().map(|t| t.name).collect();
+        assert!(names.iter().any(|n| n == "Camio Ember"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "LibreWolf"), "{names:?}");
+    }
 }

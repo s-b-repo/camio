@@ -64,7 +64,9 @@ impl EngineForwarder {
                     // real TLS/HTTP-2 fingerprint.
                     let res = engine
                         .send_faithful(job.req, Source::Proxy)
-                        .map_err(|e| ForwardError(e.to_string()));
+                        // `{e:#}` keeps anyhow's context chain, which
+                        // `to_string()` drops.
+                        .map_err(|e| ForwardError(format!("{e:#}")));
                     let _ = job.reply.send(res);
                 }
             })

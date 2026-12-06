@@ -6,6 +6,311 @@ versioning once it reaches 1.0.
 
 ## [Unreleased]
 
+### Added
+
+- **Attack-chain runner** (`camio-automate::chain_run`). The chain compiler
+  (`chain.rs`) could already substitute `${var}` tokens, gate steps on
+  `Condition`s and pull values out of responses with `Extractor`s — but nothing
+  executed them, so *step 2 always saw the initial state*, not what step 1
+  actually returned. `run_chain` is the missing runtime: it threads `ChainState`
+  forward per payload branch, re-evaluates conditions between steps, records a
+  skipped step with the predicate that excluded it, aborts (rather than sends)
+  on an unresolved `${var}`, offers every extractor-produced URL to an optional
+  authorization guard, and derives operator-facing **signals** (a session-shaped
+  cookie issued, a redirect leaving the origin, a status transition). Bounded by
+  `MAX_CHAIN_REQUESTS` (5,000) and exposed as JSON for reports/MCP. Runs on a
+  worker thread in the desktop app so the window keeps painting.
+- **Findings → executable chains** (`camio_automate::chain_blueprints`).
+  `suggest_attack_chains` composed findings into *prose* narratives that nothing
+  could run. Six blueprints now compile a narrative into a real `Chain`, gated on
+  the rule ids that produced them: reflected-XSS sink confirmation,
+  SQLi→boolean-bypass, open-redirect→callback, CSRF-token→mutate,
+  traversal→disclosure, and SSTI→escalation. Each is pre-planned with a
+  projected request count, and a test asserts every blueprint passes the chain
+  compiler's dependency check (it caught a step using `${payload}` with no set).
+- **`camio chains --run`** executes the compiled chains (ACTIVE class, scope
+  re-checked on every step, `--confirm` required, `--dry-run` plan by default),
+  passively reviews the chain's own traffic, and stores the findings.
+- **`stealth` fingerprint preset** — every anti-detect toggle on (RFP,
+  letterboxing, first-party isolation, canvas/audio/font randomization, WebRTC
+  off, tracking protection, DNT, trimmed referrers, tab-history limits, plus the
+  new cookie-banner-handling-off, tracking-param stripping and no-speculative-
+  fetch toggles). One definition in `camio_core::fingerprint::Preset`, shared by
+  the CLI, web UI, desktop app, MCP and the workflow builder.
+- **Camio brand & phone-home lockdown** (`FingerprintProfile::brand_prefs`,
+  ~135 prefs) applied to *every* profile including `off`: the managed browser now
+  presents as a stock install rather than a fork — no telemetry ping carrying a
+  client id, no Normandy rollout channel, no crash report with a build id, no
+  first-run welcome or "What's New", a local `about:blank` home/new-tab page, and
+  every `camoufox.*` build flag (pocket, onboarding, experiments, telemetry,
+  remote settings, sponsored topsites, …) switched off. URL-based phone-home is
+  disabled by *emptying the endpoint*, because a flag cannot stop a caller that
+  dereferences a URL. Inspect with `camio fingerprint show --format brand`; a
+  test keeps `browser/branding/camio-user.js` in sync with the renderer.
+- **Profiles & personas surface** (native app **Profiles**, web **Profiles &
+  personas**): pick the preset, the OS persona or a reproducible seeded-random
+  identity, preview the exact profile it produces, and launch *that* one. The
+  browser and the matched engine share it.
+- **Themed browser chrome**: the app theme's palette is written into the managed
+  browser's `userChrome.css` (`browser::themed_userchrome`), so the browser an
+  operator launches wears the GUI's colours; a light theme also flips the
+  browser's form controls. The "LibreWolf" theme preset is renamed **Camio
+  Ember** — it described a browser the app drives, not a Camio colour scheme.
+- **Chain running across all four front ends** — `camio chains --run` (CLI),
+  `/api/chain_run` (web workbench, plan-then-confirm with a projected request
+  count), the desktop **Attack chains** surface (worker thread + live spinner),
+  and MCP `chain_run` + `attack_chains` tools. The gate is identical everywhere:
+  the policy decides the action class, and the sender re-decides scope on *every
+  step*, because a step's URL can be built from the previous step's response.
+- **Web UI loading states**: skeleton blocks with a gradient sweep (the shape of
+  what is arriving, not just a spinner), a pulsing live-state dot, and a busy
+  shimmer on buttons mid-flight — all disabled under `prefers-reduced-motion`.
+
+### Security / dependencies
+
+- **`sha2` 0.10.9 was yanked on crates.io** and is a *direct* Camio dependency,
+  so it failed `cargo deny check` — the one case `deny.toml` explicitly refuses
+  to paper over. Bumped the whole digest family to the current line rather than
+  ignoring it: `sha2` 0.11.3, `pbkdf2` 0.13.0, `hmac` 0.13.0, `md-5`/`sha1` 0.11,
+  `digest`/`crypto-common`/`block-buffer` 0.11/0.12. Also `pin-project-lite`
+  0.2.18 → 0.2.19 (also yanked). `cargo deny check` now reports
+  *advisories ok, bans ok, licenses ok, sources ok*.
+- **A forged `Host` header bypassed the SSRF guard.** `Scope::decide` read the
+  host from the URL only, so a request whose URL named a public host but whose
+  `Host` header named `localhost`/`127.0.0.1`/`169.254.169.254`/an internal name
+  was decided **in-scope** and sent — the header is what the server actually
+  routes on. This is exactly the shape a target-controlled value produces when
+  it reaches a header through chain/workflow/macro substitution, and it closed
+  the plan §16 "DNS rebinding, SSRF" test for the header case. The guard now
+  covers the request's `Host` header (port and IPv6 brackets stripped). The fix
+  is **additive**: a request is newly blocked only when its `Host` header itself
+  names a guarded destination, so the `host-header-injection` check (which
+  poisons `X-Forwarded-Host`/`X-Host`, not `Host`) and a lab profile's
+  `--allow-private` opt-in are both unaffected.
+- **The SSRF name guard missed the reserved and corporate suffixes.** Added
+  `.home.arpa`, `.lan`, `.corp`, `.intranet`, `.localdomain`, `ip6-localhost`
+  and `ip6-loopback`, so a target's DNS cannot hand back an internal address
+  through a name the guard did not know.
+- **Clippy clean across the workspace** — including under the CI's
+  `-D warnings` gate. The last four were pre-existing: a `pub` item after a test
+  module in `projects_api.rs` (moved above it, so the next thing appended to the
+  file does not land inside it), a needless borrow and a `let`-and-return in
+  `proxy_api.rs`'s tests.
+
+### Security
+
+Audited the workspace for bugs, vulnerabilities and design gaps and fixed what
+was found. Nothing was removed; every fix adds a guard or a bound.
+
+**Critical / High**
+
+- **`chains --run` could never execute.** Its gate used `Policy::safe()`, whose
+  `allow_active` is `false`, so `gate_action_with(Active, …)` always returned
+  `Deny` — the feature was dead code while still looking gated. It also passed a
+  literal `true` for `confirmed` instead of `args.confirm`, the only call site in
+  the tree that did. It now uses the identical policy literal `activescan` uses.
+- **`camio workflow` had no policy gate at all.** Only `--confirm`. An
+  `active_scan` step ran with `allow_active` never consulted and no
+  `has_explicit_targets()` check, on the path where the operator is least likely
+  to notice. It now gates the first network step exactly like `macro_cmd` does
+  per step.
+- **A forged `Host` header bypassed the SSRF guard.** `Scope::decide` read the host
+  from the URL only, so `Host: localhost` on a public URL was decided in-scope
+  and sent — and the header is what the server routes on. This is the shape a
+  target-controlled value takes when it reaches a header via chain/workflow/macro
+  substitution. The guard now covers the request's `Host` header.
+- **The blind-relay's server→client copy died after 250 ms of origin silence.**
+  `relay_streams` set a 250 ms read timeout to poll its idle deadline, but treated
+  the resulting `WouldBlock`/`TimedOut` as "peer closed" — tearing down the
+  *default* HTTPS tunnel on any TLS handshake gap, think-time or long-poll, then
+  blocking forever in `c2u.join()` with the tunnel half-open. A read timeout now
+  continues, as `pump_frames` already did.
+- **`Content-Length` silently won over `Transfer-Encoding`.** RFC 9112 §6.1 says
+  chunked framing overrides the length; the proxy let the length win, leaving the
+  whole chunked stream in `Conn::buf` where it was parsed as the next pipelined
+  request — request-splitting inside the proxy, and a captured body that was not
+  what the client sent. Chunked now wins.
+- **`relay_streams`' truncation flag was inverted** and **the AI integrity lock
+  was checked on an unauthenticated binding.** The first made every successful
+  `camio-pro` call fail while a *truncated* JSON document was silently parsed;
+  the second let a rogue AI re-pin `integrity_hash` and have `check-integrity`
+  print "ok integrity matches". `verify_binding` now runs before `verify_integrity`.
+- **The AI session key had a guessable fallback.** If `/dev/urandom` could not be
+  read it derived from `SHA-256(nanos ‖ pid ‖ constant)` — recomputable by anyone
+  who can observe a process start, and silent. A session key is the root of the
+  signed-capability design, so a weak one does not weaken it, it removes it:
+  `getrandom` is now the fallback and failure is a panic, not a secret.
+
+**Medium**
+
+- **`camio.proxy`'s CONNECT path bypassed `Policy::gate`.** `process_request` and
+  `handle_ws_upgrade` both gate; CONNECT only ran the scope decision, so under
+  `require_confirmation: true` every plain-HTTP request got a 403 while a CONNECT
+  tunnel — the path that carries intercepted HTTPS plaintext — was still
+  established and blind-relayed. It now gates, and captures the refusal.
+- **WebSocket frames were re-masked with a fixed key.** Every client→server frame
+  left with the constant mask `12 34 56 78`, and an *unmasked* client frame was
+  corrupted into masked garbage. Unedited frames are now forwarded byte-identically
+  (mask key included); only an edited payload is re-framed.
+- **`html_decode` was O(N²)** — an `&` with no `;` scanned to the end of the buffer,
+  so N unterminated `&`s cost N full scans. A 1 MiB hostile payload took minutes.
+  The entity scan is now bounded.
+- **The LCS diff table could reach 3.2 GB.** The guard bounded the table's
+  *dimensions* rather than its size, so 19 999 × 19 999 passed it. The middle is
+  now aligned with Hirschberg's divide-and-conquer — the same minimal diff in
+  O(min(n,m)) memory — with 400 randomized cases asserting the two agree on LCS
+  length and that either reconstructs `b` from `a` exactly.
+- **A placeholder body was sized from an unvalidated stored length.** A corrupt
+  `camio.db` with `req_len = 2^40` turned one query into a 1-TB allocation.
+  Clamped, like every sibling path in the crate already was.
+- **`oast_interactions(limit)` did not clamp a negative limit.** SQLite reads
+  `LIMIT -1` as *no limit*, so one call materialised the whole table.
+- **`handle_connect`'s `Take::limit()` semantics were inverted**, which also
+  stalled the paid features for the full 120 s because the pipe was never drained.
+- **The managed browser inherited the whole parent environment**, so an AI provider
+  key or `HTTPS_PROXY` credential reached the process that renders untrusted pages.
+- **IPv6 forms embedding a guarded IPv4 were not unwrapped.** Only `::ffff:a.b.c.d`
+  was. Added NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001::/32` and the
+  deprecated IPv4-compatible `::a.b.c.d`.
+- **`SessionKey`, `secretbox`, plugins and rate limiting** — the entropy fallback,
+  the KDF iteration ceiling, plugin symlink escapes and the limiter's
+  uncanonicalised key (so `example.com` and `example.com.` no longer each get a
+  full burst) were all tightened.
+- **`import_har`/`import_burp_xml` had no size cap** while their OpenAPI/GraphQL
+  siblings did, so a direct caller could allocate unboundedly before the entry check.
+
+**Low**
+
+- An empty `ScopeRule::include("")` compiled to `Expr::True` and satisfied the
+  explicit-targets requirement, silently disabling the protection.
+- `foo:///x`-style URLs produced an empty host, which failed *open* past the guard.
+- The SSRF name list missed `.home.arpa`, `.lan`, `.corp`, `.intranet`,
+  `.localdomain`, `ip6-localhost`, `ip6-loopback`.
+- Web UI: the OAST collector defaulted to `0.0.0.0:8888` — an unauthenticated
+  listener on every interface from an unconfigured start — and neither its bind
+  address nor its callback `base` was validated. Both are now checked: `loopback`
+  for the bind, and a `host[:port]` shape for the base, since that text ends up
+  inside a URL the operator is handed to plant in a payload.
+
+### Documented, found but not fixed (tracked)
+
+The audit surfaced these; they are recorded with their impact so the next pass
+does not rediscover them. None is a regression from this work.
+
+- **DNS rebinding.** `Scope::decide` checks the hostname the operator typed; it
+  does not resolve it, so a name with a short-TTL A record pointing at `127.0.0.1`
+  or `169.254.169.254` passes. Closing it properly means resolving before the
+  connect and *pinning* the vetted IP, which is a change to the connection path in
+  `camio-request` — deliberately not done inside a hardening pass.
+- **The AI binding does not commit to `allow_private` / `allow_metadata`.** Those
+  two switches widen the SSRF guard but are not inputs to the binding hash, so
+  flipping them mid-session keeps an existing binding valid.
+- **`authorize_findings` never verifies the binding.** It compares target hashes
+  only, unlike `verify_and_authorize_target`, so anything that can write the
+  binding file can append a host hash and widen the read path.
+- **Network-touching MCP tools are classified `ActionClass::Read`**
+  (`subfinder_enum`, the OAST mint/dial tools), which `Policy::gate` lets through
+  before any scope or confirmation check.
+- **`camio-pro`'s team-sync merge is unauthenticated** (`merge_snapshots` unions a
+  peer's scope rules straight into the local workspace), and `camio-pro` is
+  located by scanning `$PATH` with its secrets passed in argv.
+- **Plugin execution has no authorization hook**: `PluginManifest::kind` and
+  `permissions.network` are parsed and displayed but never enforced.
+- The CLI's `capture` command neither scope-decides nor stamps the exchanges it
+  stores, and `proxy` writes no audit row; `dast`, `crawl` and `retest` have no
+  rate limiter; `fuzz`'s approval hash does not cover `--attack` or the payload
+  sets; `--json` sends and `jwt --analyze`'s cracked secret go to stdout;
+  `team host/sync` accept `--team-secret` in argv.
+- The proxy's `write_response` does not validate CR/LF in a reason phrase or
+  header (reachable only from Match&Replace or a custom interceptor), its accept
+  queue is unbounded, and `read_chunked` caps neither chunk count nor trailer
+  bytes.
+- The OAST **DNS responder answers any `<8-hex>.<anything>` name** without
+  verifying it is under the collector's base, which makes it an open resolver on
+  whatever address it is bound to.
+- `pro_bridge`'s readers and `capture`'s BiDi exchanges are unbounded;
+  `sitemap`'s breadth and `config`'s lexical-only containment; `encoding`'s
+  unbounded chain amplification; the captcha-OCR temp file's predictable name;
+  the older `run_ai_task` prompt builders' missing `redact_untrusted` framing; the
+  API key reaching error bodies from a hostile provider endpoint; and
+  `upstream_proxy` being unvalidated in the web UI.
+
+### Attack quality
+
+Audited the testing engines for false negatives and probe-construction bugs —
+the class of defect that makes a tester conclude "clean" for a live target.
+
+- **A partially-encoding XSS sink was reported as clean.** The reflected-XSS check
+  matched the *exact* probe sequence, so a target that encodes `<` and `>` but
+  leaves `'` raw — extremely common, and enough to break out of a single-quoted
+  attribute — produced no finding at all. It now reports those as a
+  partial-encoding sink naming *which* metacharacters survived, gated on the
+  marker appearing in the reflected **span** (not the page's own markup). The raw
+  probe is no longer interpolated into the stored finding.
+- **A dead transport read as a clean target.** Every per-probe path `continue`d
+  on a refused send, so a run where nothing was answered returned an empty
+  finding list indistinguishable from "checked, nothing found". `ProbeStats`
+  (`run_active_with_stats`) now records attempts/responses/refused and produces
+  the sentence a front end should show next to a zero-finding result; the CLI
+  prints it and the web API returns it, and no check's behaviour changed.
+- **A missing baseline response collapsed the SQLi differential.** An exchange
+  that was sent but never answered produced an empty signature set, so every
+  probe's error looked "new" — a target that 500s on the plain request was
+  reported High/Firm SQLi. It now bails, as the refused-baseline case already did.
+- **TRACE/OPTIONS/HEAD/write probes inherited a stale `Content-Length`.** A
+  body-less probe built from a POST base declared bytes it did not send — a
+  framing desync a strict target answers with a 400, which then reads as "TRACE
+  disabled". `clear_body_framing` drops the framing headers (and the
+  `Content-Type`) with the body.
+- **An appended query pair could be swallowed whole.** The separator was
+  guessed as `;` whenever the query contained one and no `&`, so a value holding
+  a `;` (`?q=a;b`) made the appended probe join with `;` — which most servers
+  read as part of the preceding value. The probe was sent, stored and counted
+  while testing nothing. `&` is now always used for an *appended* pair; a `;`
+  that was actually observed for a replaced pair is still preserved.
+- **Deduplication promoted severity without confidence.** Two findings sharing a
+  title collapsed to "High / Tentative", so a reviewer filtering on `Firm` missed
+  a finding the run had confirmed. Confidence is now promoted alongside
+  severity (which needed `Ord` on `Confidence`).
+- **The crawler's refused seed** is counted in `skipped` (verified, and now
+  locked in by a test — the audit's premise was wrong here, and the test says so).
+
+Verified-and-not-changed, for the record: no check follows a redirect; no check
+rewrites a framing or routing header; no probe URL is built from
+attacker-controlled data; regexes are all `OnceLock`-cached with bounded
+patterns and Rust's `regex` is DFA-based, so catastrophic backtracking is
+structurally impossible; response bodies are bounded at every read.
+
+### Fixed
+
+- **Fix the build.** `camio-web` called `camio_core::profile_for_os` /
+  `profile_for` / `parse_preset` / `parse_persona_os`, which lived in
+  `camio-cli`'s binary. The preset/profile builders now live in `camio-core`
+  (with a pinned `PINNED_CAMOUFOX_VERSION` the engine aliases), so the CLI, the
+  web UI, the desktop app, MCP and workflows build the *same* profile from the
+  same inputs.
+- **`Extractor::Regex` was not a regex.** It did a literal `body.find(pattern)`
+  and returned the following non-whitespace run, so a real pattern
+  (`csrf=([a-f0-9]+)`) silently produced a confident wrong value. It is now a
+  real `regex::Regex` capture (group 1, falling back to the whole match), and an
+  uncompilable pattern yields `None` so the runner reports it instead of
+  inventing one.
+- **Active checks now cover the whole input surface.** `discovered_params`
+  filtered to `QueryParam | BodyParam`, so JSON fields, XML text/attributes and
+  cookies were enumerated but never probed. `with_param` implements those
+  rewrites (and refuses framing/routing headers), widening every active check.
+- **Duplicate prefs in `user.js`.** The policy's telemetry block and the brand
+  lockdown both wrote e.g. `toolkit.telemetry.enabled`; `to_prefs` now collapses
+  duplicates with last-wins at the first position, so the resolution is in the
+  code rather than in whichever line the parser happened to read last.
+- **Chain planning could report a conditional step as skipped.** `plan_chain`
+  seeded placeholder values for extracted variables, so a `when: VarEquals` over
+  a status code that only exists at run time was decided as false. Steps whose
+  fate depends on a runtime value are now reported as `conditional`.
+- **The blind-SSRF check slept once.** A callback arriving just after the window
+  was missed, and a fast one still cost the full wait. It now polls until every
+  token has been hit or the window closes, and names how the callback arrived.
+
 ## [0.5.0] — 2026-12-02
 
 ### Added

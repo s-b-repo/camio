@@ -70,9 +70,15 @@ impl RateLimiter {
         let mut host_guard = crate::sync::recovered_lock(&self.buckets);
         let mut global_guard = crate::sync::recovered_lock(&self.global_bucket);
 
+        // Canonicalise the key before it reaches the map. `url` preserves the
+        // root dot, so `example.com` and `example.com.` were two *separate*
+        // buckets — each with a full burst, which doubles the effective per-host
+        // rate the limit exists to enforce.
+        let key = canonical_host(host);
+
         let host_ok = match self.per_host {
             Some(rate) => {
-                let b = host_guard.entry(host.to_string()).or_insert(Bucket {
+                let b = host_guard.entry(key.clone()).or_insert(Bucket {
                     tokens: rate.capacity,
                     last: now,
                 });
@@ -95,7 +101,7 @@ impl RateLimiter {
 
         if host_ok && global_ok {
             if self.per_host.is_some() {
-                if let Some(b) = host_guard.get_mut(host) {
+                if let Some(b) = host_guard.get_mut(&key) {
                     b.tokens -= 1.0;
                 }
             }
@@ -151,6 +157,23 @@ impl Default for RateLimiter {
     fn default() -> Self {
         RateLimiter::unlimited()
     }
+}
+
+/// The canonical per-host bucket key.
+///
+/// A trailing root dot is stripped (`url` keeps it, and a resolver treats the
+/// two names as one host) and the key is lower-cased, because DNS names are
+/// case-insensitive. An empty key is preserved as-is: a request with no host has
+/// already been refused by the scope guard, so this path is only reached with a
+/// real hostname.
+fn canonical_host(host: &str) -> String {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        // `"."` and `""` both mean "no host"; keep them distinct from each other
+        // but stable.
+        return String::new();
+    }
+    trimmed.to_ascii_lowercase()
 }
 
 fn refill(b: &mut Bucket, rate: Rate, now: Instant) {
@@ -214,6 +237,25 @@ mod tests {
         let t0 = Instant::now();
         assert!(rl.try_acquire_at("a", t0));
         assert!(!rl.try_acquire_at("a", t0)); // global empty even though host has tokens
+    }
+
+    /// `example.com` and `example.com.` are the same host to a resolver, so they
+    /// must share one bucket: separate buckets each get a full burst, which
+    /// doubles the effective per-host rate the limit exists to enforce.
+    #[test]
+    fn the_root_dot_does_not_double_the_rate() {
+        let limiter = RateLimiter::new(Some(1.0), None);
+        let start = Instant::now();
+        // One request per second: the first succeeds immediately.
+        assert!(limiter.try_acquire_at("example.com", start));
+        // The same host spelled with a root dot must hit the same bucket.
+        assert!(!limiter.try_acquire_at("example.com.", start));
+        // So must the uppercased form (DNS names are case-insensitive).
+        assert!(!limiter.try_acquire_at("EXAMPLE.COM", start));
+        // A genuinely different host is unaffected.
+        assert!(limiter.try_acquire_at("other.example", start));
+        // And after a full token refills, the dotted spelling gets it.
+        assert!(limiter.try_acquire_at("example.com.", start + Duration::from_secs(1)));
     }
 
     #[test]

@@ -59,35 +59,46 @@ use std::io::Read;
 pub struct SessionKey([u8; 32]);
 
 impl SessionKey {
-    /// Sample 32 bytes from `/dev/urandom`. If that read fails (e.g.
-    /// containers that haven't exposed `/dev/urandom`), fall back to a
-    /// `SHA-256(time | pid | counter)` seed — weaker but deterministic to
-    /// debug. Prefer [`SessionKey::from_bytes`] in tests.
+    /// Sample 32 bytes of OS entropy.
+    ///
+    /// The sources are tried strongest-first. `/dev/urandom` is read directly;
+    /// if it is unavailable, `getrandom` is used — the same syscall
+    /// `secretbox` relies on, and one that does not exist as a *file* a
+    /// container can simply fail to mount.
+    ///
+    /// There is deliberately **no entropy fallback**. The previous fallback
+    /// derived the key from `SHA-256(nanos ‖ pid ‖ constant)` — recomputable by
+    /// anyone who can observe a process's start time, and identical for two
+    /// processes sharing a pid and nanosecond — and it failed *silently*, so a
+    /// binding would keep "working" with a key an adversary can recompute. A
+    /// session key is the root of the whole signed-capability design: a weak one
+    /// does not weaken it, it removes it. If the OS cannot supply entropy, this
+    /// panics rather than minting a guessable key.
     pub fn generate() -> Self {
+        let mut buf = [0u8; 32];
         // /dev/urandom missing means "use the getrandom path"; probing is intended.
         // audit-allow: B4
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            let mut buf = [0u8; 32];
-            if f.read_exact(&mut buf).is_ok() {
-                return SessionKey(buf);
-            }
+        let from_urandom = std::fs::File::open("/dev/urandom").ok().and_then(|mut f| {
+            f.read_exact(&mut buf)
+                .inspect_err(|e| {
+                    eprintln!("camio: reading /dev/urandom for a session key: {e}");
+                })
+                .is_ok()
+                .then_some(())
+        });
+        if from_urandom.is_none() {
+            // The syscall path: works where the file does not, including
+            // seccomp profiles that allow `getrandom` but not opening
+            // character devices.
+            getrandom::fill(&mut buf).unwrap_or_else(|e| {
+                panic!(
+                    "no OS entropy for a session key ({e}); the AI session \
+                     binding would be signed with a guessable key, so it is \
+                     refused rather than weakened"
+                )
+            });
         }
-        // Fallback: this path is only hit on exotic platforms; log it loud
-        // in the Debug output so a reviewer sees it even if the binding
-        // works.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let mut h = Sha256::new();
-        h.update(now.to_le_bytes());
-        h.update(pid.to_le_bytes());
-        h.update(b"camio-session-key-fallback");
-        let d = h.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&d);
-        SessionKey(out)
+        SessionKey(buf)
     }
 
     /// Construct from explicit bytes. The caller is responsible for the

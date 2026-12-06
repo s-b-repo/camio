@@ -142,7 +142,8 @@ impl ImpersonatingEngine {
         let resp = rb
             .send()
             .await
-            .map_err(|e| RequestError::Transport(e.to_string()))?;
+            // `{e:#}` keeps anyhow's context chain.
+            .map_err(|e| RequestError::Transport(format!("{e:#}")))?;
 
         let status = resp.status().as_u16();
         let reason = resp.status().canonical_reason().map(|s| s.to_string());

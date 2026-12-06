@@ -553,12 +553,29 @@ fn html_encode(input: &[u8]) -> Vec<u8> {
 /// `&#NN;`, and hex `&#xHH;` / `&#XHH;`. Lenient — an `&` that does not open a
 /// recognized entity is emitted literally. Numeric references are emitted as
 /// UTF-8.
+/// The longest byte sequence that can be a *real* HTML entity body: the named
+/// references run to ~10 bytes (`&Thetasym;`) and numeric references to
+/// `&#1114111;` / `&#x10FFFF;`, so 24 bytes is generous with room to spare.
+///
+/// The scan for the terminating `;` is bounded by this window. Before, an `&`
+/// with no `;` anywhere in the buffer scanned to the **end of the input**, so
+/// N unterminated `&`s cost N full scans — quadratic. A 1 MiB hostile payload
+/// (trivially produced by any response body, and reachable from
+/// `camio convert --steps html-decode`, the Convert control and a Workflow
+/// node) cost minutes of CPU; 32 MiB was effectively a hang.
+const MAX_ENTITY_BODY: usize = 24;
+
 fn html_decode(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
         if input[i] == b'&' {
-            if let Some(rel) = input[i + 1..].iter().position(|&c| c == b';') {
+            // Bound the search: an entity that does not close inside
+            // `MAX_ENTITY_BODY` bytes is not an entity, so the `&` is literal.
+            // This is what makes an unterminated `&` cost O(1) instead of
+            // O(remaining input).
+            let window_end = (i + 1 + MAX_ENTITY_BODY).min(input.len());
+            if let Some(rel) = input[i + 1..window_end].iter().position(|&c| c == b';') {
                 let entity = &input[i + 1..i + 1 + rel];
                 if let Some(decoded) = decode_entity(entity) {
                     out.extend_from_slice(&decoded);
@@ -1236,6 +1253,68 @@ mod tests {
             .apply(b"&lt;&#65;&#x42;&apos;&amp;")
             .unwrap();
         assert_eq!(decoded, b"<AB'&".to_vec());
+    }
+
+    /// Every entity kind still decodes, including at the end of the buffer —
+    /// the bounded window must not truncate a real entity that closes just
+    /// inside it.
+    #[test]
+    fn html_decode_still_decodes_every_entity_kind() {
+        for (entity, want) in [
+            ("&", "&"),
+            ("<", "<"),
+            (">", ">"),
+            (r#"""#, r#"""#),
+            ("&apos;", "'"),
+            ("&#65;", "A"),
+            ("&#x41;", "A"),
+            ("&#X41;", "A"),
+            ("&#1114111;", "\u{10ffff}"),
+        ] {
+            let got = Transform::HtmlDecode.apply(entity.as_bytes()).unwrap();
+            assert_eq!(got, want.as_bytes(), "`{entity}`");
+        }
+        // A real entity at the very end of the input still decodes: the window
+        // is measured from the `&`, not from a fixed offset.
+        let got = Transform::HtmlDecode.apply(b"prefix&").unwrap();
+        assert_eq!(got, b"prefix&".to_vec());
+        // An unterminated entity longer than the window is literal, and the
+        // bytes after it still decode.
+        let long = format!("&{}amp;", "x".repeat(super::MAX_ENTITY_BODY + 4));
+        let got = Transform::HtmlDecode.apply(long.as_bytes()).unwrap();
+        assert_eq!(got, long.as_bytes());
+    }
+
+    /// The DoS regression: an `&` with no `;` anywhere must not scan to the end
+    /// of the buffer. Before the bounded window this was O(N²) — a 1 MiB body of
+    /// bare `&`s cost minutes of CPU.
+    ///
+    /// The test asserts *time*, which is the only way to catch a quadratic
+    /// path: a correctness-only check passes on both the old and new code.
+    #[test]
+    fn html_decode_is_linear_not_quadratic_on_unterminated_entities() {
+        // 4 MiB of bare `&`s — the shape a hostile response body takes.
+        let hostile = vec![b'&'; 4 * 1024 * 1024];
+        let started = std::time::Instant::now();
+        let decoded = Transform::HtmlDecode.apply(&hostile).unwrap();
+        let elapsed = started.elapsed();
+        // Unchanged: no entity decodes, every byte is literal.
+        assert_eq!(decoded, hostile);
+        // Quadratic code takes minutes on this input; linear takes milliseconds.
+        // The bound is loose (20 s) so a loaded CI box does not flake, while
+        // still being far below the minutes the old code needed.
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "html_decode took {elapsed:?} for 4 MiB of unterminated `&`s —              the entity scan is still unbounded"
+        );
+        // A mixed payload (junk `&`s with no recognized entity) is linear too,
+        // and is emitted byte-for-byte: an unrecognized `&` stays literal.
+        let mut mixed = Vec::new();
+        for _ in 0..200_000 {
+            mixed.extend_from_slice(b"&&junkjunk&junkjunk;");
+        }
+        let decoded = Transform::HtmlDecode.apply(&mixed).unwrap();
+        assert_eq!(decoded, mixed);
     }
 
     #[test]

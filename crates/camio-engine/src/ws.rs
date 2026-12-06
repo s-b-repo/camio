@@ -67,10 +67,12 @@ fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     out.push(0x80 | (opcode & 0x0f)); // FIN + opcode
     let len = payload.len();
     if len < 126 {
-        out.push(0x80 | len as u8); // MASK bit + 7-bit length
+        // `u8::try_from` rather than `as u8`: the branch already proves `len`
+        // fits, and the cast says so without relying on the reader.
+        out.push(0x80 | u8::try_from(len).unwrap_or(125)); // MASK bit + 7-bit length
     } else if len <= 0xffff {
         out.push(0x80 | 126);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.extend_from_slice(&u16::try_from(len).unwrap_or(0xffff).to_be_bytes());
     } else {
         out.push(0x80 | 127);
         out.extend_from_slice(&(len as u64).to_be_bytes());

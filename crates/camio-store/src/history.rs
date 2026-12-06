@@ -8,6 +8,29 @@ use std::borrow::Cow;
 
 pub const INSPECT_BYTES: i64 = 65_536;
 pub const REVIEW_BODY_LIMIT: i64 = 2 * 1024 * 1024;
+
+/// The cap a placeholder body may be sized to.
+///
+/// The stored length is data, not a fact: a truncated, hand-edited or hostile
+/// `camio.db` can carry `req_len = 2^40`, and `vec![0; len]` from that is a
+/// 1-TB allocation in one call — an abort on the CLI/MCP request thread rather
+/// than a row the caller could skip. Every sibling path in this crate already
+/// guards this cast (`evidence::non_negative`, the review cap at
+/// `REVIEW_BODY_LIMIT`); this is the one that did not.
+///
+/// The placeholder carries no content — it exists so older callers see a body of
+/// the right *shape* — so clamping it loses nothing an operator reads.
+const MAX_PLACEHOLDER_BYTES: i64 = 8 * 1024 * 1024;
+
+/// A stored body length as a placeholder size, clamped to a sane maximum.
+fn placeholder_len(stored: i64) -> usize {
+    stored.clamp(0, MAX_PLACEHOLDER_BYTES) as usize
+}
+
+/// An optional stored response length, treated as absent when negative.
+fn response_len(stored: Option<i64>) -> i64 {
+    stored.unwrap_or(0).max(0)
+}
 const HISTORY_WINDOW: usize = 2048;
 pub(super) const EXCHANGE_COLUMNS: &str =
     "id, req_len, req_body_sha, resp_len, resp_body_sha, created_at_ms, meta_json";
@@ -96,10 +119,11 @@ impl StoredExchange {
 
     // Older query callers expect length-sized placeholders. Paged views and
     // body filters use the stored lengths directly instead.
+    // audit-allow: M1
     pub(super) fn with_length_placeholders(mut self) -> HttpExchange {
-        self.exchange.request.body = Body::from_bytes(vec![0; self.req_len.max(0) as usize]);
+        self.exchange.request.body = Body::from_bytes(vec![0; placeholder_len(self.req_len)]);
         if let Some(response) = self.exchange.response.as_mut() {
-            response.body = Body::from_bytes(vec![0; self.resp_len.unwrap_or(0).max(0) as usize]);
+            response.body = Body::from_bytes(vec![0; placeholder_len(response_len(self.resp_len))]);
         }
         self.exchange
     }

@@ -16,6 +16,9 @@
 //!   with a projected request count, and [`generate`].
 //! * [`classify`] — [`Baseline`] comparison and flagged [`ClassifiedResult`]s.
 //! * [`discover`] — [`discover_inputs`] enumerates a request's injectable inputs.
+//! * [`chain_run`] — [`run_chain`] executes a [`chain::Chain`] end-to-end,
+//!   threading extracted variables from one step into the next (the runtime
+//!   `chain` only compiles).
 //!
 //! ## Safety
 //!
@@ -30,6 +33,8 @@ pub mod ai_chain;
 pub mod attack_chain;
 pub mod campaign;
 pub mod chain;
+pub mod chain_blueprints;
+pub mod chain_run;
 pub mod classify;
 pub mod combo;
 pub mod discover;

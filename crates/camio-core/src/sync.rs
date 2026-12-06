@@ -96,3 +96,22 @@ pub fn describe_panic(payload: Box<dyn std::any::Any + Send>) -> String {
         "panic payload is not a string".to_string()
     }
 }
+
+/// Render an error for a boundary that can only carry text — a JSON-RPC
+/// `error.message`, an HTTP response body, a console line — keeping the source
+/// chain.
+///
+/// `e.to_string()` alone keeps only the outermost message: a rusqlite failure
+/// reads as "SQL error" and the part a human can act on (`no such table:
+/// exchanges`) is the *cause*, which is dropped. Use this wherever an error is
+/// about to become a string.
+pub fn error_text(error: &dyn std::error::Error) -> String {
+    let mut rendered = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        rendered.push_str(": ");
+        rendered.push_str(&next.to_string());
+        cause = next.source();
+    }
+    rendered
+}

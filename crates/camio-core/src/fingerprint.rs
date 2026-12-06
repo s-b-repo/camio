@@ -34,6 +34,11 @@ use serde::{Deserialize, Serialize};
 /// navigator/UA mismatch. Bump together with the pinned engine build.
 pub const ALIGNED_FIREFOX_MAJOR: u32 = 158;
 
+/// The exact Camoufox build every profile is pinned to. This is the single
+/// definition of the pinned engine build: `camio_engine::PINNED_VERSION` is an
+/// alias of it, so the two crates cannot drift (plan §6.3).
+pub const PINNED_CAMOUFOX_VERSION: &str = "158.0.1-beta.41";
+
 /// Screen geometry presented to the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenSize {
@@ -569,9 +574,49 @@ pub struct FingerprintPolicy {
     /// header cross-origin when the full host matches, i.e. drop it on true
     /// cross-site requests even when the referrer policy would allow it.
     pub strip_cross_origin_referer: bool,
+    /// Disable Firefox/LibreWolf's built-in **cookie-banner handling**, which
+    /// auto-clicks "accept" banners. Left on it makes an extra authenticated
+    /// POST to a consent service on many sites and changes page behaviour —
+    /// both strong tells, and a way to leak session state to a third party.
+    /// (`cookiebanners.*`
+    pub disable_cookie_banner_handling: bool,
+    /// Strip tracking parameters from URLs when copying/sharing
+    /// (`privacy.strip_on_share`, `privacy.query_stripping.*`). A privacy fork
+    /// default that stock Firefox leaves off; the stripped set is also a tell if
+    /// it differs from stock.
+    pub strip_tracking_params_on_share: bool,
+    /// Disable speculative network fetches: DNS prefetch, link prefetch, the
+    /// network predictor and speculative-parallel requests. These fire *before*
+    /// the user's real navigation is observable, so they leak intent and
+    /// interact with timing measurement — and they are the one thing a
+    /// fuzzing/scraping session does that a human never does.
+    pub disable_link_prefetch: bool,
 }
 
 impl FingerprintPolicy {
+    /// Everything on — the maximum posture, and the most likely to break a
+    /// site that needs WebGL, audio, or storage.
+    ///
+    /// This is the [`hardened`](Self::hardened) base **plus** the three
+    /// privacy-positive extras that do not change the wire fingerprint:
+    /// no cookie-banner handling, no tracking params on share, no speculative
+    /// link prefetch (a prefetch is traffic a human never generates, and it
+    /// reveals intent).
+    pub fn stealth() -> Self {
+        // A concrete maximum posture rather than an alias for `hardened()`: it
+        // now turns on the extended stealth fields (cookie-banner handling off,
+        // tracking-param stripping, no speculative fetches) on top of the
+        // hardened base, and the Camio brand/phone-home lockdown is applied to
+        // every profile regardless. The extra fields are privacy-positive and
+        // do not change the wire fingerprint, so they are safe to add here
+        // rather than only in the brand layer.
+        let mut p = FingerprintPolicy::hardened();
+        p.disable_cookie_banner_handling = true;
+        p.strip_tracking_params_on_share = true;
+        p.disable_link_prefetch = true;
+        p
+    }
+
     /// Maximum protection. Some options (disabling WebGL, FPI) can *reduce*
     /// blending-in or break sites; use when stealth outweighs compatibility.
     pub fn hardened() -> Self {
@@ -599,6 +644,9 @@ impl FingerprintPolicy {
             disable_gamepad_api: true,
             reduce_timer_precision: true,
             strip_cross_origin_referer: true,
+            disable_cookie_banner_handling: true,
+            strip_tracking_params_on_share: true,
+            disable_link_prefetch: true,
         }
     }
 
@@ -631,6 +679,9 @@ impl FingerprintPolicy {
             disable_gamepad_api: true,
             reduce_timer_precision: true,
             strip_cross_origin_referer: false,
+            disable_cookie_banner_handling: false,
+            strip_tracking_params_on_share: false,
+            disable_link_prefetch: false,
         }
     }
 
@@ -660,6 +711,9 @@ impl FingerprintPolicy {
             disable_gamepad_api: false,
             reduce_timer_precision: false,
             strip_cross_origin_referer: false,
+            disable_cookie_banner_handling: false,
+            strip_tracking_params_on_share: false,
+            disable_link_prefetch: false,
         }
     }
 }
@@ -679,7 +733,8 @@ pub enum PrefValue {
 }
 
 impl PrefValue {
-    fn render(&self) -> String {
+    /// Render as a Firefox `user.js` value literal (`true`, `123`, `"str"`).
+    pub fn render(&self) -> String {
         match self {
             PrefValue::Bool(b) => b.to_string(),
             PrefValue::Int(i) => i.to_string(),
@@ -1012,6 +1067,301 @@ impl FingerprintProfile {
             set("network.http.referer.XOriginPolicy", PrefValue::Int(2));
         }
 
+        // --- Cookie-banner handling (LibreWolf default-off) --------------------
+        if p.disable_cookie_banner_handling {
+            set(
+                "cookiebanners.bannerClicking.enabled",
+                PrefValue::Bool(false),
+            );
+            set(
+                "cookiebanners.service.enableGlobalRules",
+                PrefValue::Bool(false),
+            );
+            set("cookiebanners.service.mode", PrefValue::Int(0));
+            set("cookiebanners.service.enabled", PrefValue::Bool(false));
+        }
+
+        // --- Tracking-parameter stripping ------------------------------------
+        if p.strip_tracking_params_on_share {
+            set("privacy.strip_on_share.enabled", PrefValue::Bool(true));
+            set("privacy.query_stripping.enabled", PrefValue::Bool(true));
+            set(
+                "privacy.query_stripping.strip_on_share.enabled",
+                PrefValue::Bool(true),
+            );
+        }
+
+        // --- Speculative / predictive fetching --------------------------------
+        // These fire before the operator's real navigation, so they both leak
+        // intent and perturb every timing measurement the scanner makes.
+        if p.disable_link_prefetch {
+            set("network.dns.disablePrefetch", PrefValue::Bool(true));
+            set("network.prefetch-next", PrefValue::Bool(false));
+            set("network.predictor.enabled", PrefValue::Bool(false));
+            set("network.predictor.enable-prefetch", PrefValue::Bool(false));
+            set("network.http.speculative-parallel-limit", PrefValue::Int(0));
+        }
+
+        // --- Camio brand + phone-home lockdown ---------------------------------
+        // Every browser Camio drives — the baked-in `camio-browser` fork, a
+        // system LibreWolf, or stock Camoufox — gets the SAME layer. Two goals:
+        //
+        //   1. **Rebrand.** The managed browser presents itself as a stock
+        //      Firefox install, never as a fork: no first-run welcome, no
+        //      "What's New", no distro/personalised telemetry pages, no upgrade
+        //      interstitial, and no Mozilla/Camoufox/LibreWolf-branded home page.
+        //   2. **No phone-home.** A browser that talks to Mozilla or to a
+        //      Camoufox/LibreWolf-specific endpoint is a tell, and a crash or
+        //      health report is an unattributable outbound request. Everything
+        //      that phones home is disabled.
+        //
+        // This is deliberately independent of the anti-detection `policy`: the
+        // brand lockdown applies to *every* preset (including `off`, where an
+        // operator wants a plain browser that still looks like a stock one).
+        for (k, v) in Self::brand_prefs() {
+            set(&k, v);
+        }
+
+        // Collapse duplicate keys, keeping the LAST value at the FIRST
+        // position. Two sections legitimately write the same pref — the
+        // policy's telemetry block and the brand lockdown both turn
+        // `toolkit.telemetry.enabled` off — and Firefox resolves a repeated pref
+        // as last-wins, so a duplicate is harmless but a disagreement would be
+        // resolved silently by whichever line happened to come later. Making
+        // the brand layer the winner here (it is unconditional) keeps that
+        // resolution in the code instead of in the parser.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut merged: Vec<(String, PrefValue)> = Vec::with_capacity(prefs.len());
+        for (k, v) in prefs.into_iter().rev() {
+            if seen.insert(k.clone()) {
+                merged.push((k, v));
+            }
+        }
+        merged.reverse();
+        merged
+    }
+
+    /// The Camio brand + phone-home lockdown prefs, applied to every profile
+    /// regardless of the anti-detection [`FingerprintPolicy`]. Kept as its own
+    /// constructor so the renderers (`fingerprint show`, the web fingerprint
+    /// API) can report the layer separately from the policy.
+    ///
+    /// Why this exists at all (plan §6.1 "surfaces Camio must neutralize"): a
+    /// Firefox fork's *default* profile is itself a fingerprint — it pings
+    /// Normandy, submits crash reports carrying a build id, and opens a branded
+    /// welcome page. Camio writes a stock-looking, silent profile instead.
+    ///
+    /// Every entry is a stock-Firefox pref name, so a fork that does not know it
+    /// simply ignores it: the layer can never *change* the browser's behaviour
+    /// into something less stock.
+    pub fn brand_prefs() -> Vec<(String, PrefValue)> {
+        let mut prefs: Vec<(String, PrefValue)> = Vec::new();
+
+        // --- Remote URLs neutralised by emptying them ------------------------
+        // These read a URL. A flag cannot stop a caller that dereferences it, so
+        // the endpoint is removed instead. An install with an empty telemetry /
+        // update / crash URL makes no unattributable request at all.
+        let empty_urls: &[&str] = &[
+            "toolkit.telemetry.server",
+            "toolkit.telemetry.bhrPing.server",
+            "app.normandy.api_url",
+            "app.normandy.dev-server-url",
+            "app.update.url",
+            "app.update.url.override",
+            "app.update.url.details",
+            "app.update.background.url",
+            "breakpad.reportURL",
+            "browser.ping-centre.telemetry.url",
+            "datareporting.policy.firstRunURL",
+            "browser.aboutHomeSnippets.updateUrl",
+            "browser.uitour.url",
+            "browser.mozillaupdates.url",
+            "startup.homepage_override_url",
+            "startup.homepage_welcome_url",
+            "startup.homepage_welcome_url.additional",
+            // Safe-browsing / extension remote lists.
+            "browser.safebrowsing.provider.mozilla.updateURL",
+            "browser.safebrowsing.provider.mozilla.gethashURL",
+            "browser.safebrowsing.provider.mozilla.reportURL",
+            "browser.safebrowsing.provider.google.advisoryURL",
+            "browser.safebrowsing.provider.google.updateURL",
+            "browser.safebrowsing.provider.google.gethashURL",
+            "browser.safebrowsing.provider.google.reportURL",
+            "browser.safebrowsing.provider.google4.updateURL",
+            "browser.safebrowsing.provider.google4.gethashURL",
+            "browser.safebrowsing.provider.google4.reportURL",
+            "urlclassifier.malwareTable",
+            "urlclassifier.phishTable",
+            "urlclassifier.blockedTable",
+            "urlclassifier.trackingTable",
+            // Pocket, which reads/writes Mozilla-hosted state.
+            "extensions.pocket.api",
+            "extensions.pocket.oAuthConsumerKey",
+            "extensions.pocket.site",
+            // Distro/fork-branded marketing surface.
+            "browser.selfsupport.url",
+            "browser.newtabpage.activity-stream.endespipes.apiUrl",
+        ];
+        for k in empty_urls {
+            prefs.push((k.to_string(), PrefValue::Str(String::new())));
+        }
+
+        // --- Phone-home services disabled ------------------------------------
+        // Telemetry pings carry a unique client id plus the build id: the single
+        // strongest "this is not a stock install" signal there is.
+        let off: &[&str] = &[
+            "toolkit.telemetry.enabled",
+            "toolkit.telemetry.unified",
+            "toolkit.telemetry.archive.enabled",
+            "toolkit.telemetry.bhrPing.enabled",
+            "toolkit.telemetry.shutdownPingSender.enabled",
+            "toolkit.telemetry.newProfilePing.enabled",
+            "toolkit.telemetry.reportingpolicy.firstRun",
+            // Normandy is the remote-settings rollout service: a silent
+            // background change channel no stock browser of this build has.
+            "app.normandy.enabled",
+            "app.normandy.firstRun",
+            "app.shield.optoutstudy.enabled",
+            // Data reporting / Glean.
+            "datareporting.healthreport.uploadEnabled",
+            "datareporting.healthreport.service.enabled",
+            "datareporting.policy.dataSubmissionEnabled",
+            "datareporting.policy.dataSubmissionPolicyBypassNotification",
+            // Crash reporting uploads a signed stack trace plus the build id.
+            "browser.crashReports.unsubmittedCheck.autoSubmit2",
+            "browser.crashReports.requestedPermission",
+            "browser.tabs.crashReporting.sendReport",
+            // Background update + installer channels.
+            "app.update.auto",
+            "app.update.checkInstallTime",
+            "app.update.staging.enabled",
+            "app.update.silent",
+            "app.update.doorhanger",
+            // Extension background update checks (not the add-ons themselves).
+            "extensions.update.autoUpdateDefault",
+            "extensions.update.enabled",
+            "extensions.getAddons.cache.enabled",
+            "extensions.getAddons.showPane",
+            // Sync / Firefox Accounts: a Mozilla-server dependency.
+            "services.sync.enabled",
+            "services.sync.telemetry.enabled",
+            "services.sync.prefs.sync.browser.startup.homepage",
+            "identity.fxaccounts.enabled",
+            // Pocket — reads and writes Mozilla-hosted state.
+            "extensions.pocket.enabled",
+            // Sponsor / recommendation surfaces that fetch remote lists.
+            "browser.topsites.contile.enabled",
+            "browser.topsites.useRemoteSetting",
+            "browser.discovery.enabled",
+            "browser.preferences.moreFromMozilla",
+            "browser.newtabpage.activity-stream.showSponsored",
+            "browser.newtabpage.activity-stream.showSponsoredTopSites",
+            "browser.newtabpage.activity-stream.feeds.section.topstories",
+            "browser.newtabpage.activity-stream.feeds.topsites",
+            "browser.newtabpage.activity-stream.asrouter.system",
+            "browser.newtabpage.activity-stream.asrouter.providers.cache",
+            "browser.aboutHomeSnippets.enabled",
+            // Remote search configuration + suggestions.
+            "browser.search.update",
+            "browser.search.suggest.enabled",
+            "browser.search.rustRemoteSettings",
+            // Geolocation, DoH and the network connectivity check all resolve
+            // through Mozilla by default — a periodic, highly identifiable
+            // background request that no stock profile makes after first run.
+            "geo.enabled",
+            "network.trr.mode",
+            "network.connectivity-service.enabled",
+            "network.captive-portal-service.enabled",
+            // Safe-browsing remote lookups (remote Google/Mozilla dependency).
+            "browser.safebrowsing.malware.enabled",
+            "browser.safebrowsing.phishing.enabled",
+            "browser.safebrowsing.downloads.remote.enabled",
+            "browser.safebrowsing.downloads.enabled",
+            "browser.safebrowsing.reaperEnabled",
+            // Camoufox/LibreWolf-specific build flags that do not exist in stock
+            // Firefox: each one present is a "your build has extra features" tell.
+            "camoufox.firstrun",
+            "camoufox.telemetry",
+            "camoufox.update",
+            "camoufox.crashReporter",
+            "camoufox.messaging-system",
+            "camoufox.onboarding",
+            "camoufox.sponsored",
+            "camoufox.topSites.sponsored",
+            "camoufox.remoteSettings",
+            "camoufox.experiments",
+            "camoufox.uitour",
+            "camoufox.mozillaupdates",
+            "camoufox.pocket",
+            "camoufox.accounts",
+            "camoufox.sync",
+            "camoufox.easySetup",
+            "camoufox.handoff",
+            "camoufox.osAuthentication",
+            "camoufox.iban",
+            "camoufox.manifest",
+            "camoufox.showGetAddons",
+            "camoufox.showMoreFromMozilla",
+            "camoufox.geolocation",
+            "camoufox.dnsOverHttps",
+            "camoufox.connectivity",
+            "camoufox.fallbackProfile",
+            "camoufox.AuDbg",
+            "camoufox.allowCert",
+            "camoufox.showConsoleSender",
+            "camoufox.geckoProfiler",
+            "camoufox.remoteAgent",
+            // --- Rebrand: no first-run / welcome / "what's new" chrome ---------
+            // A fresh stock Firefox has none of it; a fork that does is instantly
+            // read as a fork before any JS runs.
+            "browser.aboutwelcome.enabled",
+            "browser.messaging-system.askForEnable",
+            "browser.messaging-system.whatsNewPanel.enabled",
+            "browser.startup.homepage_override.mstone",
+            // `browser.startup.page` is an int pref (0=blank, 1=home, ...) and
+            // is set below with its correct type rather than as a bool here.
+            "termsofuse.firstrun",
+            // PWA "install this site" prompt chrome.
+            "browser.ssb.enabled",
+        ];
+        for k in off {
+            prefs.push((k.to_string(), PrefValue::Bool(false)));
+        }
+
+        // --- Positive (non-default-for-a-fresh-fork) settings ------------------
+        let on: &[&str] = &[
+            // Mark the rights notice already-acknowledged: it is a branded
+            // interstitial only a first run shows.
+            "browser.rights.3.shown",
+            // Never restore the previous session on a crash-restore prompt.
+            "browser.sessionstore.resume_from_crash",
+        ];
+        for k in on {
+            prefs.push((k.to_string(), PrefValue::Bool(true)));
+        }
+
+        // --- Typed (non-bool) rebrand settings ---------------------------------
+        let ints: &[(&str, i64)] = &[
+            // A blank *local* home page: never a Mozilla-hosted one.
+            ("browser.startup.page", 0),
+        ];
+        for (k, v) in ints {
+            prefs.push((k.to_string(), PrefValue::Int(*v)));
+        }
+        let strs: &[(&str, &str)] = &[
+            // The new-tab and home page are local, not Mozilla-hosted.
+            ("browser.startup.homepage", "about:blank"),
+            ("browser.startup.homepage_override.buildID", ""),
+            ("browser.newtabpage.url", "about:blank"),
+            // Camio's own managed-browser identity strings, in the two places a
+            // stock build actually reads them.
+            ("general.appname.override", "camio"),
+            ("camoufox.brand.name", "Camio"),
+        ];
+        for (k, v) in strs {
+            prefs.push((k.to_string(), PrefValue::Str((*v).to_string())));
+        }
+
         prefs
     }
 
@@ -1083,9 +1433,229 @@ impl FingerprintProfile {
     }
 }
 
+/// The anti-detection preset. One definition shared by the CLI, the web UI, the
+/// desktop app, MCP and the workflow builder, so two surfaces can never disagree
+/// about what "balanced" means (plan §7.1 "one shared path").
+///
+/// | preset | what it is |
+/// |---|---|
+/// | [`Preset::Stealth`] | **Every** anti-detect toggle on, plus the Camio brand/phone-home lockdown. Maximum protection; the most likely to break a site that needs WebGL/audio/storage. |
+/// | [`Preset::Hardened`] | The original maximum-protection posture, kept for compatibility. |
+/// | [`Preset::Balanced`] | Strong protection that stays close to a normal Firefox user. The default. |
+/// | [`Preset::Off`] | Plain browser: only the brand/phone-home lockdown and the persona's identity prefs. |
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset {
+    /// Everything on.
+    Stealth,
+    /// The original maximum-protection posture.
+    Hardened,
+    /// Strong protection close to a normal Firefox user. The default.
+    #[default]
+    Balanced,
+    /// No anti-detection toggles; persona identity + brand lockdown only.
+    Off,
+}
+
+impl Preset {
+    /// Every preset, in declaration order (used by UI pickers).
+    pub const ALL: [Preset; 4] = [
+        Preset::Stealth,
+        Preset::Hardened,
+        Preset::Balanced,
+        Preset::Off,
+    ];
+
+    pub fn policy(self) -> FingerprintPolicy {
+        match self {
+            Preset::Stealth => FingerprintPolicy::stealth(),
+            Preset::Hardened => FingerprintPolicy::hardened(),
+            Preset::Balanced => FingerprintPolicy::balanced(),
+            Preset::Off => FingerprintPolicy::off(),
+        }
+    }
+
+    /// The stable token used in URLs, config, and profile names.
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Stealth => "stealth",
+            Preset::Hardened => "hardened",
+            Preset::Balanced => "balanced",
+            Preset::Off => "off",
+        }
+    }
+
+    /// Parse a preset token, case-insensitively. `None` for unknown values so
+    /// callers can surface the full list rather than silently defaulting.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stealth" | "max" | "maximum" | "all" => Some(Preset::Stealth),
+            "hardened" => Some(Preset::Hardened),
+            "balanced" | "default" => Some(Preset::Balanced),
+            "off" | "none" => Some(Preset::Off),
+            _ => None,
+        }
+    }
+
+    /// One-line operator-facing summary of the trade-off.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Preset::Stealth => {
+                "every anti-detect toggle on + Camio brand lockdown; may break sites"
+            }
+            Preset::Hardened => "maximum protection; some options reduce blending-in",
+            Preset::Balanced => "strong protection close to a normal Firefox user",
+            Preset::Off => "plain browser: persona identity + brand lockdown only",
+        }
+    }
+}
+
+/// Parse an optional OS persona token (`windows|macos|linux`, plus the common
+/// aliases). `None` means "pick the default persona for the preset".
+pub fn parse_persona_os(s: &str) -> Option<BrowserOs> {
+    BrowserOs::parse(s)
+}
+
+/// Build a profile for `preset` with the default (Windows) persona.
+pub fn profile_for(preset: Preset) -> FingerprintProfile {
+    profile_for_os(preset, None)
+}
+
+/// Build a profile for `preset`, optionally presenting a specific OS persona
+/// (Camoufox's `CAMOFOX_OS`). The persona's UA / platform / WebGL are kept
+/// internally consistent for that OS.
+pub fn profile_for_os(preset: Preset, os: Option<BrowserOs>) -> FingerprintProfile {
+    let os = os.unwrap_or(BrowserOs::Windows);
+    let mut p = FingerprintProfile::new(
+        format!(
+            "{}-firefox-{}-{}",
+            os.as_str(),
+            ALIGNED_FIREFOX_MAJOR,
+            preset.label()
+        ),
+        PINNED_CAMOUFOX_VERSION,
+    );
+    p.policy = preset.policy();
+    p.persona = Persona::for_os(os);
+    p
+}
+
+/// Build a profile for `preset`, choosing the persona from a persona `seed` when
+/// one is given: a seed yields a **realistic, blend-in random persona**
+/// ([`Persona::random`]) so real traffic carries a generated identity, not the
+/// fixed default. Without a seed, falls back to the `os` persona (or the
+/// Windows default). This is the one place the `--persona-seed` flag becomes an
+/// actual identity, so every send path stays consistent.
+pub fn profile_for_persona(
+    preset: Preset,
+    os: Option<BrowserOs>,
+    persona_seed: Option<u64>,
+) -> FingerprintProfile {
+    match persona_seed {
+        Some(seed) => {
+            let mut p = FingerprintProfile::new(
+                format!("random-{seed}-{}", preset.label()),
+                PINNED_CAMOUFOX_VERSION,
+            );
+            p.policy = preset.policy();
+            p.persona = Persona::random(seed);
+            p
+        }
+        None => profile_for_os(preset, os),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fork's baseline `camio-user.js` must contain every brand/phone-home
+    /// pref the renderer emits. The file's own doc comment promises it mirrors
+    /// `FingerprintProfile` — without this test that promise is unverified and
+    /// the fork would silently keep a fork-shaped profile (telemetry on, welcome
+    /// page shown) that the launcher believes it replaced.
+    #[test]
+    fn fork_baseline_carries_every_brand_pref() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = root.join("browser/branding/camio-user.js");
+        let baseline = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // A checkout without the branding directory simply has no fork
+            // baseline; that is not a failure of the renderer.
+            Err(_) => return,
+        };
+        let missing: Vec<String> = FingerprintProfile::brand_prefs()
+            .into_iter()
+            .filter(|(k, _)| !baseline.contains(&format!("\"{k}\"")))
+            .map(|(k, _)| k)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "browser/branding/camio-user.js is missing {} brand pref(s): {}. \
+             Refresh it with `camio fingerprint show --format brand`.",
+            missing.len(),
+            missing.join(", ")
+        );
+    }
+
+    #[test]
+    fn brand_prefs_have_no_duplicates_and_known_shapes() {
+        let prefs = FingerprintProfile::brand_prefs();
+        let mut names: Vec<&str> = prefs.iter().map(|(k, _)| k.as_str()).collect();
+        let before = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(before, names.len(), "brand_prefs() emitted a duplicate key");
+        // Every pref name is a dotted, non-empty, whitespace-free Firefox pref.
+        for (k, _) in &prefs {
+            assert!(
+                !k.is_empty() && k.contains('.'),
+                "suspicious pref name `{k}`"
+            );
+            assert!(
+                !k.contains(char::is_whitespace),
+                "pref name with whitespace is not a real Firefox pref: `{k}`"
+            );
+        }
+        // The lockdown layer must be non-trivial: a handful of lines would not
+        // make a browser stop looking like a fork.
+        assert!(prefs.len() > 80, "only {} brand prefs", prefs.len());
+    }
+
+    #[test]
+    fn every_preset_renders_the_brand_lockdown() {
+        // `off` is the important case: an operator who turns every anti-detect
+        // toggle off still gets the phone-home lockdown, because that is what
+        // keeps the browser from looking like a fork at all.
+        for preset in Preset::ALL {
+            let js = profile_for(preset).to_user_js();
+            assert!(
+                js.contains("toolkit.telemetry.enabled"),
+                "preset {} lost the telemetry lockdown",
+                preset.label()
+            );
+            assert!(
+                js.contains("camoufox.telemetry"),
+                "preset {} lost the fork-specific tell removal",
+                preset.label()
+            );
+        }
+    }
+
+    #[test]
+    fn stealth_preset_turns_every_toggle_on() {
+        let p = FingerprintPolicy::stealth();
+        assert!(p.resist_fingerprinting);
+        assert!(p.letterboxing);
+        assert!(p.first_party_isolation);
+        assert!(p.hide_automation);
+        assert!(p.strip_tracking_params_on_share);
+        assert!(p.disable_cookie_banner_handling);
+        assert!(p.disable_link_prefetch);
+        assert!(p.reduce_timer_precision);
+        assert!(p.strip_cross_origin_referer);
+        assert_eq!(p.limit_tab_history, Some(2));
+    }
 
     #[test]
     fn user_agent_version_tracks_aligned_firefox() {

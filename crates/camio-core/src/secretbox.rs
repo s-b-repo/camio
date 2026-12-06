@@ -33,7 +33,15 @@ pub const DEFAULT_PBKDF2_ITERS: u32 = 600_000;
 
 /// A sane upper bound on the iteration count read from an untrusted header, so a
 /// corrupt/hostile file cannot wedge the process in the KDF.
-const MAX_PBKDF2_ITERS: u32 = 50_000_000;
+///
+/// The bound is on what `open` will *accept*, and it is deliberately a small
+/// multiple of [`DEFAULT_PBKDF2_ITERS`] rather than an absolute cap: 50 M rounds
+/// is tens of seconds of HMAC-SHA256 per attempt, so a hostile container was a
+/// CPU-denial vector — and because the count travels in the header, a file sealed
+/// for one workspace opens in another with no domain separation. Camio itself
+/// only ever seals at `DEFAULT_PBKDF2_ITERS`, so accepting ~3× that is enough for
+/// a future default change to remain readable.
+const MAX_PBKDF2_ITERS: u32 = 2_000_000;
 
 /// What can go wrong sealing or opening a container.
 #[derive(Debug, Clone, PartialEq, Eq)]

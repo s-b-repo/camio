@@ -31,6 +31,16 @@ pub fn import_openapi(
     json: &str,
     base_override: Option<&str>,
 ) -> Result<ImportResult, ImportError> {
+    // Same cap as `import_graphql`: the JSON import paths are reached directly
+    // by the CLI and the MCP `import_file` tool, so the bound has to live at the
+    // parser rather than only at the dispatcher.
+    if json.len() > crate::MAX_IMPORT_BYTES {
+        return Err(ImportError::TooLarge(format!(
+            "input is {} bytes, over the {}-byte limit",
+            json.len(),
+            crate::MAX_IMPORT_BYTES
+        )));
+    }
     let spec: Value = serde_json::from_str(json)
         .map_err(|e| ImportError::Parse(format!("not valid JSON: {e}")))?;
 

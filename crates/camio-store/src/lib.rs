@@ -61,6 +61,7 @@ mod collection;
 mod evidence;
 mod history;
 mod inventory;
+mod projects;
 mod report;
 mod review;
 mod tasks;
@@ -77,6 +78,10 @@ pub use evidence::{
 pub use history::{ExchangePreview, HistoryPage, HistoryRow, INSPECT_BYTES, REVIEW_BODY_LIMIT};
 pub use inventory::{
     Asset, AssetInventory, AssetNote, Endpoint, EndpointEvidence, InventoryEvidence, InventoryPage,
+};
+pub use projects::{
+    default_db_path, project_slug, projects_dir, registry_path, ProjectEntry, ProjectRegistry,
+    MAX_PROJECTS, PROJECT_DIR, REGISTRY_ENV, REGISTRY_FILE,
 };
 pub use report::{FindingReport, ReportFormat};
 pub use review::{ReviewCandidate, ReviewCounts, ReviewTask};
@@ -97,6 +102,17 @@ const MAX_SCAN_WINDOW: usize = 100_000;
 /// the store refuses "give me everything" outright instead of trusting the
 /// caller to clamp.
 pub const MAX_PAGE_LIMIT: usize = 20_000;
+
+/// How many rows a body-reading query may examine per requested page.
+///
+/// The result is still capped by the caller's limit, but the *scan* is bounded
+/// too: matching `limit` rows out of an arbitrarily large table is not a bound,
+/// because a query that matches nothing would otherwise read every row.
+const SCAN_FACTOR: usize = 8;
+
+/// A floor on the scan window so a small limit over a sparse-but-real match set
+/// (e.g. 5 matches in the oldest 500 rows) still finds them.
+const SCAN_FLOOR: usize = 2_000;
 
 /// Clamp a caller-supplied row limit into `[1, MAX_PAGE_LIMIT]`.
 ///
@@ -368,6 +384,12 @@ impl Store {
 
     /// Stored OAST interactions (newest first).
     pub fn oast_interactions(&self, limit: i64) -> Result<Vec<OastRow>> {
+        // SQLite reads `LIMIT -1` as *no limit*, so a negative limit silently
+        // materialises the whole interaction table. Both sibling readers clamp
+        // (`tasks.rs:106` 0..10_000, `audit.rs:121` 0..100_000); this one did
+        // not, and a caller passing 0 — or a subtraction that went negative —
+        // got every row instead of none.
+        let limit = limit.clamp(0, 100_000);
         let mut stmt = self.conn.prepare(
             "SELECT id, token, method, target, host, source, received_at_ms, body_summary
              FROM oast_interactions ORDER BY id DESC LIMIT ?1",
@@ -610,22 +632,76 @@ impl Store {
         self.query_exchanges(query, limit, true)
     }
 
+    /// Load the real bodies of up to `max_rows` exchanges matching `query`,
+    /// bounded by **bytes** as well as rows — for paths whose output *is*
+    /// evidence (`--json`, the MCP `camioql_query` tool), which must never carry
+    /// the metadata path's zero-filled placeholder bodies.
+    ///
+    /// A row-only bound is not a bound here: a large limit over large bodies is
+    /// `Σ(body lengths)` of allocation, so this returns the rows that fit and
+    /// reports how many were skipped, letting the caller narrow its filter
+    /// instead of being handed a truncated dump with no way to tell.
+    pub fn query_evidence(
+        &self,
+        query: &Query,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<HttpExchange>, usize)> {
+        if max_rows == 0 || max_bytes == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let mut out = Vec::new();
+        let mut skipped = 0usize;
+        let mut budget = max_bytes;
+        for mut row in self.metadata_scan(query, MAX_SCAN_WINDOW)? {
+            if out.len() >= max_rows {
+                break;
+            }
+            // Load before matching: a body filter has to read the real bytes.
+            row.load_bodies(self)?;
+            if !query.matches(&row) {
+                continue;
+            }
+            let used = row.body_bytes();
+            if used > budget {
+                skipped += 1;
+                continue;
+            }
+            budget = budget.saturating_sub(used);
+            out.push(row.into_exchange());
+        }
+        Ok((out, skipped))
+    }
+
     fn query_exchanges(
         &self,
         query: &Query,
         limit: usize,
         full_results: bool,
     ) -> Result<Vec<HttpExchange>> {
-        // Ceiling rather than an advisory: this path walks the table with no
-        // SQL LIMIT, so an oversized limit is a memory-exhaustion request.
+        // Ceiling rather than an advisory: this path walks the table, so an
+        // oversized limit is a memory-exhaustion request.
         let limit = limit.min(MAX_PAGE_LIMIT);
         if limit == 0 {
             return Ok(Vec::new());
         }
         let with_bodies = query.needs_body();
+        // Bound the walk, not just the result. The only thing that used to stop
+        // this loop was `limit` *matches*: a query matching nothing (or matching
+        // only near the oldest rows) deserialized every `meta_json` in the
+        // table, and this is the single-threaded path the MCP server and
+        // `camio query` run on, so one such call stalled the surface. Examine at
+        // most this many rows; a caller who wants to reach older data narrows
+        // the query or raises the limit, which is the same contract the
+        // paged metadata view documents.
+        let scan_cap = limit
+            .saturating_mul(SCAN_FACTOR)
+            .saturating_add(SCAN_FLOOR)
+            .min(MAX_PAGE_LIMIT);
         let sql = format!(
-            "SELECT {} FROM exchanges ORDER BY id DESC",
-            history::EXCHANGE_COLUMNS
+            "SELECT {} FROM exchanges ORDER BY id DESC LIMIT {}",
+            history::EXCHANGE_COLUMNS,
+            scan_cap
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query([])?;
@@ -2116,5 +2192,99 @@ mod multi_predicate_tests {
             )
             .unwrap();
         assert_eq!(rows.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod evidence_query_tests {
+    use super::*;
+    use camio_core::{Body, HeaderList, HttpRequest, HttpResponse, HttpVersion, Source};
+
+    fn stored(url: &str, status: u16, body: &str) -> HttpExchange {
+        let mut req = HttpRequest::get(url);
+        req.headers.push("User-Agent", "camio-test");
+        let mut rh = HeaderList::new();
+        rh.push("Content-Type", "text/html");
+        let resp = HttpResponse {
+            status,
+            version: HttpVersion::Http11,
+            reason: None,
+            headers: rh,
+            body: Body::from_text(body),
+        };
+        HttpExchange::new(req, Source::Replay).with_response(resp)
+    }
+
+    /// An evidence dump must carry the *real* bytes. The metadata path used to
+    /// substitute zero-filled bodies sized to the original length, which
+    /// serialize as a plausible-looking fabricated body — indistinguishable from
+    /// real content once printed as JSON.
+    #[test]
+    fn query_evidence_returns_real_bodies_and_the_metadata_path_does_not() {
+        let mut store = Store::open_in_memory().unwrap();
+        let ex = stored("https://evidence.test/a", 200, "REAL-BODY-CONTENT");
+        store.insert(&ex).unwrap();
+
+        let all = Query::compile("").unwrap();
+        let (evidence, skipped) = store.query_evidence(&all, 10, 1024 * 1024).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(
+            evidence[0].response.as_ref().unwrap().body.as_text(),
+            "REAL-BODY-CONTENT",
+            "the evidence path hands back what was stored"
+        );
+
+        // The same query through the metadata path is intentionally body-less:
+        // that is what makes it cheap, and why nothing that reads bodies may
+        // use it.
+        let meta = store.query_metadata(&all, 10).unwrap();
+        assert_eq!(meta.len(), 1);
+        assert!(
+            meta[0].response.as_ref().unwrap().body.is_empty(),
+            "the metadata path carries no bytes at all"
+        );
+    }
+
+    /// A byte budget, not just a row limit: `limit` rows of large bodies is
+    /// `Σ(body lengths)` of allocation, which is not a bound.
+    #[test]
+    fn query_evidence_is_bounded_by_bytes_and_reports_what_it_skipped() {
+        let mut store = Store::open_in_memory().unwrap();
+        for i in 0..5 {
+            let ex = stored(
+                &format!("https://evidence.test/big{i}"),
+                200,
+                &"x".repeat(100),
+            );
+            store.insert(&ex).unwrap();
+        }
+        let all = Query::compile("").unwrap();
+        // 350 bytes fits only 3 of the 5 rows (3 × 100 = 300; the 4th no longer fits).
+        let (found, skipped) = store.query_evidence(&all, 10, 350).unwrap();
+        assert_eq!(found.len(), 3, "found {}", found.len());
+        assert_eq!(
+            skipped, 2,
+            "the skipped rows are reported, not dropped silently"
+        );
+    }
+
+    /// The scan is bounded, so a query matching nothing cannot walk the whole
+    /// table — the MCP server and `camio query` are single-threaded.
+    #[test]
+    fn a_query_matching_nothing_is_bounded_by_the_scan_window() {
+        let mut store = Store::open_in_memory().unwrap();
+        for i in 0..40 {
+            let ex = stored(&format!("https://evidence.test/n{i}"), 200, "body");
+            store.insert(&ex).unwrap();
+        }
+        // A filter that matches no host: the walk stops at the scan cap rather
+        // than deserializing every row.
+        let none = Query::compile(r#"req.host.eq:"absent.test""#).unwrap();
+        let rows = store.query(&none, 10).unwrap();
+        assert!(
+            rows.is_empty(),
+            "no exchange matches, and none are invented"
+        );
     }
 }

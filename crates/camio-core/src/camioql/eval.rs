@@ -372,6 +372,14 @@ fn eval_clause(field: &[String], test: &Test, t: &dyn QueryTarget) -> bool {
             if let (Some(n), Some(lhs)) = (num, t.get_int(field)) {
                 return (lhs == *n) ^ negate;
             }
+            // A numeric field compared against a non-numeric value
+            // (`resp.code.eq:20x`) used to fall through to `get_str`, which is
+            // `None` for an int column — so the query silently matched nothing
+            // instead of comparing like-for-like. Compare the field's own
+            // rendering instead, so `resp.code.eq:"200"` matches a 200.
+            if let Some(lhs) = t.get_int(field) {
+                return (lhs.to_string() == *value) ^ negate;
+            }
             let eq = t.get_str(field).as_deref() == Some(value.as_str());
             eq ^ negate
         }
@@ -379,6 +387,14 @@ fn eval_clause(field: &[String], test: &Test, t: &dyn QueryTarget) -> bool {
         Test::Default { contains_lc, num } => {
             if let (Some(n), Some(lhs)) = (num, t.get_int(field)) {
                 return lhs == *n;
+            }
+            // Same lenient path as `eq`: an int column has no `get_str`, so a
+            // contains test against its rendering rather than nothing at all.
+            if let Some(lhs) = t.get_int(field) {
+                return lhs
+                    .to_string()
+                    .to_lowercase()
+                    .contains(contains_lc.as_str());
             }
             t.get_str(field)
                 .map(|s| s.to_lowercase().contains(contains_lc.as_str()))
@@ -532,5 +548,30 @@ mod tests {
             .needs_body());
         assert!(Query::compile("admin").unwrap().needs_body()); // free text
         assert!(!Query::compile("").unwrap().needs_body());
+    }
+
+    #[test]
+    fn eq_on_a_numeric_field_compares_like_for_like() {
+        // `resp.code` has no `get_str`, so an `eq` against a non-numeric value
+        // used to fall through to `None == Some(value)` — the query silently
+        // matched nothing, so a mistyped filter never fired and never said why.
+        let row = Row::new().i("resp.code", 403);
+        assert!(
+            Query::compile("resp.code.eq:403").unwrap().matches(&row),
+            "numeric eq still matches numerically"
+        );
+        assert!(
+            Query::compile("resp.code.eq:\"403\"")
+                .unwrap()
+                .matches(&row),
+            "a quoted value compares against the field's own rendering"
+        );
+        assert!(
+            !Query::compile("resp.code.eq:20x").unwrap().matches(&row),
+            "a typo matches nothing, but by comparison rather than by silence"
+        );
+        // The lenient (operator-less) form has the same property.
+        assert!(Query::compile("resp.code:403").unwrap().matches(&row));
+        assert!(!Query::compile("resp.code:20x").unwrap().matches(&row));
     }
 }

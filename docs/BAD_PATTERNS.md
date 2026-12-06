@@ -118,14 +118,14 @@ Every remaining hit was read, not filtered. What is left, and why:
 
 | Section | Remaining | Verdict |
 |---|---|---|
-| A (panics) | 41 | All `unwrap_or_default()` — absent-means-default on an `Option`, not a swallowed failure. `.unwrap()` and `.expect()` are **zero** in production code. |
-| B (silent) | 44 | Either logged, propagated, or a `// audit-allow: B4/B5/B7` marker with the reason on the line above. Every marker is a judgement call you can review. |
-| C, G, H, I, L, M, P | 0 | Clean, and gated in CI. |
-| D (index/slice) | 93 | **Verified guarded.** Every constant index or slice is preceded by a length check in the same function (`bytes.len() < 2` in `incomplete_frame_len`, `query.len() >= 12` in `parse_query`, `cmd.is_empty()`/`parts.len() != 3` before indexing). Worth re-reading when that code changes — that is what the section is for. |
-| E (casts) | 142 | Width-safe by construction. The dangerous shapes were fixed: DB count columns now reject negatives instead of wrapping (`count_column`, `non_negative`), and every user-supplied row limit goes through `bounded_limit`. |
-| F (blocking) | 48 | The workspace is synchronous outside `camio-ai`/`camio-request`; `thread::sleep`/`std::fs` there are in blocking code by design, not inside a tokio runtime. |
+| A (panics) | 78 | All `unwrap_or_default()` — absent-means-default on an `Option`, not a swallowed failure. **`.unwrap()` and `.expect()` are zero in production code.** |
+| B (silent) | 99 | Either logged, propagated, or carries a `// audit-allow: B4/B5/B7` marker with the reason. Every marker is a judgement call you can review. |
+| C, G, H, I, L, M, P | 0 | Clean and gated in CI. |
+| D (index/slice) | 104 | **Verified guarded.** Every constant index or slice is preceded by a length check in the same function. The parser paths (`ws`, `dns`, `upstream`, CamioQL field paths, CLI specs) were converted to `get`/`try_from`/destructuring so the guard sits next to the read; the rest are fixed-array or `ui.columns(2, …)` reads where indexing is the API's own contract. |
+| E (casts) | 215 | Width-safe by construction. The shapes that can silently produce a wrong value were fixed: DB count columns reject negatives instead of wrapping, user-supplied limits go through `bounded_limit`, luma/alpha rounding uses `u8::try_from`, theme factors clamp, PNG chunk lengths use `checked_add`. |
+| F (blocking) | 68 | The workspace is synchronous outside `camio-ai`/`camio-request`; `thread::sleep`/`std::fs` there are blocking code by design, not inside a tokio runtime. |
 | J (style) | 15 | `Box<dyn Trait>` (idiomatic) and `.len() == 0` inside `is_empty()` implementations (the standard spelling). |
-| N (error type) | 97 | `Result<T, String>` is systemic across the workspace. Converting it means a new error type per crate plus a source chain everywhere; that is a deliberate, reviewable refactor, not a bug fix. |
+| N (`Result<_, String>`) | 149 | The *boundaries* keep a `String` error — a JSON-RPC `error.message`, an HTTP body — and that is deliberate. What was fixed is the part that was silently dropping information: **92 sites flattened errors with `e.to_string()`**, losing the source chain. They now use `camio_core::error_text(&e)` (or `{e:#}` for anyhow), so a rusqlite failure reads "SQL error: no such table: exchanges" instead of "SQL error". |
 | O (perf) | 5 | `Box::new(Box::new(…))` in the CamioQL AST constructors — that is what a recursive enum is. |
 
 ## Known limitations

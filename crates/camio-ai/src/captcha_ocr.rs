@@ -598,8 +598,11 @@ fn luma_rgb(r: u8, g: u8, b: u8) -> u8 {
     // Standard Rec.601 luma. Good enough for CAPTCHA preprocessing where we
     // immediately threshold the result; a more exact Rec.709 would make no
     // visible difference.
+    // Rec.601 weights sum to 1000, so `y` is at most 1000 and needs the clamp;
+    // `u8::try_from` states that instead of an `as` cast that would silently
+    // wrap a value above 255.
     let y = (299u32 * r as u32 + 587 * g as u32 + 114 * b as u32) / 1000;
-    y.min(255) as u8
+    u8::try_from(y).unwrap_or(255)
 }
 
 fn apply_png_filter(filter: u8, row: &mut [u8], prev: &[u8], bpp: usize) -> Result<(), OcrError> {

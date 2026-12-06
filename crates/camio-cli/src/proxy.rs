@@ -30,9 +30,19 @@ pub struct ProxyArgs {
     /// Scope exclude rule in CamioQL (repeatable).
     #[arg(long = "scope-exclude")]
     scope_exclude: Vec<String>,
-    /// Lab mode: allow private/loopback/metadata destinations (SSRF guard off).
+    /// Lab mode: allow private/loopback destinations (SSRF guard off).
+    ///
+    /// The help text used to promise "private/loopback/**metadata**" here, but
+    /// nothing ever set `allow_metadata` for the proxy — and `--allow-metadata`
+    /// did not exist, so there was no way to grant it. Either the text lied or
+    /// the flag was missing; both are defects in a security tool. The flag is now
+    /// real, and the help says exactly what each one opens.
     #[arg(long)]
     allow_private: bool,
+    /// Additionally allow link-local / cloud-metadata destinations. Lab mode
+    /// alone never un-blocks 169.254.169.254 or fe80::/10 — this does.
+    #[arg(long)]
+    allow_metadata: bool,
     /// Fingerprint preset the upstream engine impersonates.
     #[arg(long, value_enum, default_value_t = crate::Preset::Balanced)]
     preset: crate::Preset,
@@ -140,7 +150,15 @@ pub fn run(args: ProxyArgs) -> Result<()> {
         return Ok(());
     }
 
-    let scope = crate::build_scope(&args.scope_include, &args.scope_exclude, args.allow_private)?;
+    // Pass both lab flags through: the CONNECT gate decides with this scope, and
+    // `blind_relay` must honor the same posture or an authorized private target
+    // gets a tunnel that silently dies.
+    let scope = crate::build_scope_full(
+        &args.scope_include,
+        &args.scope_exclude,
+        args.allow_private,
+        args.allow_metadata,
+    )?;
     let rules = crate::build_ruleset(&args.rewrites)?;
     let profile = crate::profile_for(args.preset);
 

@@ -66,32 +66,95 @@ pub struct Launched {
 /// Launch `binary` with Camio's fingerprint profile applied to `profile_dir`,
 /// opening `url`. When `marionette` is set, the browser's remote-automation
 /// channel is enabled so an agent can drive it.
-/// Camio's black-&-blue browser chrome (userChrome.css), matching the native
-/// app's "Sentinel Blue" theme: black toolbars, light-blue text, and the
-/// `#83bcff` sky-blue accent on the URL bar, selected tab, buttons, popups and
-/// sidebar. Kept byte-for-byte in sync with `browser/branding/userChrome.css`
-/// so a stock LibreWolf Camio launches gets the same theme as the baked-in
-/// `camio-browser` fork.
+/// Camio's browser chrome baseline (userChrome.css): black toolbars, light text
+/// and the `#83bcff` sky-blue accent of the app's default "Sentinel Blue" theme
+/// on the URL bar, selected tab, buttons, popups and sidebar.
+///
+/// This is the *structural* layer plus the default palette; the palette the
+/// operator actually picked is layered on top by [`themed_userchrome`], so a
+/// non-default theme recolours the browser without duplicating the rules. Kept
+/// byte-for-byte in sync with `browser/branding/userChrome.css`, which the
+/// baked-in `camio-browser` fork ships, so a stock LibreWolf or Camoufox Camio
+/// launches gets the same chrome as the fork does.
 pub const CAMIO_USERCHROME_CSS: &str = include_str!("../../../browser/branding/userChrome.css");
 
 /// Write the launched profile's files: the fingerprint `user.js` (with legacy
-/// stylesheets enabled) and the Camio black/blue `chrome/userChrome.css`.
+/// stylesheets enabled) and the Camio `chrome/userChrome.css`.
+///
+/// `theme` is the app's *current* theme, and its palette is written into the
+/// browser's chrome: pick "Matrix" in the GUI and the browser's toolbars and
+/// accent follow. One product, one look — the browser is the app's window onto
+/// the target, not a second product with its own identity (plan §7.1
+/// "consistency").
+///
 /// Split out from [`launch`] so it is testable without spawning a browser.
-pub fn write_profile(profile_dir: &Path, profile: &FingerprintProfile) -> Result<(), String> {
+pub fn write_profile(
+    profile_dir: &Path,
+    profile: &FingerprintProfile,
+    theme: &crate::theme::Theme,
+) -> Result<(), String> {
     std::fs::create_dir_all(profile_dir)
         .map_err(|e| format!("creating profile dir {}: {e}", profile_dir.display()))?;
     // Port the Camoufox fingerprint (about:config layer) + enable userChrome.css.
     let mut user_js = profile.to_user_js();
-    user_js.push_str("\n// Camio browser theme (black & blue chrome).\n");
+    user_js.push_str("\n// Camio browser theme (matches the app theme).\n");
     user_js.push_str("user_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", true);\n");
     std::fs::write(profile_dir.join("user.js"), user_js)
         .map_err(|e| format!("writing user.js: {e}"))?;
 
     let chrome = profile_dir.join("chrome");
     std::fs::create_dir_all(&chrome).map_err(|e| format!("creating {}: {e}", chrome.display()))?;
-    std::fs::write(chrome.join("userChrome.css"), CAMIO_USERCHROME_CSS)
+    std::fs::write(chrome.join("userChrome.css"), themed_userchrome(theme))
         .map_err(|e| format!("writing userChrome.css: {e}"))?;
     Ok(())
+}
+
+/// Render a hex `#rrggbb` literal for the browser CSS.
+fn hex(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// The browser chrome CSS: the Camio baseline plus a theme override block that
+/// re-points the `--camio-*` variables at the app theme's own palette.
+///
+/// The override is a thin layer *after* the baseline rather than a rewrite of
+/// it, so the structural rules (toolbar, tab strip, urlbar, popups) stay in one
+/// audited place and only the colour source changes. A light theme also flips
+/// `color-scheme`, or the browser would draw dark form controls on a light
+/// toolbar.
+pub fn themed_userchrome(theme: &crate::theme::Theme) -> String {
+    let mut out = String::with_capacity(CAMIO_USERCHROME_CSS.len() + 512);
+    out.push_str(CAMIO_USERCHROME_CSS);
+    out.push_str("\n\n/* ---- Camio app theme override ---------------------------------------\n");
+    out.push_str(&format!(
+        " * Generated from the app's `{}` theme. The baseline above stays the\n          * structural layer; only the colour source is re-pointed here, so a\n          * theme change cannot break the chrome rules. */\n",
+        theme.name
+    ));
+    out.push_str(":root {\n");
+    out.push_str(&format!("  --camio-ink: {};\n", hex(theme.window)));
+    out.push_str(&format!("  --camio-surface: {};\n", hex(theme.panel)));
+    out.push_str(&format!("  --camio-text: {};\n", hex(theme.text)));
+    out.push_str(&format!("  --camio-accent: {};\n", hex(theme.accent)));
+    // A slightly darker accent for hover/pressed states, derived from the
+    // theme's own accent rather than hardcoded, so a light theme's hover is
+    // still distinguishable from its base.
+    let deep = [
+        (theme.accent[0] as u16 * 3 / 4) as u8,
+        (theme.accent[1] as u16 * 3 / 4) as u8,
+        (theme.accent[2] as u16 * 3 / 4) as u8,
+    ];
+    out.push_str(&format!("  --camio-accent-deep: {};\n", hex(deep)));
+    out.push_str(&format!(
+        "  --camio-radius: {}px;\n",
+        (theme.rounding as i64).clamp(0, 12)
+    ));
+    out.push_str("}\n");
+    if !theme.dark {
+        out.push_str(
+            ":root { color-scheme: light; }\n             /* Form controls and scrollbars follow the toolbar's colour scheme. */\n             #urlbar, #searchbar, menupopup, panel { color-scheme: light; }\n",
+        );
+    }
+    out
 }
 
 pub fn launch(
@@ -100,8 +163,9 @@ pub fn launch(
     profile_dir: &Path,
     url: &str,
     marionette: bool,
+    theme: &crate::theme::Theme,
 ) -> Result<Launched, String> {
-    write_profile(profile_dir, profile)?;
+    write_profile(profile_dir, profile, theme)?;
 
     let mut cmd = Command::new(binary);
     cmd.arg("-profile")
@@ -144,12 +208,52 @@ mod tests {
     use super::*;
     use camio_core::FingerprintProfile;
 
+    /// The browser's chrome follows the app theme: the override block must
+    /// re-point the palette variables at the theme's own colours, so picking a
+    /// theme in the GUI recolours the browser too (one product, one look).
+    #[test]
+    fn themed_userchrome_repoints_the_app_palette() {
+        let theme = crate::theme::Theme {
+            name: "Matrix".into(),
+            accent: [80, 240, 120],
+            window: [6, 12, 8],
+            panel: [12, 22, 14],
+            text: [180, 240, 190],
+            ..crate::theme::Theme::default()
+        };
+        let css = super::themed_userchrome(&theme);
+        // The baseline structure survives.
+        assert!(css.contains("#navigator-toolbox"));
+        // ...and the palette is the theme's, not the hardcoded default.
+        assert!(css.contains("--camio-accent: #50f078"), "accent not themed");
+        assert!(css.contains("--camio-ink: #060c08"), "window not themed");
+        assert!(css.contains("--camio-text: #b4f0be"), "text not themed");
+        assert!(
+            css.contains("Matrix"),
+            "the theme name is recorded for debugging"
+        );
+        // A dark theme must not emit the light-mode form-control override.
+        assert!(!css.contains("color-scheme: light"));
+    }
+
+    #[test]
+    fn a_light_theme_also_flips_the_browser_form_controls() {
+        let theme = crate::theme::Theme {
+            dark: false,
+            ..crate::theme::Theme::default()
+        };
+        let css = super::themed_userchrome(&theme);
+        assert!(css.contains("color-scheme: light"));
+        assert!(css.contains("#urlbar"));
+    }
+
     #[test]
     fn write_profile_emits_user_js_and_blue_userchrome() {
         let dir = std::env::temp_dir().join(format!("camio-prof-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let profile = FingerprintProfile::new("t", "158.0.1-beta.41");
-        write_profile(&dir, &profile).unwrap();
+        let theme = crate::theme::Theme::default();
+        write_profile(&dir, &profile, &theme).unwrap();
 
         let user_js = std::fs::read_to_string(dir.join("user.js")).unwrap();
         assert!(user_js.contains("general.useragent.override"));

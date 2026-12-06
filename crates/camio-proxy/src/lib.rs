@@ -527,6 +527,38 @@ impl ProxyServer {
         let probe_url = format!("https://{authority}/");
         let probe = HttpExchange::new(HttpRequest::get(&probe_url), Source::Proxy);
         let decision = self.config.scope.decide(&probe);
+        // The policy gate the CONNECT path was missing.
+        //
+        // `process_request` and `handle_ws_upgrade` both gate
+        // `policy.gate(Mutating, decision, browser_is_confirmation)`, and the
+        // config comment says a proxied send is "refused until confirmation is
+        // granted". CONNECT only ran the scope decision, so under
+        // `require_confirmation: true` every plain-HTTP request got a 403 while
+        // a CONNECT tunnel — the most sensitive egress path, and the one that
+        // carries intercepted HTTPS plaintext — was still established and
+        // blind-relayed.
+        let gate = self.config.policy.gate(
+            ActionClass::Mutating,
+            decision,
+            self.config.browser_is_confirmation,
+        );
+        if !matches!(gate, PolicyOutcome::Allow) {
+            let reason = match &gate {
+                PolicyOutcome::Deny(r) => r.clone(),
+                PolicyOutcome::NeedsConfirmation(r) => r.clone(),
+                PolicyOutcome::Allow => unreachable!("the arm above matched Allow"),
+            };
+            // A refused CONNECT is still traffic: capture it like the
+            // out-of-scope branch does, so the attempt is auditable.
+            self.capture_connect(&authority, decision);
+            let (mut stream, _leftover) = conn.into_parts();
+            camio_core::expected(write_connect_status(
+                &mut stream,
+                403,
+                &format!("Camio proxy: CONNECT refused ({reason})"),
+            ));
+            return;
+        }
 
         let (mut stream, leftover) = conn.into_parts();
 
@@ -558,7 +590,15 @@ impl ProxyServer {
         if write_connect_established(&mut stream).is_err() {
             return;
         }
-        blind_relay(stream, leftover, &connect_host, port, &self.config.upstream);
+        blind_relay(
+            stream,
+            leftover,
+            &connect_host,
+            port,
+            &self.config.upstream,
+            self.config.scope.allow_private,
+            self.config.scope.allow_metadata,
+        );
     }
 
     /// Terminate TLS for an in-scope CONNECT and serve its plaintext requests.
@@ -573,11 +613,20 @@ impl ProxyServer {
     ) {
         let config = match ca.server_config(host) {
             Ok(c) => c,
-            Err(_) => return,
+            // The client is told the tunnel is up and then sees nothing, so an
+            // unlogged failure here presents as "the proxy silently stopped
+            // intercepting this host" with no clue why.
+            Err(e) => {
+                camio_core::note_failure("minting a leaf certificate", e);
+                return;
+            }
         };
         let server_conn = match rustls::ServerConnection::new(config) {
             Ok(c) => c,
-            Err(_) => return,
+            Err(e) => {
+                camio_core::note_failure("starting the TLS acceptor", e);
+                return;
+            }
         };
         // Any bytes already read past the CONNECT head must be replayed into the
         // TLS state machine first.
@@ -1027,14 +1076,27 @@ fn blind_relay(
     host: &str,
     port: u16,
     upstream: &upstream::Upstream,
+    allow_private: bool,
+    allow_metadata: bool,
 ) {
-    // A blind relay has no scope config of its own: the caller already decided
-    // the hostname, and the lab posture is unknown here, so use the strict
-    // default (refuse guarded addresses) — the safe direction for a tunnel.
-    let Some(upstream) = guarded_connect(host, port, false, false, upstream) else {
+    // The CONNECT gate above already decided this target against the project's
+    // scope, so the guard here must use the *same* posture. Hardcoding the
+    // strict default meant a lab-profile operator's authorized private or
+    // metadata target got `200 Connection Established` and then a tunnel that
+    // silently died with no log and no reply.
+    let Some(upstream) = guarded_connect(host, port, allow_private, allow_metadata, upstream)
+    else {
+        // The 200 is already written, so the only honest thing left is to say
+        // so: a dropped tunnel with no trace is far harder to diagnose than a
+        // logged one.
+        camio_core::note_failure(
+            "relaying a CONNECT tunnel",
+            format!("no permitted address for {host}:{port}"),
+        );
         return;
     };
     if !leftover.is_empty() && (&upstream).write_all(&leftover).is_err() {
+        camio_core::note_failure("relaying a CONNECT tunnel", "writing client bytes");
         return;
     }
     relay_streams(client, upstream);
@@ -1165,7 +1227,28 @@ fn relay_streams(client: TcpStream, upstream: TcpStream) {
         }
         let mut chunk = [0u8; 8192];
         match up_r.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            // The origin closed the connection for real.
+            Ok(0) => break,
+            // A read timeout is *not* a close. The 250 ms timeout exists so this
+            // loop can re-check the idle deadline above, and Rust reports
+            // SO_RCVTIMEO expiry as `WouldBlock`/`TimedOut`. Treating it as a
+            // peer close tore down every blind-relayed tunnel the moment its
+            // origin was quiet for 250 ms — TLS handshake gaps, think-time,
+            // long-polls, keep-alive pauses — and then blocked forever in
+            // `c2u.join()` below, because that copy thread has no read timeout.
+            // The tunnel sat half-open: the client could send and never
+            // receive. This is the *default* HTTPS path, so it was reachable
+            // from unauthenticated traffic. `pump_frames` already handles the
+            // identical case with `continue`.
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
             Ok(n) => {
                 if client_w.write_all(&chunk[..n]).is_err() {
                     break;

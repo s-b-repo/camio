@@ -17,10 +17,12 @@ pub mod ai_guard;
 pub mod ai_tools;
 pub mod approval;
 pub mod camioql;
+pub mod config;
 pub mod cvss;
 pub mod fingerprint;
 pub mod matchreplace;
 pub mod model;
+pub mod plugins;
 pub mod policy;
 pub mod pro_bridge;
 pub mod rate;
@@ -33,9 +35,10 @@ pub mod sync;
 pub mod user_agent;
 
 pub use fingerprint::{
-    AudioMode, BrowserOs, CanvasMode, ClientHintsMode, FingerprintPolicy, FingerprintProfile,
-    FontMode, MediaDeviceMode, Persona, PrefValue, RefererPolicy, ScreenSize, WebRtcMode,
-    WebglMode, ALIGNED_FIREFOX_MAJOR,
+    parse_persona_os, profile_for, profile_for_os, profile_for_persona, AudioMode, BrowserOs,
+    CanvasMode, ClientHintsMode, FingerprintPolicy, FingerprintProfile, FontMode, MediaDeviceMode,
+    Persona, PrefValue, Preset, RefererPolicy, ScreenSize, WebRtcMode, WebglMode,
+    ALIGNED_FIREFOX_MAJOR, PINNED_CAMOUFOX_VERSION,
 };
 pub use rng::SplitMix64;
 pub use user_agent::{
@@ -55,6 +58,7 @@ pub use ai_tools::{
 };
 pub use approval::{normalize_targets, Approval, PlanSummary};
 pub use camioql::{Query, QueryTarget};
+pub use config::{Workspace, CONFIG_NAME};
 pub use cvss::{Cvss, CvssError};
 pub use matchreplace::{Find, MatchReplaceRule, RuleSet, Target as MatchTarget};
 pub use model::{
@@ -73,5 +77,5 @@ pub use scope::{Scope, ScopeRule};
 pub use secretbox::{SecretboxError, DEFAULT_PBKDF2_ITERS};
 pub use sitemap::{SiteMap, SiteNode};
 pub use sync::{
-    describe_panic, expected, note_failure, reap, recovered_lock, try_lock, unpoisoned,
+    describe_panic, error_text, expected, note_failure, reap, recovered_lock, try_lock, unpoisoned,
 };

@@ -10,6 +10,7 @@
 //!   * `camio mcp serve`              — the local MCP server over stdio
 
 mod proxy;
+mod setup;
 mod workbench;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -25,6 +26,13 @@ use camio_engine::{self as engine, Camoufox, LaunchOptions};
 use camio_mcp::McpServer;
 use camio_request::{matched_engine, FingerprintSpec};
 use camio_store::Store;
+
+/// Byte budget for an evidence dump (`--json`) that must carry real bodies.
+///
+/// Bounded by *bytes*, not rows: a large `--limit` over large bodies is
+/// `Σ(body lengths)` of allocation, so one `camio history --json` could exhaust
+/// memory while answering a question that fits comfortably in this budget.
+const EVIDENCE_JSON_BYTES: usize = 32 * 1024 * 1024;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::cell::RefCell;
 use std::io::Read as _;
@@ -148,6 +156,13 @@ enum Command {
     App(AppArgs),
     /// Launch the local web workbench and print its session URL.
     Ui(UiArgs),
+    /// Create the workspace config (`camio.toml`): ask what you are authorized
+    /// to test, then write it. After this, `camio ui` and `camio app` need no
+    /// flags.
+    Setup(setup::SetupArgs),
+    /// Validate the config, check the DB and the workspace directories, and
+    /// report pass/fail with the fix for each. Non-zero exit on failure.
+    Doctor(setup::DoctorArgs),
     /// Run the intercepting HTTP/HTTPS proxy (scope-gated capture + Match & Replace).
     Proxy(proxy::ProxyArgs),
     /// Self-hosted OAST collector (a local Burp-Collaborator analog for blind callbacks).
@@ -452,6 +467,9 @@ struct McpServeArgs {
 
 #[derive(Copy, Clone, ValueEnum)]
 enum Preset {
+    /// Every anti-detect toggle on, plus the Camio brand/phone-home lockdown.
+    /// The posture most likely to be blocked by a site that needs WebGL.
+    Stealth,
     Hardened,
     Balanced,
     Off,
@@ -459,17 +477,20 @@ enum Preset {
 
 impl Preset {
     fn policy(self) -> FingerprintPolicy {
-        match self {
-            Preset::Hardened => FingerprintPolicy::hardened(),
-            Preset::Balanced => FingerprintPolicy::balanced(),
-            Preset::Off => FingerprintPolicy::off(),
-        }
+        self.into_core().policy()
     }
     fn label(self) -> &'static str {
+        self.into_core().label()
+    }
+
+    /// One conversion point from the CLI's clap-facing enum to the single
+    /// [`camio_core::Preset`] definition every other surface uses.
+    fn into_core(self) -> camio_core::Preset {
         match self {
-            Preset::Hardened => "hardened",
-            Preset::Balanced => "balanced",
-            Preset::Off => "off",
+            Preset::Stealth => camio_core::Preset::Stealth,
+            Preset::Hardened => camio_core::Preset::Hardened,
+            Preset::Balanced => camio_core::Preset::Balanced,
+            Preset::Off => camio_core::Preset::Off,
         }
     }
 }
@@ -482,82 +503,48 @@ enum Format {
     Camoufox,
     /// The full FingerprintProfile as JSON.
     Json,
+    /// The Camio brand + phone-home lockdown only: the prefs that make the
+    /// managed browser present as a stock install instead of a fork.
+    Brand,
 }
 
+/// Build a [`FingerprintProfile`] from the CLI's preset, OS persona and persona
+/// seed. Delegates to [`camio_core`], so the CLI, the web UI, the desktop app,
+/// MCP and the workflow builder all build the *same* profile from the same
+/// inputs (plan §7.1 "one shared path").
 pub(crate) fn profile_for(preset: Preset) -> FingerprintProfile {
-    profile_for_os(preset, None)
+    camio_core::profile_for(preset.into_core())
 }
 
-/// Build a profile for a preset, choosing the persona from a persona `seed`
-/// when one is given: a seed yields a **realistic, blend-in random persona**
-/// ([`camio_core::Persona::random`]) so real traffic carries a generated
-/// identity, not the fixed default. Without a seed, falls back to the `os`
-/// persona (or the Windows default). This is the one place the CLI turns the
-/// `--persona-seed` flag into an actual identity, so every send path (send,
-/// launch, crawl, activescan) stays consistent.
 pub(crate) fn profile_for_persona(
     preset: Preset,
     os: Option<camio_core::BrowserOs>,
     persona_seed: Option<u64>,
 ) -> FingerprintProfile {
-    match persona_seed {
-        Some(seed) => {
-            let mut p = FingerprintProfile::new(
-                format!("random-{seed}-{}", preset.label()),
-                engine::PINNED_VERSION,
-            );
-            p.policy = preset.policy();
-            p.persona = camio_core::Persona::random(seed);
-            p
-        }
-        None => profile_for_os(preset, os),
-    }
+    camio_core::profile_for_persona(preset.into_core(), os, persona_seed)
 }
 
-/// Build a profile for a preset, optionally presenting a specific OS persona
-/// (Camoufox/camofox-browser's `CAMOFOX_OS`). The persona's UA / platform / WebGL
-/// are kept internally consistent for that OS.
 pub(crate) fn profile_for_os(
     preset: Preset,
     os: Option<camio_core::BrowserOs>,
 ) -> FingerprintProfile {
-    let os = os.unwrap_or(camio_core::BrowserOs::Windows);
-    let mut p = FingerprintProfile::new(
-        format!(
-            "{}-firefox-{}-{}",
-            os.as_str(),
-            camio_core::ALIGNED_FIREFOX_MAJOR,
-            preset.label()
-        ),
-        engine::PINNED_VERSION,
-    );
-    p.policy = preset.policy();
-    p.persona = camio_core::Persona::for_os(os);
-    p
+    camio_core::profile_for_os(preset.into_core(), os)
 }
 
-/// Parse an optional `--os` value into a [`BrowserOs`].
+/// Parse an optional `--os` value into a [`camio_core::BrowserOs`].
 pub(crate) fn parse_os(os: &Option<String>) -> Result<Option<camio_core::BrowserOs>> {
     match os {
         None => Ok(None),
-        Some(s) => camio_core::BrowserOs::parse(s)
+        Some(s) => camio_core::parse_persona_os(s)
             .map(Some)
             .ok_or_else(|| anyhow::anyhow!("unknown --os `{s}` (use windows|macos|linux)")),
     }
 }
 
-/// Build a [`Scope`] from CLI include/exclude CamioQL rules.
-pub(crate) fn build_scope(
-    includes: &[String],
-    excludes: &[String],
-    allow_private: bool,
-) -> Result<Scope> {
-    build_scope_full(includes, excludes, allow_private, false)
-}
-
-/// [`build_scope`] plus the separate link-local/metadata opt-in. Lab mode
-/// (`allow_private`) alone never un-blocks 169.254.169.254 or fe80::/10 — the
-/// operator must opt in explicitly (plan §16).
+/// Build a [`Scope`] from CLI include/exclude CamioQL rules, plus the two
+/// separate lab opt-ins. `allow_private` (lab mode) alone never un-blocks
+/// 169.254.169.254 or fe80::/10 — the operator must opt in to *that*
+/// separately (plan §16).
 pub(crate) fn build_scope_full(
     includes: &[String],
     excludes: &[String],
@@ -609,7 +596,13 @@ fn main() -> Result<()> {
         Command::AttackSurface(args) => attack_surface_cmd(args),
         Command::Findings(args) => findings_cmd(args),
         Command::Retest(args) => retest_cmd(args),
-        Command::Chains(args) => chains_cmd(args),
+        Command::Chains(args) => {
+            if args.run {
+                run_chain_cmd(args)
+            } else {
+                chains_cmd(args)
+            }
+        }
         Command::Report(args) => report_cmd(args),
         Command::Label(args) => label_cmd(args),
         Command::Fuzz(args) => fuzz_cmd(args),
@@ -631,6 +624,8 @@ fn main() -> Result<()> {
         Command::Useragent(args) => useragent_cmd(args),
         Command::App(args) => app_cmd(args),
         Command::Ui(args) => ui_cmd(args),
+        Command::Setup(args) => setup::run_setup(&args),
+        Command::Doctor(args) => setup::run_doctor(&args),
         Command::Proxy(args) => proxy::run(args),
         Command::Oast(args) => oast_cmd(args),
         Command::Nuclei(args) => nuclei_cmd(args),
@@ -710,6 +705,19 @@ fn fingerprint_cmd(action: FpCmd) -> Result<()> {
                     )
                 }
                 Format::Json => println!("{}", serde_json::to_string_pretty(&profile)?),
+                Format::Brand => {
+                    // The rebrand layer on its own, so an operator (or the fork
+                    // baseline file) can see exactly what makes the browser not
+                    // look like a Mozilla product — and so a diff against the
+                    // pinned fork catches drift.
+                    for (k, v) in camio_core::FingerprintProfile::brand_prefs() {
+                        println!(
+                            "user_pref({}, {});",
+                            camio_core::PrefValue::Str(k).render(),
+                            v.render()
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -748,6 +756,15 @@ fn fingerprint_cmd(action: FpCmd) -> Result<()> {
                         serde_json::to_string_pretty(&profile.to_camoufox_config())?
                     ),
                     Format::Json => println!("{}", serde_json::to_string_pretty(&profile)?),
+                    Format::Brand => {
+                        for (k, v) in camio_core::FingerprintProfile::brand_prefs() {
+                            println!(
+                                "user_pref({}, {});",
+                                camio_core::PrefValue::Str(k).render(),
+                                v.render()
+                            );
+                        }
+                    }
                 }
             }
             Ok(())
@@ -904,6 +921,7 @@ fn launch_cmd(args: LaunchArgs) -> Result<()> {
         headless: args.headless,
         dry_run: args.dry_run,
         remote_debugging_port: args.remote_debugging_port,
+        app_window: false,
     };
 
     if args.dry_run {
@@ -1235,23 +1253,43 @@ fn query_cmd(args: QueryArgs) -> Result<()> {
     // Body filters must read real bodies; the summary path does not, and the
     // old length-sized placeholder bodies made it allocate Σ(body lengths)
     // per row for a table that only shows method/status/URL (plan §5).
-    let results = if query.needs_body() || args.json {
-        store.query(&query, args.limit)?
+    //
+    // `--json` prints the exchanges as evidence, so it must be the real bytes:
+    // the metadata path's placeholders are N zero bytes with the right length,
+    // which would serialize as a plausible-looking *fabricated* body. The
+    // evidence path is byte-bounded too, so a large limit over large bodies fits
+    // in a known budget and reports what it left out.
+    let (results, skipped) = if query.needs_body() || args.json {
+        store.query_evidence(&query, args.limit, EVIDENCE_JSON_BYTES)?
     } else {
-        store.query_metadata(&query, args.limit)?
+        (store.query_metadata(&query, args.limit)?, 0)
     };
+    note_skipped_evidence(skipped);
     print_exchange_list(&results, args.json)
+}
+
+/// Tell the operator which exchanges an evidence dump left out, and why, so a
+/// byte-bounded `--json` is visibly bounded rather than silently short.
+fn note_skipped_evidence(skipped: usize) {
+    if skipped > 0 {
+        eprintln!(
+            "note: {skipped} matching exchange(s) were not shown — over the byte budget; \
+             narrow the query or lower --limit"
+        );
+    }
 }
 
 fn history_cmd(args: HistoryArgs) -> Result<()> {
     let store = open_store(&args.db)?;
-    let results = if args.json {
-        store.recent(args.limit)?
+    let (results, skipped) = if args.json {
+        let all = Query::compile("").map_err(|e| anyhow::anyhow!("{e}"))?;
+        store.query_evidence(&all, args.limit, EVIDENCE_JSON_BYTES)?
     } else {
         // No bodies needed for the summary table: metadata only.
         let empty = Query::compile("").map_err(|e| anyhow::anyhow!("{e}"))?;
-        store.query_metadata(&empty, args.limit)?
+        (store.query_metadata(&empty, args.limit)?, 0)
     };
+    note_skipped_evidence(skipped);
     print_exchange_list(&results, args.json)
 }
 
@@ -1882,6 +1920,36 @@ struct ChainsArgs {
     db: PathBuf,
     #[arg(long)]
     json: bool,
+    /// Execute the suggested chains instead of only printing them. Sending is
+    /// ACTIVE-class, scope re-checked on every step, and requires `--confirm`.
+    #[arg(long)]
+    run: bool,
+    /// The base request every chain is built from (absolute URL). Required with
+    /// `--run`: a chain needs a request to build on.
+    #[arg(long)]
+    url: Option<String>,
+    /// Optional OAST callback base for the blind blueprints (open redirect).
+    #[arg(long)]
+    oast: Option<String>,
+    /// POST body injection site instead of the first query parameter.
+    #[arg(long)]
+    body_site: bool,
+    /// Actually send. Without it, `--run` prints the plan and exits.
+    #[arg(long)]
+    confirm: bool,
+    #[arg(long, value_enum, default_value_t = Preset::Balanced)]
+    preset: Preset,
+    #[arg(long = "scope-include")]
+    scope_include: Vec<String>,
+    #[arg(long = "scope-exclude")]
+    scope_exclude: Vec<String>,
+    #[arg(long)]
+    allow_private: bool,
+    #[arg(long)]
+    allow_metadata: bool,
+    /// Requests/second ceiling across the whole chain run (0 = unlimited).
+    #[arg(long)]
+    rate: Option<f64>,
 }
 
 /// Suggest composed attack chains from the stored findings (vector chaining).
@@ -1911,6 +1979,207 @@ fn chains_cmd(args: ChainsArgs) -> Result<()> {
             println!("  {}. {step}", i + 1);
         }
         println!("  rationale: {}", c.rationale);
+    }
+    Ok(())
+}
+
+/// Run the executable blueprints compiled from the stored findings.
+///
+/// The same two-stage gate as every other send path (plan §16): the policy
+/// decides the action class up front, and the sender re-decides scope on every
+/// step — which matters more here, because a step's URL can be *produced* by an
+/// extractor from a previous step's response.
+fn run_chain_cmd(args: ChainsArgs) -> Result<()> {
+    use camio_automate::chain_blueprints::{blueprints_from, BlueprintContext, InjectionSite};
+    use camio_automate::chain_run::ChainSender;
+
+    let store = Store::open(&args.db).with_context(|| format!("opening {}", args.db.display()))?;
+    let findings = store.list_findings()?;
+
+    let Some(url) = args.url.clone() else {
+        bail!("--run needs --url <absolute request URL> to build the chains from");
+    };
+    let base = HttpRequest::get(&url);
+
+    let mut ctx = BlueprintContext::new(base.clone()).with_oast(
+        args.oast
+            .clone()
+            .unwrap_or_else(|| "https://oast.invalid".to_string()),
+    );
+    if args.body_site {
+        ctx = BlueprintContext {
+            site: InjectionSite::Body,
+            ..ctx
+        };
+    }
+    let blueprints = blueprints_from(&findings, &ctx);
+    if blueprints.is_empty() {
+        println!(
+            "no executable chains compose from the {} stored finding(s)",
+            findings.len()
+        );
+        return Ok(());
+    }
+
+    if args.json && !args.confirm {
+        let rows: Vec<serde_json::Value> = blueprints
+            .iter()
+            .map(|bp| {
+                serde_json::json!({
+                    "name": bp.name,
+                    "rules": bp.rules,
+                    "severity": bp.severity,
+                    "rationale": bp.rationale,
+                    "projected_requests": bp.plan.projected_requests,
+                    "steps": bp.labels(),
+                    "skipped": bp.plan.skipped,
+                    "conditional": bp.plan.conditional,
+                    "summary": bp.plan.summary(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+
+    println!(
+        "{} executable chain(s) from {} finding(s):",
+        blueprints.len(),
+        findings.len()
+    );
+    for bp in &blueprints {
+        println!("\n▶ {} [{}]", bp.name, bp.severity);
+        for (label, n) in &bp.plan.steps {
+            println!("  - {label} ({n} request(s))");
+        }
+        for (label, why) in &bp.plan.skipped {
+            println!("  - {label}: SKIPPED ({why})");
+        }
+        for (label, why) in &bp.plan.conditional {
+            println!("  - {label}: runtime-conditional ({why})");
+        }
+        println!("  plan: {}", bp.plan.summary());
+        println!("  rationale: {}", bp.rationale);
+    }
+    if !args.confirm {
+        println!("\nDry run — pass --confirm to execute. Every step is scope re-checked.");
+        return Ok(());
+    }
+
+    // Policy gate, then the per-step scope re-checking sender.
+    //
+    // The policy mirrors `activescan` — the *same* action class and the same
+    // posture — rather than `Policy::safe()`. That matters twice over: `safe()`
+    // has `allow_active: false`, so gating an ACTIVE action through it denies
+    // every run ("active testing is disabled"), which made this whole command
+    // dead code while still looking gated; and passing a literal `true` for
+    // `confirmed` bypassed the operator's `--confirm`, the one thing the rest of
+    // the tree refuses to do. A gate that always denies is not a gate.
+    let scope = build_scope_full(
+        &args.scope_include,
+        &args.scope_exclude,
+        args.allow_private,
+        args.allow_metadata,
+    )?;
+    let policy = Policy {
+        allow_active: true,
+        allow_destructive: false,
+        require_confirmation: true,
+    };
+    let decision = scope.decide(&HttpExchange::new(base.clone(), Source::Automate));
+    match policy.gate_action_with(ActionClass::Active, &scope, decision, args.confirm) {
+        PolicyOutcome::Deny(reason) => bail!("refused: {reason}"),
+        PolicyOutcome::NeedsConfirmation(reason) => {
+            println!("{reason}.");
+            println!("Re-run with --confirm to execute. Every step is scope re-checked.");
+            return Ok(());
+        }
+        PolicyOutcome::Allow => {}
+    }
+    let profile = profile_for(args.preset);
+    let eng = matched_engine(&profile).context("building matched request engine")?;
+    eprintln!(
+        "engine: {} (fingerprint-matched: {})",
+        eng.label(),
+        eng.is_fingerprint_matched()
+    );
+    let store = RefCell::new(store);
+    let limiter = camio_core::RateLimiter::new(None, args.rate.filter(|r| *r > 0.0));
+    let send: &ChainSender = &|req: &HttpRequest| -> Option<HttpExchange> {
+        if !scope
+            .decide(&HttpExchange::new(req.clone(), Source::Automate))
+            .is_sendable()
+        {
+            return None;
+        }
+        limiter.acquire(&req.host().unwrap_or_default());
+        match eng.send(req.clone(), Source::Automate) {
+            Ok(mut ex) => {
+                match store.borrow_mut().insert(&ex) {
+                    Ok(id) => ex.id = id,
+                    Err(e) => camio_core::note_failure("storing a chain exchange", e),
+                }
+                Some(ex)
+            }
+            Err(e) => {
+                eprintln!("chain step send failed: {e}");
+                None
+            }
+        }
+    };
+
+    let mut all_findings: Vec<Finding> = Vec::new();
+    for bp in &blueprints {
+        let run = camio_automate::chain_run::run_chain(&bp.chain, &Default::default(), send, None);
+        println!(
+            "\n▶ {} — {} request(s) in {:?}",
+            bp.name, run.requests_sent, run.duration
+        );
+        for s in &run.steps {
+            let status = s
+                .status
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "no response".into());
+            let payload = s
+                .payload
+                .as_deref()
+                .map(|p| format!(" payload={p:?}"))
+                .unwrap_or_default();
+            let err = s
+                .error
+                .as_deref()
+                .map(|e| format!(" ERROR={e}"))
+                .unwrap_or_default();
+            println!("  - {}{payload} → {status}{err}", s.label);
+            for (var, value) in &s.extracted {
+                println!("      {var} = {value:?}");
+            }
+        }
+        for (label, why) in &run.skipped {
+            println!("  - {label}: SKIPPED ({why})");
+        }
+        for sig in run.signals() {
+            println!("  ! signal: {sig}");
+        }
+        if let Some(aborted) = &run.aborted {
+            println!("  ! aborted: {aborted}");
+        }
+        // Passive review of what the chain produced: a chain is a traffic
+        // generator, and its exchanges are exactly the flows a passive scan
+        // should look at (plan §8 "Scan & crawl").
+        for ex in &run.exchanges {
+            all_findings.extend(camio_scan::scan_exchange(ex));
+        }
+    }
+    if !all_findings.is_empty() {
+        let mut n = 0usize;
+        for mut f in all_findings {
+            if let Ok(id) = store.borrow_mut().insert_finding(&f) {
+                f.id = id;
+                n += 1;
+            }
+        }
+        println!("\n{n} passive finding(s) from the chain's traffic.");
     }
     Ok(())
 }
@@ -2208,6 +2477,10 @@ fn report_cmd(args: ReportArgs) -> Result<()> {
             bytes.len(),
             dest.display()
         );
+        // The CI gate applies to the PDF path too. It used to `return Ok(())`
+        // before reaching the gate below, so `--format pdf --fail-on high`
+        // always exited 0 and never blocked a pipeline.
+        fail_on_gate(raw.iter().map(|f| f.severity), &args.fail_on)?;
         return Ok(());
     }
     let report = store
@@ -2233,19 +2506,31 @@ fn report_cmd(args: ReportArgs) -> Result<()> {
     // CI gate (plan §F25 headless/CI): the report is emitted first, then the
     // process fails if anything meets the threshold, so a pipeline can both keep
     // the artifact and block the merge.
-    if let Some(sev) = &args.fail_on {
-        let threshold = parse_severity(sev)?;
-        let over: usize = report
-            .findings
-            .iter()
-            .filter(|e| e.severity >= threshold)
-            .count();
-        if over > 0 {
-            bail!(
-                "report gate: {over} finding(s) at or above {} severity",
-                threshold.as_str()
-            );
-        }
+    fail_on_gate(report.findings.iter().map(|e| e.severity), &args.fail_on)?;
+    Ok(())
+}
+
+/// Fail the run when any reported finding meets `fail_on`'s severity threshold.
+///
+/// Shared by both report formats so a gate cannot be skipped by picking a
+/// different output form — the PDF path used to `return` before reaching it.
+fn fail_on_gate(
+    severities: impl IntoIterator<Item = camio_core::Severity>,
+    fail_on: &Option<String>,
+) -> Result<()> {
+    let Some(sev) = fail_on else {
+        return Ok(());
+    };
+    let threshold = parse_severity(sev)?;
+    let over = severities
+        .into_iter()
+        .filter(|severity| *severity >= threshold)
+        .count();
+    if over > 0 {
+        bail!(
+            "report gate: {over} finding(s) at or above {} severity",
+            threshold.as_str()
+        );
     }
     Ok(())
 }
@@ -2904,11 +3189,14 @@ fn sitemap_cmd(args: SitemapArgs) -> Result<()> {
     let q =
         Query::compile(args.query.as_deref().unwrap_or("")).map_err(|e| anyhow::anyhow!("{e}"))?;
     // Body filters real bytes; otherwise metadata only (no padded placeholders).
-    let exchanges = if q.needs_body() || args.json {
-        store.query(&q, args.limit)?
+    // `--json` too: a placeholder body is zero bytes of the right length, which
+    // is not evidence.
+    let (exchanges, skipped) = if q.needs_body() || args.json {
+        store.query_evidence(&q, args.limit, EVIDENCE_JSON_BYTES)?
     } else {
-        store.query_metadata(&q, args.limit)?
+        (store.query_metadata(&q, args.limit)?, 0)
     };
+    note_skipped_evidence(skipped);
     let map = SiteMap::build(&exchanges);
     if args.json {
         println!(
@@ -3586,20 +3874,37 @@ struct OastArgs {
 }
 
 /// Parse a simple duration (`7d`, `24h`, `30m`, `3600s`) into seconds.
-fn parse_duration_secs(text: &str) -> u64 {
+/// Parse `7d` / `12h` / `90m` / `3600` / `3600s` into seconds.
+///
+/// Returns an error rather than a default: this feeds the OAST retention window,
+/// and `0` seconds deletes **every** stored interaction on the next callback —
+/// silently destroying blind-callback evidence because a duration was typo'd.
+/// An unknown unit used to fall through to "seconds", so `7w` became `7s` and
+/// `abc` became `0s` (delete everything). Multiplication is checked, since a
+/// large day count used to wrap.
+fn parse_duration_secs(text: &str) -> Result<u64> {
     let text = text.trim();
     let (num, unit) = text.split_at(
         text.find(|c: char| c.is_ascii_alphabetic())
             .unwrap_or(text.len()),
     );
-    let n: u64 = num.trim().parse().unwrap_or(0);
-    match unit.trim().to_ascii_lowercase().as_str() {
-        "d" => n * 24 * 3600,
-        "h" => n * 3600,
-        "m" => n * 60,
-        "s" | "" => n,
-        _ => n,
-    }
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("duration `{text}` has no number in it"))?;
+    let scale = match unit.trim().to_ascii_lowercase().as_str() {
+        "d" => 24 * 3600,
+        "h" => 3600,
+        "m" => 60,
+        "s" | "" => 1,
+        other => {
+            return Err(anyhow::anyhow!(
+                "duration `{text}` has unknown unit `{other}` (use d, h, m, or s)"
+            ))
+        }
+    };
+    n.checked_mul(scale)
+        .ok_or_else(|| anyhow::anyhow!("duration `{text}` is too large to represent in seconds"))
 }
 
 fn oast_cmd(args: OastArgs) -> Result<()> {
@@ -3625,7 +3930,10 @@ fn oast_cmd(args: OastArgs) -> Result<()> {
         Some(db) => {
             let retention = camio_oast::durable::RetentionPolicy {
                 max_interactions: args.retain,
-                max_age: std::time::Duration::from_secs(parse_duration_secs(&args.retain_for)),
+                max_age: std::time::Duration::from_secs(
+                    parse_duration_secs(&args.retain_for)
+                        .with_context(|| format!("parsing --retain-for `{}`", args.retain_for))?,
+                ),
             };
             let store = Store::open(db).with_context(|| format!("opening {}", db.display()))?;
             Some(camio_oast::durable::DurableCollector::new(
@@ -4551,7 +4859,10 @@ fn collection_cmd(action: CollectionCmd) -> Result<()> {
         CollectionCmd::Add { name, kind, id, db } => {
             let kind = parse_item_kind(&kind)?;
             let store = Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
-            let cid = store.collection_create(&name)?; // create-if-absent, then add
+            // Resolve, never create: `Rm`/`Show`/`Delete` all refuse an unknown
+            // collection, so a typo here used to mint a *new* one and quietly
+            // file the item under the misspelling instead of saying so.
+            let cid = resolve_collection(&store, &name)?;
             let added = store.collection_add(cid, kind, id)?;
             println!(
                 "{} {} #{id} {} collection `{name}`",
@@ -4975,7 +5286,14 @@ fn activescan_cmd(args: ActiveArgs) -> Result<()> {
             }
         }
     };
-    let mut findings = camio_active::run_active_filtered(&base, &send, &args.only, &args.exclude);
+    // The stats are what distinguishes "nothing found" from "nothing tested" —
+    // a run where every send was refused used to produce an empty list here and
+    // read as a clean target.
+    let (mut findings, probe_stats) =
+        camio_active::run_active_with_stats(&base, &send, &args.only, &args.exclude);
+    if let Some(warning) = probe_stats.warning() {
+        eprintln!("camio: {warning}");
+    }
 
     // Optional OAST-driven blind-SSRF detection with a live collector.
     if let Some(oast_listen) = &args.oast_listen {
@@ -5903,6 +6221,68 @@ fn workflow_cmd(args: WorkflowCmdArgs) -> Result<()> {
         args.allow_private,
         args.allow_metadata,
     )?;
+
+    // The gate the workflow path was missing.
+    //
+    // A workflow is a *script*: its steps are read from a file the operator
+    // wrote, not typed one at a time, and every other ACTIVE command gates the
+    // action class before a single request is built. Without this, an
+    // `active_scan` step ran with `allow_active` never consulted and with no
+    // explicit-target check — the two things `policy.rs` refuses everywhere
+    // else, on the path where the operator is least likely to notice.
+    //
+    // The gate runs on the workflow's first network step, which is the target
+    // the operator's `--confirm` is about; the per-send scope re-check below
+    // still covers every later step.
+    let policy = Policy {
+        allow_active: true,
+        allow_destructive: false,
+        require_confirmation: true,
+    };
+    let has_active = doc
+        .steps
+        .iter()
+        .any(|s| matches!(s.action, WorkflowAction::ActiveScan { .. }));
+    let gate_decision = doc
+        .steps
+        .iter()
+        .find_map(|s| match &s.action {
+            WorkflowAction::Request { url, .. } => Some(url.clone()),
+            WorkflowAction::ActiveScan { url } => Some(url.clone()),
+            _ => None,
+        })
+        .map(|url| {
+            HttpExchange::new(
+                HttpRequest::get(&url),
+                if has_active {
+                    Source::Scanner
+                } else {
+                    Source::Automate
+                },
+            )
+        });
+    if let Some(probe) = gate_decision {
+        let decision = scope.decide(&probe);
+        match policy.gate_action_with(
+            if has_active {
+                ActionClass::Active
+            } else {
+                ActionClass::Mutating
+            },
+            &scope,
+            decision,
+            args.confirm,
+        ) {
+            PolicyOutcome::Deny(reason) => bail!("refused: {reason}"),
+            PolicyOutcome::NeedsConfirmation(reason) => {
+                println!("{reason}.");
+                println!("Re-run with --confirm to execute this workflow.");
+                return Ok(());
+            }
+            PolicyOutcome::Allow => {}
+        }
+    }
+
     let eng = matched_engine(&profile).context("building matched request engine")?;
     let store = RefCell::new(
         Store::open(&args.db).with_context(|| format!("opening {}", args.db.display()))?,
@@ -6183,8 +6563,23 @@ struct AppArgs {
     /// Allow active (fuzz) actions from the app. Off by default.
     #[arg(long)]
     allow_active: bool,
+    /// Root directory holding the managed Camoufox install.
+    #[arg(long, default_value = "vendor/camoufox/dist")]
+    install_root: PathBuf,
+    /// Root directory for named browser profiles; the app window uses `app`.
+    #[arg(long, default_value = "profiles")]
+    profiles_root: PathBuf,
+    /// OS persona to present: windows|macos|linux (default windows).
+    #[arg(long)]
+    os: Option<String>,
 }
 
+/// One UI, two ways in.
+///
+/// `camio app` and `camio ui` serve the *same* workbench front end: this
+/// command starts it on an ephemeral loopback port and opens that session in a
+/// native app window. Keeping them on one code path is the point — two front
+/// ends drift, and drift is how a capability ends up in one and not the other.
 fn app_cmd(args: AppArgs) -> Result<()> {
     let profile = profile_for_persona(args.preset, None, args.persona_seed);
     let scope = build_scope_full(
@@ -6197,13 +6592,88 @@ fn app_cmd(args: AppArgs) -> Result<()> {
         allow_active: args.allow_active,
         ..Policy::safe()
     };
-    let cfg = camio_app::AppConfig {
+    // Ephemeral port: an app window does not need a stable address, and this
+    // cannot collide with a `camio ui` the operator already has running.
+    let cfg = camio_web::WebConfig {
+        addr: "127.0.0.1:0".to_string(),
         db: args.db,
         profile,
         scope,
         policy,
+        profiles_root: args.profiles_root.clone(),
+        plugins_dir: PathBuf::from("plugins"),
+        install_root: args.install_root.clone(),
     };
-    camio_app::run(cfg).map_err(|e| anyhow::anyhow!("{e}"))
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = std::thread::Builder::new()
+        .name("camio-app-server".into())
+        .spawn(move || {
+            camio_web::serve_with_url(cfg, |url| {
+                let _ = tx.send(url.to_string());
+            })
+        })
+        .context("starting the workbench server")?;
+    let url = rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .context("waiting for the workbench session URL")?;
+
+    // Open the session in a native window when the managed browser is
+    // available, otherwise hand the operator the URL for their own browser —
+    // the UI is identical either way.
+    let window = open_app_window(
+        &url,
+        &args.install_root,
+        &args.profiles_root,
+        args.preset,
+        &args.os,
+    )?;
+    match window {
+        Some(mut child) => {
+            println!("Camio workbench app (close the window to exit)");
+            let status = child.wait().context("waiting for the app window")?;
+            println!("App window exited: {status}");
+        }
+        None => println!("Camio workbench app\n{url}\n(no managed browser; open the URL above)"),
+    }
+    // The server owns this thread; dropping it would stop serving while the
+    // window is still closing, which turns the last requests into 404s.
+    match server.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("camio: workbench server stopped: {e}"),
+        Err(_panic) => eprintln!("camio: workbench server thread panicked"),
+    }
+    Ok(())
+}
+
+/// Open `url` in an app-style window using the managed browser when it is
+/// installed. Returns the child process, or `None` when no managed browser is
+/// available (the caller then prints the URL).
+fn open_app_window(
+    url: &str,
+    install_root: &std::path::Path,
+    profiles_root: &std::path::Path,
+    preset: Preset,
+    os: &Option<String>,
+) -> Result<Option<std::process::Child>> {
+    let Ok(cam) = engine::Camoufox::find(install_root) else {
+        return Ok(None);
+    };
+    let profile = profile_for_persona(preset, parse_os(os)?, None);
+    // A dedicated profile: the app window keeps its own session, cookies and
+    // zoom, so it does not share state with the operator's browsing profile.
+    let profile_dir = named_profile_dir(profiles_root, "app")
+        .ok_or_else(|| anyhow::anyhow!("could not resolve the app profile directory"))?;
+    let opts = engine::LaunchOptions {
+        url: Some(url.to_string()),
+        headless: false,
+        dry_run: false,
+        remote_debugging_port: None,
+        app_window: true,
+    };
+    let child = cam
+        .launch(&profile_dir, &profile, &opts)
+        .context("launching the workbench app window")?;
+    Ok(child)
 }
 
 // ===========================================================================
@@ -6238,24 +6708,89 @@ struct UiArgs {
     allow_active: bool,
 }
 
+/// The workspace config, read from `camio.toml` in the current directory.
+///
+/// This is what makes `camio ui` and `camio app` need no flags: without it the
+/// only way to state project targets was the `--scope-include` launch flag, so a
+/// new operator either had to know it or every active action was permanently
+/// refused with no way out. Flags always win, so the file can never silently
+/// override a decision made on the command line.
+fn workspace_config() -> Result<camio_core::Workspace> {
+    let path = std::path::Path::new(camio_core::CONFIG_NAME);
+    if !path.exists() {
+        return Ok(camio_core::Workspace::default());
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let workspace = camio_core::Workspace::parse(&text)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    // Validate every rule here rather than at the point of use, so a broken
+    // config is one clear error naming the expression instead of a rule that
+    // quietly matches nothing.
+    for rule in workspace
+        .scope_include
+        .iter()
+        .chain(&workspace.scope_exclude)
+    {
+        if let Err(e) = camio_core::Query::compile(rule) {
+            bail!(
+                "scope rule `{rule}` in {} is not valid CamioQL: {e}",
+                path.display()
+            );
+        }
+    }
+    Ok(workspace)
+}
+
+/// Merge command-line flags over the config file: a flag that was actually given
+/// wins, and everything else falls through to the file.
+fn scope_from_flags_and_file(
+    includes: &[String],
+    excludes: &[String],
+    allow_private: bool,
+    allow_metadata: bool,
+    allow_active: bool,
+) -> Result<(camio_core::Scope, camio_core::Policy)> {
+    let file = workspace_config()?;
+    let scope = build_scope_full(
+        if includes.is_empty() {
+            &file.scope_include
+        } else {
+            includes
+        },
+        if excludes.is_empty() {
+            &file.scope_exclude
+        } else {
+            excludes
+        },
+        allow_private || file.allow_private,
+        allow_metadata || file.allow_metadata,
+    )?;
+    let policy = Policy {
+        allow_active: allow_active || file.allow_active,
+        ..Policy::safe()
+    };
+    Ok((scope, policy))
+}
+
 fn ui_cmd(args: UiArgs) -> Result<()> {
     let profile = profile_for_persona(args.preset, None, args.persona_seed);
-    let scope = build_scope_full(
+    let (scope, policy) = scope_from_flags_and_file(
         &args.scope_include,
         &args.scope_exclude,
         args.allow_private,
         args.allow_metadata,
+        args.allow_active,
     )?;
-    let policy = Policy {
-        allow_active: args.allow_active,
-        ..Policy::safe()
-    };
     let cfg = camio_web::WebConfig {
         addr: args.addr.clone(),
         db: args.db.clone(),
         profile,
         scope,
         policy,
+        profiles_root: PathBuf::from("profiles"),
+        plugins_dir: PathBuf::from("plugins"),
+        install_root: PathBuf::from("vendor/camoufox/dist"),
     };
     camio_web::serve(cfg).context("serving the web UI")
 }
@@ -6563,10 +7098,20 @@ fn ai_check_integrity(args: AiCheckIntegrityArgs) -> Result<()> {
     let binding: camio_core::SessionBinding =
         serde_json::from_str(&text).context("parsing binding JSON")?;
     let dir = default_key_dir(args.key_dir);
-    // The key is loaded to prove it can be decrypted with this session; its
-    // value is not used further.
+    // The key is loaded to prove it can be decrypted with this session **and to
+    // authenticate the binding before anything in it is believed**.
+    //
+    // This is the fix for a real bypass: `verify_integrity` compares the
+    // binding's own `integrity_hash` field against the filesystem, so without
+    // this check a rogue AI — the exact threat the integrity lock exists to
+    // detect — simply rewrites `integrity_hash` to the hash of its *tampered*
+    // state, and `check-integrity` then prints "ok integrity matches". The tag
+    // covers `integrity_hash`, so an authenticated binding whose field was
+    // altered fails as `InvalidTag` instead.
     // audit-allow: B14
-    let _key = load_key(&dir, &binding.session_id)?;
+    let key = load_key(&dir, &binding.session_id)?;
+    camio_core::verify_binding(&binding, &key)
+        .map_err(|e| anyhow::anyhow!("binding does not authenticate: {e}"))?;
     let mut paths = camio_core::default_integrity_paths();
     paths.extend(args.lock_paths);
     match camio_core::verify_integrity(&binding, &paths) {
@@ -6670,7 +7215,7 @@ fn ai_authorize_chain(args: AiAuthorizeChainArgs) -> Result<()> {
         }
     }
     match authorize_chain_steps(&chain, &state, &binding, &key) {
-        Ok(steps) => {
+        Ok((steps, skipped)) => {
             println!(
                 "authorized: {} step(s) — ready to send through the scope-gated engine",
                 steps.len()
@@ -6679,6 +7224,20 @@ fn ai_authorize_chain(args: AiAuthorizeChainArgs) -> Result<()> {
                 println!(
                     "  [{}] {} {}",
                     s.step_label, s.request.method, s.request.url
+                );
+            }
+            // Skipped steps are reported, not hidden: a chain whose login step
+            // was skipped sends every downstream probe unauthenticated, and
+            // "no findings" from that run is indistinguishable from a clean
+            // target unless the skip is stated.
+            for (label, reason) in &skipped {
+                println!("  [{label}] SKIPPED — {reason}");
+            }
+            if !skipped.is_empty() {
+                eprintln!(
+                    "warning: {} chain step(s) were skipped; the steps that follow them run \
+                     without their preconditions",
+                    skipped.len()
                 );
             }
             Ok(())

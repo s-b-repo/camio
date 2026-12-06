@@ -93,6 +93,13 @@ pub fn import_burp_xml(xml: &str) -> Result<ImportResult, ImportError> {
                 let lname = e.local_name().as_ref().to_vec();
                 open.push(lname.clone());
                 if lname.eq_ignore_ascii_case(b"item") {
+                    // A nested `<item>` inside an open one used to reset the
+                    // buffer, silently discarding the outer item's already
+                    // collected fields and never emitting it.
+                    if item_open {
+                        finalize_item(&item, item_index, &mut exchanges, &mut warnings);
+                        item_index += 1;
+                    }
                     item_open = true;
                     item_depth = open.len();
                     item = ItemBuf::default();
@@ -197,7 +204,28 @@ pub fn import_burp_xml(xml: &str) -> Result<ImportResult, ImportError> {
                     field = None;
                 }
             }
-            Event::Eof => break,
+            Event::Eof => {
+                // An export truncated mid-item used to `break` with the item
+                // open, so `exchanges: 0` came back with no warnings and the
+                // operator believed the import was complete. Either recover
+                // what was read, or say why nothing was.
+                if item_open {
+                    let salvageable = item.url.is_some() || item.request.is_some();
+                    finalize_item(&item, item_index, &mut exchanges, &mut warnings);
+                    item_index += 1;
+                    if !salvageable {
+                        warnings.push(format!(
+                            "item {item_index}: XML ended inside the element; it was discarded"
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "item {item_index}: XML ended inside the element; only the fields \
+                             read before the end were imported"
+                        ));
+                    }
+                }
+                break;
+            }
             _ => {}
         }
     }
@@ -515,6 +543,54 @@ mod scoping_tests {
         );
         // The nested element inside the first item did not swallow its fields.
         assert_eq!(result.exchanges[0].request.method, "GET");
+    }
+
+    #[test]
+    fn a_document_truncated_mid_item_reports_it_rather_than_importing_nothing() {
+        // An export cut off inside `<item>` used to hit `Event::Eof => break`
+        // with the item still open: `exchanges: 0`, no warnings, and nothing to
+        // tell the operator the import was incomplete.
+        let truncated = concat!(
+            "<?xml version=\"1.0\"?><items>",
+            "<item><url><![CDATA[http://a.test/]]></url>",
+            "<host><![CDATA[a.test]]></host><port>80</port>",
+            "<method><![CDATA[GET]]></method><path><![CDATA[/]]></path>",
+            "<extension>null</extension>",
+            "<request><![CDATA[GET / HTTP/1.1\r\nHost: a.test\r\n\r\n]]></request>",
+            "<status>200</status><responselength>0</responselength>",
+            "<mimetype>text/html</mimetype>",
+            "</item>",
+            "<item><url><![CDATA[http://b.test/]]></url>",
+            "<host><![CDATA[b.test]]></host><port>80</port>" // …the file ends here
+        );
+        let result = import_burp_xml(truncated).unwrap();
+        assert_eq!(
+            result.exchanges.len(),
+            2,
+            "the complete item survives; warnings: {:?}",
+            result.warnings
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("XML ended inside the element")),
+            "the truncation is stated, not swallowed: {:?}",
+            result.warnings
+        );
+        // A truncation before any usable field still says so. (A syntactically broken
+        // tag is rejected by quick-xml itself; this is the well-formed-but-
+        // unterminated case, which reaches EOF with `<item>` still open.)
+        let hopeless = concat!(
+            "<?xml version=\"1.0\"?><items>",
+            "<item>" // …and then the file just stops, with nothing salvageable read
+        );
+        let result = import_burp_xml(hopeless).unwrap();
+        assert!(
+            result.warnings.iter().any(|w| w.contains("discarded")),
+            "an unrecoverable item is reported: {:?}",
+            result.warnings
+        );
     }
 
     #[test]

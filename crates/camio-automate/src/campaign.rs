@@ -94,6 +94,9 @@ pub struct CampaignPlan {
     /// `true` when `projected_requests` fits the campaign's budget (always `true`
     /// with no budget).
     pub within_budget: bool,
+    /// The budget this plan was checked against — the *effective* one, so the
+    /// number an operator approves is the number generation will enforce.
+    pub effective_budget: u64,
     /// Every insertion point, re-indexed 0.. across all fields in field order.
     /// `start`/`end` are byte offsets within the position's own field.
     pub positions: Vec<Position>,
@@ -248,22 +251,40 @@ fn validate_sets(
     Ok(())
 }
 
+/// The hard ceiling on requests one campaign may materialize, applied even when
+/// the caller set a larger explicit budget: `budget: None` must not mean
+/// "materialize an unbounded request set in memory".
+pub(crate) const HARD_CEILING: u64 = 100_000;
+
 /// Plan a campaign: compute its positions and projected request count without
 /// generating anything (plan §10: show the count and get approval first).
+///
+/// `within_budget` is computed against the *same* effective budget `generate`
+/// uses, because the plan is the approval gate: it used to compare against the
+/// raw `budget`, so a plan could report "within budget" for a campaign that
+/// generation then refused with `BudgetExceeded` — the operator approved one
+/// number and was shown a different one.
 pub fn plan(c: &Campaign) -> Result<CampaignPlan, AutomateError> {
     let layout = build_layout(&c.base, DEFAULT_MARKER)?;
     validate_sets(c.attack, layout.total, c.sets.len(), &c.sets)?;
 
     let set_sizes: Vec<usize> = c.sets.iter().map(|s| s.len()).collect();
     let projected = count_requests(c.attack, layout.total, &set_sizes);
-    let within_budget = c.budget.map_or(true, |b| projected <= b);
+    let effective_budget = effective_budget(c.budget);
+    let within_budget = projected <= effective_budget;
 
     Ok(CampaignPlan {
         num_positions: layout.total,
         projected_requests: projected,
         within_budget,
+        effective_budget,
         positions: layout.flatten_positions(),
     })
+}
+
+/// The budget `generate` will actually enforce for `requested`.
+fn effective_budget(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(HARD_CEILING).min(HARD_CEILING)
 }
 
 /// Expand a campaign into concrete requests.
@@ -283,8 +304,7 @@ pub fn generate(c: &Campaign) -> Result<Vec<GeneratedRequest>, AutomateError> {
     // A hard ceiling regardless of an explicit budget: `budget: None` must not
     // mean "materialize an unbounded request set in memory" (a ClusterBomb over
     // a large DB category saturates the count and then OOMs the process).
-    const HARD_CEILING: u64 = 100_000;
-    let effective_budget = c.budget.unwrap_or(HARD_CEILING).min(HARD_CEILING);
+    let effective_budget = effective_budget(c.budget);
     if projected > effective_budget {
         return Err(AutomateError::BudgetExceeded {
             projected,
@@ -864,6 +884,53 @@ mod tests {
         let json = serde_json::to_string(&plan).unwrap();
         let back: CampaignPlan = serde_json::from_str(&json).unwrap();
         assert_eq!(plan, back);
+    }
+
+    /// The plan is the approval gate, so `within_budget` must predict what
+    /// `generate` will actually do. It used to compare against the raw `budget`
+    /// while generation clamped it to a hard ceiling, so an operator could
+    /// approve a plan that generation then refused — with a different number in
+    /// the error.
+    #[test]
+    fn the_plans_budget_agrees_with_what_generation_enforces() {
+        let mut c = campaign(AttackType::Sniper, vec![set("x", &["a", "b"])], None);
+        // A budget far above the projection: the plan says fine.
+        c.budget = Some(1_000_000);
+        let p = plan(&c).unwrap();
+        assert!(p.within_budget, "a comfortable budget is within budget");
+        // Generation applies the same hard ceiling, so it must succeed too.
+        assert!(generate(&c).is_ok());
+
+        // A projection over the ceiling with no budget: the plan must NOT claim
+        // it is within budget (it used to: `None` meant "no budget to check").
+        let mut big = campaign(
+            AttackType::Pitchfork,
+            // Two sets for two positions, so ClusterBomb is valid.
+            vec![set("x", &["a"]), set("y", &["b"])],
+            None,
+        );
+        big.attack = AttackType::ClusterBomb;
+        big.sets = big
+            .sets
+            .into_iter()
+            .map(|mut s| {
+                s.payloads = (0..500).map(|i| format!("p{i}")).collect();
+                s
+            })
+            .collect();
+        let projected_plan = plan(&big).unwrap_or_else(|_| panic!("plan"));
+        let ceiling = super::HARD_CEILING;
+        assert_eq!(
+            projected_plan.effective_budget, ceiling,
+            "the plan reports the ceiling it checked against"
+        );
+        assert_eq!(
+            projected_plan.within_budget,
+            projected_plan.projected_requests <= ceiling,
+            "within_budget must match the effective ceiling"
+        );
+        // And generation agrees with the plan.
+        assert_eq!(projected_plan.within_budget, generate(&big).is_ok());
     }
 }
 

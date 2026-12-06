@@ -26,7 +26,6 @@ camio-proxy = { workspace = true, features = ["engine"] }
 camio-oast.workspace = true
 camio-integrations.workspace = true
 camio-web.workspace = true
-camio-app.workspace = true
 camio-mcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

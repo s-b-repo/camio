@@ -3,8 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#08111f">
   <title>Camio · a Cyber Sec tool</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="icon" href="/favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/ui.css">
   <script src="/ui.js" defer></script>
 </head>
@@ -13,24 +17,36 @@
   <canvas id="bg-canvas" aria-hidden="true"></canvas>
   <a class="skip" href="#main">Skip to workspace</a>
   <header class="topbar">
-    <button class="nav-toggle ghost" id="nav-toggle" aria-expanded="false" aria-controls="rail">Menu</button>
+    <button class="nav-toggle ghost small" id="nav-toggle" aria-expanded="false" aria-controls="rail">Menu</button>
     <button class="brand" type="button" data-go="status" aria-label="Camio, a Cyber Sec tool — overview">
-      <span class="brand-mark" aria-hidden="true"><canvas id="globe-canvas" width="34" height="34"></canvas></span>
+      <span class="brand-mark" aria-hidden="true"><canvas id="globe-canvas" width="32" height="32"></canvas></span>
       <span class="brand-text">CAMIO<i>CYBER_SEC_</i></span>
     </button>
-    <div class="crumb"><span>Workspace</span><span aria-hidden="true">/</span><strong id="current-page">Overview</strong></div>
+    <div class="crumb"><span>Workspace</span><span class="crumb-sep" aria-hidden="true">/</span><strong id="current-page">Overview</strong></div>
     <div class="top-actions">
-      <button class="ghost command-trigger" id="command-trigger" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K">Search tools <kbd>Ctrl K</kbd></button>
-      <div class="status-chip" id="connection" data-state="connecting" role="status"><span class="signal" aria-hidden="true"></span><span id="connection-label">Connecting</span></div>
+      <button class="ghost command-trigger" id="command-trigger" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K">
+        <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+        <span>Search tools…</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+      <div class="status-chip" id="connection" data-state="connecting" role="status">
+        <span class="signal" aria-hidden="true"></span>
+        <span id="connection-label">Connecting</span>
+      </div>
     </div>
   </header>
   <div class="shell">
     <aside class="rail" id="rail">
       <button class="workspace-switch" data-go="settings" type="button" aria-label="Workspace settings">
         <span class="workspace-icon" aria-hidden="true">C</span>
-        <span><strong id="workspace-name">Local workspace</strong><small>Project settings</small></span>
+        <span class="workspace-meta"><strong id="workspace-name">Local workspace</strong><small>Project settings</small></span>
         <span class="arrow" aria-hidden="true">›</span>
       </button>
+      <div class="rail-search">
+        <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+        <label class="sr-only" for="nav-filter">Filter navigation tools</label>
+        <input id="nav-filter" type="search" placeholder="Filter tools…" autocomplete="off" spellcheck="false">
+      </div>
       <nav id="nav" aria-label="Workbench"></nav>
     </aside>
     <main id="main" tabindex="-1">
@@ -40,17 +56,23 @@
   </div>
   <dialog class="command" id="command-menu" aria-labelledby="command-title">
     <div class="dialog-heading">
-      <h2 id="command-title">Search tools</h2>
-      <button type="button" class="ghost" data-close="command-menu" aria-label="Close tool search">Esc</button>
+      <h2 id="command-title">Jump to tool</h2>
+      <div class="inline">
+        <span class="kbd-hint"><kbd>↑</kbd><kbd>↓</kbd> navigate · <kbd>↵</kbd> open</span>
+        <button type="button" class="ghost small" data-close="command-menu" aria-label="Close tool search">Esc</button>
+      </div>
     </div>
     <label class="sr-only" for="tool-search">Tool name</label>
-    <input id="tool-search" type="search" placeholder="Find a tool or workspace view…" autocomplete="off">
-    <div id="tool-results" class="command-results"></div>
+    <input id="tool-search" type="search" placeholder="Type a tool name, group, or keyword…" autocomplete="off">
+    <div id="tool-results" class="command-results" role="listbox"></div>
   </dialog>
   <dialog class="inspector" id="inspector" aria-labelledby="inspector-title">
     <div class="dialog-heading">
-      <h2 id="inspector-title">Exchange inspector</h2>
-      <button type="button" class="ghost" data-close="inspector">Close</button>
+      <div class="inline">
+        <h2 id="inspector-title">Exchange inspector</h2>
+        <span id="inspector-badge"></span>
+      </div>
+      <button type="button" class="ghost small" data-close="inspector">Close</button>
     </div>
     <div id="inspector-content" class="inspector-content"></div>
   </dialog>

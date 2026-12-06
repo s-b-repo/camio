@@ -17,6 +17,10 @@ scope-decided and policy-gated, and is captured to one SQLite store.
 | **Managed Camoufox engine** — download, unpack, locate, launch a Firefox-fork browser; no Node/Playwright server | `camio-engine` | `camio launch` | Open-browser |
 | **Fingerprint policy** — a Chameleon-inspired anti-detection policy rendered to Firefox `about:config` **and** Camoufox engine-level overrides, with consistent **OS personas** (`--os windows\|macos\|linux`) | `camio-core` | `camio fingerprint`, `--os` on traffic cmds | Fingerprint view |
 | **Matched request engine** — tool traffic sent through a BoringSSL impersonating client (`wreq`) whose TLS/JA3/JA4 + HTTP/2 fingerprint is pinned to the browser profile; header order/casing preserved on the wire; **parity is measured, not asserted** | `camio-request` | used by every send | Fingerprint view |
+| **`stealth` preset** — every anti-detect toggle on (RFP, letterboxing, first-party isolation, canvas/audio/font randomization, WebRTC off, tracking protection, DNT, trimmed referrers, tab-history limits, cookie-banner handling off, tracking-param stripping, speculative fetches off). One definition in `camio_core::fingerprint::Preset`, shared by CLI, web, app, MCP and workflows | `camio-core` | `camio fingerprint --preset stealth` | Profiles & personas |
+| **Camio brand & phone-home lockdown** — ~135 stock-Firefox prefs applied to *every* profile (including `off`): no teleping/Normandy/crash-report/first-run/What's-New, a local home page, and every `camoufox.*` build flag off, so the managed browser presents as a stock install rather than a fork. Inspect with `--format brand`; a test keeps the fork baseline in sync | `camio-core` | `camio fingerprint show --format brand` | Profiles & personas |
+| **Themed browser chrome** — the app theme's palette is written into the managed browser's `userChrome.css`, so the browser an operator launches wears the GUI's colours (a light theme also flips the browser's form controls) | `camio-app` | — | Profiles & personas |
+| **Profiles & personas** — pick the preset, the OS persona or a reproducible seeded-random identity, preview the exact profile it produces, and launch *that* one. The browser and the matched engine share it | `camio-core`, `camio-app`, `camio-web` | `fingerprint`, `launch` | **Profiles** (native + web) |
 
 See [STEALTH.md](./STEALTH.md) for the full Camoufox-feature coverage map and the
 honest pref-level vs C++-level limits.
@@ -48,6 +52,10 @@ honest pref-level vs C++-level limits.
 | **Automate / Intruder** — `§…§` insertion points, the four attack types (Sniper, Battering Ram, Pitchfork, Cluster Bomb), built-in payload packs + file imports, **bounded campaigns** (projected request count, refuses to exceed budget), CamioQL result classification | `camio-automate` | `camio fuzz` | Intruder |
 | **Input discovery** — enumerate injectable inputs (query/body/cookies/headers/JSON) | `camio-automate` | `camio inputs` | (Intruder prep) |
 | **Payload database** — a pre-built catalog of payload sets | `camio-automate` | (payload packs) | Payloads |
+| **Attack-chain runner** — executes a multi-step chain end-to-end: `${var}` substitution, `Extractor`s (cookie/header/regex/JSONPath/Location/status/body), `Condition` gating, and **state carried from one step into the next**. A skipped step is reported with its predicate, an unresolved `${var}` aborts instead of sending a placeholder, and every request is scope-re-checked. 5,000-request ceiling | `camio-automate` | `camio chains --run`; web `/api/chain_run`; MCP `chain_run` | Attack chains |
+| **Findings → executable chains** — composes stored findings into runnable chains (XSS sink confirmation, SQLi→auth-bypass, open-redirect→callback, CSRF→mutate, traversal→disclosure, SSTI→escalation), each gated on the rules that produced them and pre-planned with a projected request count | `camio-automate` | `camio chains --run --url …` | Attack chains |
+| **Wider active input surface** — active checks probe query params, urlencoded/multipart bodies, JSON fields, XML text/attributes and cookies (not just query/body). Framing and routing headers (`Host`, `Content-Length`, `Connection`) are deliberately excluded; input-shaped headers are opt-in per check | `camio-active` | `camio activescan` | Active scan |
+| **OAST polling** — the blind-SSRF check polls the collector until every token has been hit or the settle window elapses, instead of one sleep that misses a late callback; findings name how the callback arrived (method, Host, peer) | `camio-active` | `camio activescan --oast-listen` | Active scan |
 
 See [PAYLOAD-DB.md](./PAYLOAD-DB.md).
 
@@ -100,6 +108,7 @@ See [AI-SAFETY.md](./AI-SAFETY.md).
 | **Themes** — Sentinel Blue default (black canvas, blue accents, Reduce-motion), custom colours + background; persists to `~/.config/camio/theme.json` | `camio-app` | — | Settings |
 | **Local web workbench** — loopback-only UI with local fonts | `camio-web` | `camio ui` | open the printed session URL |
 | **Plugin system** — process-based plugins from `plugins/` (any language; stdin→stdout) | `camio-app` | — | [plugins/README.md](../plugins/README.md) |
+| **MCP server** — local stdio MCP over Camio's capabilities and data; **policy parity**: mutating/active tools (`active_scan`, `autopilot`, `fuzz_plan`, `chain_run`, `send_request`) report their scope decision and require `confirm:true` before anything is sent. `attack_chains` (narratives) and `chain_run` (executable) both exposed; long tasks return IDs with status/cancel | `camio-mcp` | `camio mcp` | loopback/stdio |
 | **Camio-browser fork** — a rebranded LibreWolf with the black/blue theme + hardening baked in, shipped as a `.tar.xz` + `.deb` | `browser/` | — | [browser/README.md](../browser/README.md) |
 
 ---

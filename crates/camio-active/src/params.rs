@@ -10,22 +10,53 @@
 use camio_automate::{discover_inputs, InputKind};
 use camio_core::{Body, HttpRequest};
 
-/// Enumerate a request's injectable query and body parameters as `(kind, name)`
-/// pairs — a thin wrapper over [`camio_automate::discover_inputs`] filtered to
-/// [`InputKind::QueryParam`] and [`InputKind::BodyParam`].
+/// Enumerate a request's injectable inputs as `(kind, name)` pairs — a thin
+/// wrapper over [`camio_automate::discover_inputs`].
 ///
-/// Cookies, headers and JSON fields are intentionally excluded: the built-in
-/// active checks probe only the query string and `application/x-www-form-
-/// urlencoded` body. Order follows `discover_inputs` (query params first, then
-/// body params); duplicates are not collapsed here (callers that send probes
-/// de-duplicate before sending).
+/// The full [`InputKind`] set is included. Query and urlencoded-body params are
+/// the classic surface, but a JSON body's fields, an XML body's text nodes and
+/// attributes, and cookies are all *real* injection points that a modern app
+/// actually reads — excluding them meant the active checks silently skipped the
+/// exact surface an API-driven target exposes. Order follows `discover_inputs`
+/// (query params first, then body params); duplicates are not collapsed here
+/// (callers that send probes de-duplicate before sending).
+///
+/// What is deliberately **not** here: request *headers*. [`with_param`] can
+/// rewrite a header, but a header probe can change the request's meaning rather
+/// than its input (spoofing `Host`, `Content-Length` or `Connection` moves the
+/// request to a different endpoint or breaks framing), and the two checks that
+/// genuinely need header control (`cors-misconfig`, `host-header-injection`)
+/// build their own probes. Header injection is therefore opt-in per check
+/// through [`INJECTABLE_HEADERS`], not a blanket surface.
 pub fn discovered_params(base: &HttpRequest) -> Vec<(InputKind, String)> {
     discover_inputs(base)
         .into_iter()
-        .filter(|i| matches!(i.kind, InputKind::QueryParam | InputKind::BodyParam))
         .map(|i| (i.kind, i.name))
         .collect()
 }
+
+/// Request headers a check may safely rewrite for an injection probe: headers
+/// that carry *input* rather than framing or routing.
+///
+/// The exclusions are the point. `Host` selects the vhost (that is what
+/// `host-header-injection` probes, deliberately, with its own request builder);
+/// `Content-Length`, `Transfer-Encoding` and `Connection` are framing, where a
+/// rewritten value produces a malformed request rather than a probe; `Cookie`
+/// is handled as [`InputKind::Cookie`] so its *individual* values can be
+/// targeted. A header that changes identity (`Authorization`, `Referer`,
+/// `Origin`, `X-Forwarded-*`) is a session/routing control, not an input, and
+/// stays with the checks that reason about it.
+pub const INJECTABLE_HEADERS: &[&str] = &[
+    "User-Agent",
+    "Accept",
+    "Accept-Language",
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Custom-Header",
+    "X-Requested-With",
+    "X-Api-Version",
+    "X-Api-Key",
+];
 
 /// Replace the value of query parameter `name` in `url` with `value`, or append
 /// `name=value` if it is not already present. The `value` is percent-encoded.
@@ -99,11 +130,46 @@ pub(crate) fn with_param(
                 req.body = Body::from_text(rebuilt);
             }
         }
-        InputKind::Cookie
-        | InputKind::Header
-        | InputKind::JsonField
-        | InputKind::XmlText
-        | InputKind::XmlAttr => {}
+        InputKind::Cookie => {
+            // Replace one cookie's value in the `Cookie` header, preserving the
+            // header's other pairs and its order — a probe that drops the rest
+            // of the session is testing a different request.
+            if let Some(cookie) = base.headers.get("Cookie") {
+                let rebuilt = replace_or_append_pairs(cookie, name, value);
+                req.headers.set("Cookie", rebuilt);
+            }
+        }
+        InputKind::Header => {
+            // Only the safe, input-shaped headers; anything framing or routing
+            // related is left alone (see [`INJECTABLE_HEADERS`]).
+            if INJECTABLE_HEADERS
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(name))
+            {
+                req.headers.set(name, value.to_string());
+            }
+        }
+        InputKind::JsonField => {
+            // Only for a JSON body: rewriting a form body's "field" as JSON
+            // would change the request's meaning.
+            let ct = base.headers.get("Content-Type").unwrap_or("");
+            if ct
+                .split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+            {
+                return with_json_field(base, name, value);
+            }
+        }
+        InputKind::XmlText | InputKind::XmlAttr => {
+            let ct = base.headers.get("Content-Type").unwrap_or("");
+            if ct.split(';').next().is_some_and(|m| {
+                m.trim().eq_ignore_ascii_case("application/xml")
+                    || m.trim().eq_ignore_ascii_case("text/xml")
+            }) {
+                return with_xml_input(base, name, value);
+            }
+        }
     }
     req
 }
@@ -127,10 +193,21 @@ pub(crate) fn with_xml_input(base: &HttpRequest, name: &str, value: &str) -> Htt
 /// sends no meaningful probe rather than corrupting the request.
 pub(crate) fn with_json_field(base: &HttpRequest, path: &str, value: &str) -> HttpRequest {
     let mut req = base.clone();
-    if let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&base.body.as_text()) {
-        if set_json_path(&mut root, path, value) {
-            req.body = Body::from_text(root.to_string());
+    // A body that claims JSON but does not parse is unusual; say so rather
+    // than silently finding no parameters.
+    match serde_json::from_str::<serde_json::Value>(&base.body.as_text()) {
+        Ok(mut root) => {
+            if set_json_path(&mut root, path, value) {
+                req.body = Body::from_text(root.to_string());
+            }
         }
+        // A body that claims JSON but does not parse is unusual; the rewrite is
+        // skipped, and the reason is visible rather than inferred from a
+        // request that went out unmodified.
+        Err(e) => eprintln!(
+            "camio: JSON body of {} could not be parsed ({}); leaving it unmodified",
+            base.url, e
+        ),
     }
     req
 }
@@ -254,11 +331,16 @@ fn replace_or_append_pairs(pairs: &str, name: &str, value: &str) -> String {
             parts.push((tail.to_string(), None));
         }
     }
-    let default_sep = if pairs.contains(';') && !pairs.contains('&') {
-        ';'
-    } else {
-        '&'
-    };
+    // The separator for a pair that is *appended* (rather than replacing one that
+    // already exists). This used to be `;` whenever the query contained a `;`
+    // and no `&` — but a `;` inside a parameter *value* (`?q=a;b`) made an
+    // appended pair join with `;`, which most servers treat as part of the
+    // preceding value: the probe was sent, stored and counted while testing
+    // nothing. `&` is the universal pair separator and is never wrong; `;` is
+    // only correct when it was the separator actually observed for the pair being
+    // replaced, which `parts[i].1` already records and which is used below.
+    let _ = pairs;
+    let default_sep = '&';
     let mut out = String::new();
     for (i, (seg, sep)) in parts.iter().enumerate() {
         if i > 0 {
@@ -351,6 +433,29 @@ fn hex_val(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    /// A `;` inside a parameter *value* must not become the separator for an
+    /// appended pair: most servers treat `q=a;b&new=1` as two parameters but
+    /// `q=a;new=1` as one, so the appended probe would be swallowed whole —
+    /// sent, stored, and counted while testing nothing.
+    #[test]
+    fn a_semicolon_in_a_value_does_not_become_the_appended_separator() {
+        assert_eq!(
+            set_query_param("https://x.test/s?q=a;b", "p", "PROBE"),
+            "https://x.test/s?q=a;b&p=PROBE"
+        );
+        // A query that genuinely uses `;` as its pair separator still keeps it
+        // for the pair it replaces — that one is observed, not guessed.
+        assert_eq!(
+            set_query_param("https://x.test/s?a=1;q=hello", "q", "NEW"),
+            "https://x.test/s?a=1;q=NEW"
+        );
+        // And an ordinary query is untouched by the change.
+        assert_eq!(
+            set_query_param("https://x.test/s?q=hello", "r", "v"),
+            "https://x.test/s?q=hello&r=v"
+        );
+    }
+
     #[test]
     fn replaces_existing_query_param() {
         assert_eq!(
@@ -421,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn discovered_params_keeps_query_and_body_only() {
+    fn discovered_params_covers_the_whole_input_surface() {
         let mut req = HttpRequest::get("https://x.test/search?q=1&page=2");
         req.method = "POST".into();
         req.headers
@@ -430,13 +535,74 @@ mod tests {
         req.headers.push("User-Agent", "Mozilla/5.0");
         req.body = Body::from_text("a=1&b=2");
         let params = discovered_params(&req);
+        // Query and body params.
         assert!(params.contains(&(InputKind::QueryParam, "q".to_string())));
         assert!(params.contains(&(InputKind::QueryParam, "page".to_string())));
         assert!(params.contains(&(InputKind::BodyParam, "a".to_string())));
         assert!(params.contains(&(InputKind::BodyParam, "b".to_string())));
-        // Cookies and headers are excluded.
-        assert!(!params.iter().any(|(k, _)| *k == InputKind::Cookie));
-        assert!(!params.iter().any(|(k, _)| *k == InputKind::Header));
+        // Cookies are a real input surface now: an app that reads `sid` into
+        // its query logic is injectable there.
+        assert!(params.contains(&(InputKind::Cookie, "sid".to_string())));
+    }
+
+    #[test]
+    fn with_param_rewrites_one_cookie_and_keeps_the_rest() {
+        let mut base = HttpRequest::get("https://x.test/");
+        base.headers.push("Cookie", "sid=abc; theme=dark");
+        let req = with_param(&base, InputKind::Cookie, "sid", "PROBE");
+        assert_eq!(req.headers.get("Cookie"), Some("sid=PROBE; theme=dark"));
+    }
+
+    #[test]
+    fn with_param_rewrites_json_fields_only_for_a_json_body() {
+        let mut base = HttpRequest::get("https://x.test/api");
+        base.method = "POST".into();
+        base.headers.push("Content-Type", "application/json");
+        base.body = Body::from_text(r#"{"user":{"name":"ann"}}"#);
+        let req = with_param(&base, InputKind::JsonField, "user.name", "PROBE");
+        assert_eq!(
+            req.body.as_text(),
+            r#"{"user":{"name":"PROBE"}}"#,
+            "a JSON field probe must rewrite the JSON body"
+        );
+
+        // A form body's "field" must not be rewritten as JSON.
+        let mut form = HttpRequest::get("https://x.test/api");
+        form.method = "POST".into();
+        form.headers
+            .push("Content-Type", "application/x-www-form-urlencoded");
+        form.body = Body::from_text("user=ann");
+        let untouched = with_param(&form, InputKind::JsonField, "user", "PROBE");
+        assert_eq!(untouched.body.as_text(), "user=ann");
+    }
+
+    #[test]
+    fn with_param_rewrites_xml_text_for_an_xml_body() {
+        let mut base = HttpRequest::get("https://x.test/api");
+        base.method = "POST".into();
+        base.headers.push("Content-Type", "application/xml");
+        base.body = Body::from_text("<root><item>a</item></root>");
+        let req = with_param(&base, InputKind::XmlText, "root.item", "PROBE");
+        assert!(
+            req.body.as_text().contains("PROBE"),
+            "got {}",
+            req.body.as_text()
+        );
+    }
+
+    #[test]
+    fn with_param_refuses_framing_headers_but_allows_input_headers() {
+        let mut base = HttpRequest::get("https://x.test/");
+        base.headers.push("User-Agent", "Mozilla/5.0");
+        base.headers.push("Host", "x.test");
+        base.headers.push("Connection", "keep-alive");
+        let req = with_param(&base, InputKind::Header, "User-Agent", "PROBE");
+        assert_eq!(req.headers.get("User-Agent"), Some("PROBE"));
+        // Framing / routing headers are not an input surface.
+        let req = with_param(&base, InputKind::Header, "Host", "evil.test");
+        assert_eq!(req.headers.get("Host"), Some("x.test"));
+        let req = with_param(&base, InputKind::Header, "Connection", "close-now");
+        assert_eq!(req.headers.get("Connection"), Some("keep-alive"));
     }
 
     #[test]

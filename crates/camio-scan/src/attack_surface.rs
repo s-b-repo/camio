@@ -84,7 +84,14 @@ pub fn analyze(ex: &HttpExchange) -> AttackSurface {
         evasion_encodings()
     };
 
-    let suggested_scope_rule = host.as_ref().map(|h| format!("host:{h}"));
+    // The scope rule this hands the operator has to be *valid CamioQL* — there is
+    // no top-level `host` field, so `host:{h}` used to compile cleanly and then
+    // match nothing, leaving a pasted include rule that silently excluded the
+    // entire engagement (it fails closed, so no leak, but nothing works and
+    // nothing says why). `req.host` is the field the evaluator resolves, and the
+    // value is quoted so an IPv6 literal or an unusual host cannot break the
+    // tokenizer.
+    let suggested_scope_rule = host.as_ref().map(|h| format!("req.host.eq:\"{h}\""));
 
     let mut notes = Vec::new();
     if !technologies.is_empty() {
@@ -237,7 +244,18 @@ mod tests {
         assert!(s.suggested_payload_categories.contains(&"fuzz".to_string()));
         assert_eq!(
             s.suggested_scope_rule.as_deref(),
-            Some("host:blog.example.test")
+            Some("req.host.eq:\"blog.example.test\"")
+        );
+        // The emitted rule must actually match the exchange it came from: a
+        // rule that compiles but resolves no field silently excludes the whole
+        // engagement once pasted into the scope editor.
+        let rule = camio_core::ScopeRule::include(s.suggested_scope_rule.as_deref().unwrap())
+            .expect("the emitted rule is valid CamioQL");
+        let scoped = camio_core::Scope::new().with_rule(rule);
+        assert_eq!(
+            scoped.decide(&ex),
+            camio_core::ScopeDecision::InScope,
+            "the suggested rule must cover the host it was derived from"
         );
         // No WAF → no evasion encodings.
         assert!(s.suggested_encodings.is_empty());

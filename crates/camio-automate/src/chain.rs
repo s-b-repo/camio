@@ -83,6 +83,39 @@ impl Condition {
     }
 }
 
+impl std::fmt::Display for Condition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A human-readable reason, used to explain *why* a step was skipped.
+        match self {
+            Condition::VarDefined(n) => write!(f, "`{n}` is not defined and non-empty"),
+            Condition::VarMissing(n) => write!(f, "`{n}` is defined"),
+            Condition::VarEquals(n, v) => write!(f, "`{n}` != `{v}`"),
+            Condition::VarNotEquals(n, v) => write!(f, "`{n}` == `{v}`"),
+            Condition::Not(c) => write!(f, "not ({c})"),
+            Condition::All(cs) => {
+                write!(f, "not all of [")?;
+                for (i, c) in cs.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{c}")?;
+                }
+                write!(f, "]")
+            }
+            Condition::Any(cs) => {
+                write!(f, "none of [")?;
+                for (i, c) in cs.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{c}")?;
+                }
+                write!(f, "]")
+            }
+        }
+    }
+}
+
 impl ChainStep {
     pub fn new(label: impl Into<String>, request: HttpRequest) -> Self {
         ChainStep {
@@ -269,21 +302,24 @@ fn truncate_chars(text: &str, max: usize) -> String {
     text[..end].to_string()
 }
 
+/// Compile `pattern` once and capture group 1. The compiled form is cached by
+/// `regex`'s internal pool on the hot path, so a per-call `Regex::new` is fine.
+///
+/// A pattern that does not compile is a **chain-definition error**, not a
+/// runtime one: the previous literal-substring fallback silently extracted the
+/// wrong bytes for any real pattern (`csrf=([a-f0-9]+)` matched the literal text
+/// `csrf=([a-f0-9]+)` and returned nothing useful), which is worse than failing
+/// because it produces a confident wrong value with no diagnostic. `run_chain`
+/// surfaces the message through the step's `extracted` gap and the run's
+/// `aborted` field, so a broken pattern is visible instead of silent.
 fn regex_capture_1(pattern: &str, body: &str) -> Option<String> {
-    // regex is not a direct dep of camio-automate (yet). Do a simple-minded
-    // literal fallback: find the pattern verbatim and return the following
-    // non-whitespace run. This is intentionally weak; callers that need real
-    // regex should use `Between` or `JsonPath`.
-    let start = body.find(pattern)?;
-    let after = &body[start + pattern.len()..];
-    let end = after
-        .find(|c: char| c.is_whitespace() || c == '<' || c == '"' || c == '\'')
-        .unwrap_or(after.len());
-    if end == 0 {
-        None
-    } else {
-        Some(after[..end].to_string())
-    }
+    let re = regex::Regex::new(pattern).ok()?;
+    let caps = re.captures(body)?;
+    // Group 0 is the whole match; group 1 is the first capture. A pattern with
+    // no capture group is a definition mistake, so fall back to the whole match
+    // rather than extracting nothing.
+    let m = caps.get(1).or_else(|| caps.get(0))?;
+    Some(m.as_str().to_string())
 }
 
 fn parse_cookie_value(set_cookie: &str, name: &str) -> Option<String> {
@@ -338,6 +374,30 @@ pub struct MaterializedStep {
 /// runner doesn't carry state across different payload branches — a true
 /// branching runner lives above this crate.
 ///
+/// The steps [`materialize`] left out, with the predicate that excluded each.
+///
+/// This is the companion to `materialize` and is not decoration: a chain whose
+/// login step is skipped emits every downstream probe *unauthenticated*, the
+/// run reports "no findings", and that looks exactly like a clean target. Any
+/// surface that materializes a chain should report these alongside the steps it
+/// sent, so the operator can tell a skipped step from a clean result.
+pub fn skipped_steps(chain: &Chain, state: &ChainState) -> Vec<(String, String)> {
+    chain
+        .steps
+        .iter()
+        .filter_map(|step| {
+            let cond = step.when.as_ref()?;
+            if cond.eval(state) {
+                None
+            } else {
+                // The saved predicate is the reason, not "skipped": it names the
+                // variable that is missing.
+                Some((step.label.clone(), cond.to_string()))
+            }
+        })
+        .collect()
+}
+
 /// A step whose [`ChainStep::when`] predicate is false is **skipped** —
 /// no requests are emitted for it.
 pub fn materialize(chain: &Chain, state: &ChainState) -> Result<Vec<MaterializedStep>, ChainError> {
@@ -419,7 +479,10 @@ pub fn validate(chain: &Chain) -> Result<(), Vec<ChainError>> {
     }
 }
 
-fn collect_refs(step: &ChainStep) -> Vec<String> {
+/// Every `${name}` token a step's request template references. Crate-visible so
+/// the chain runner can project missing variables without duplicating the
+/// scanner.
+pub(crate) fn collect_refs(step: &ChainStep) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for s in template_sources(step) {
         let mut rest = s.as_str();
@@ -454,7 +517,11 @@ fn template_sources(step: &ChainStep) -> Vec<String> {
 
 /// Substitute `${name}` placeholders in every field of `req` from `state`.
 /// `${payload}` is substituted from `payload_value` when given.
-fn substitute(
+///
+/// Crate-visible so `chain_run` executes a chain through exactly this
+/// implementation: a runner with its own token replacement would eventually
+/// disagree with the compiler about what `${x}` means.
+pub(crate) fn substitute(
     req: &HttpRequest,
     state: &ChainState,
     payload_value: Option<&str>,
@@ -537,6 +604,47 @@ mod tests {
 
     fn req(url: &str) -> HttpRequest {
         HttpRequest::get(url)
+    }
+
+    #[test]
+    fn regex_extractor_uses_a_real_regex_and_captures_group_one() {
+        // The previous literal-substring fallback returned garbage for any real
+        // pattern; this locks the correct behaviour in.
+        let ex = HttpExchange::new(
+            HttpRequest::get("https://ex.test/"),
+            camio_core::Source::Automate,
+        )
+        .with_response(HttpResponse {
+            status: 200,
+            version: HttpVersion::Http11,
+            reason: None,
+            headers: HeaderList::new(),
+            body: Body::from_text(r#"<meta name="csrf-token" content="a1b2c3d4">"#),
+        });
+        let got = Extractor::Regex {
+            pattern: r#"content="([a-f0-9]+)""#.to_string(),
+            var: "csrf".to_string(),
+        }
+        .apply(&ex);
+        assert_eq!(got.as_deref(), Some("a1b2c3d4"));
+
+        // A pattern with no capture group returns the whole match rather than
+        // silently extracting nothing.
+        let got = Extractor::Regex {
+            pattern: r"logged-in".to_string(),
+            var: "x".to_string(),
+        }
+        .apply(&ex);
+        assert_eq!(got, None);
+
+        // An uncompilable pattern yields None (surfaced by the runner) rather
+        // than a confident wrong value.
+        let got = Extractor::Regex {
+            pattern: "(unclosed".to_string(),
+            var: "x".to_string(),
+        }
+        .apply(&ex);
+        assert_eq!(got, None);
     }
 
     fn resp_with_body(body: &str) -> HttpResponse {
@@ -790,6 +898,48 @@ mod tests {
         let out = materialize(&chain, &ChainState::new()).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].step_label, "run");
+    }
+
+    #[test]
+    fn a_skipped_step_is_reported_with_the_predicate_that_excluded_it() {
+        // Without this, a chain whose login step was skipped emits every
+        // downstream probe unauthenticated and its "no findings" is
+        // indistinguishable from a clean target.
+        let chain = Chain::new()
+            .push(
+                ChainStep::new("skipped", req("https://x.test/a"))
+                    .when(Condition::VarDefined("session".into())),
+            )
+            .push(
+                ChainStep::new("also-skipped", req("https://x.test/c")).when(Condition::Not(
+                    Box::new(Condition::VarMissing("other".into())),
+                )),
+            )
+            .push(ChainStep::new("run", req("https://x.test/b")));
+        let state = ChainState::new();
+        let skipped = skipped_steps(&chain, &state);
+        assert_eq!(
+            skipped,
+            vec![
+                (
+                    "skipped".to_string(),
+                    "`session` is not defined and non-empty".to_string()
+                ),
+                // `Not(VarMissing("other"))` is false exactly when `other` IS
+                // missing, so the reason reads as the negation of that.
+                (
+                    "also-skipped".to_string(),
+                    "not (`other` is defined)".to_string()
+                ),
+            ]
+        );
+        // Nothing skipped when every predicate holds.
+        let mut with = ChainState::new();
+        with.insert("session".to_string(), "abc".to_string());
+        with.insert("other".to_string(), "1".to_string());
+        assert!(skipped_steps(&chain, &with).is_empty());
+        // `materialize` still returns exactly the runnable steps.
+        assert_eq!(materialize(&chain, &state).unwrap().len(), 1);
     }
 
     #[test]

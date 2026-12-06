@@ -123,7 +123,15 @@ pub fn discover(dir: &Path) -> Vec<Plugin> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        // `is_dir()` follows symlinks, so a link planted in the (shared,
+        // possibly world-writable) plugins directory pointed at an arbitrary path
+        // would load *that* manifest and run its command with `current_dir` set
+        // outside the workspace. Discovery uses the entry's own file type, which
+        // never follows.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
             continue;
         }
         let manifest_path = path.join("plugin.json");
@@ -193,6 +201,9 @@ fn run_with_limits(
         .copied()
         .chain(plugin.manifest.permissions.env.iter().map(String::as_str))
     {
+        // Unset and non-UTF-8 both mean "do not pass it on"; the action is
+        // identical, so probing is the point of the match.
+        // audit-allow: B4
         if let Ok(value) = std::env::var(key) {
             command.env(key, value);
         }
@@ -226,7 +237,7 @@ fn run_with_limits(
     let input_bytes = input.as_bytes().to_vec();
     let stdin_writer = child.stdin.take().map(|mut stdin| {
         std::thread::spawn(move || {
-            camio_core::expected(stdin.write_all(&input_bytes));
+            crate::expected(stdin.write_all(&input_bytes));
             // `stdin` drops here, closing the pipe so the child sees EOF.
         })
     });
@@ -238,8 +249,7 @@ fn run_with_limits(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::reap(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -248,15 +258,40 @@ fn run_with_limits(
         }
     };
 
+    /// Join a plugin output reader, reporting a panicked reader instead of
+    /// silently yielding empty output.
+    fn join_output(
+        reader: Option<std::thread::JoinHandle<(Vec<u8>, bool)>>,
+        which: &str,
+    ) -> (Vec<u8>, bool) {
+        let Some(handle) = reader else {
+            return (Vec::new(), false);
+        };
+        match handle.join() {
+            Ok(value) => value,
+            Err(panic) => {
+                crate::note_failure(
+                    &format!("a plugin {which} reader thread"),
+                    crate::describe_panic(panic),
+                );
+                (Vec::new(), false)
+            }
+        }
+    }
+
     // The child has exited or been killed, so the stdin pipe's read end is gone:
     // the writer thread's `write_all` has returned (completed or broken-pipe) and
     // this join does not block. Doing it here keeps the thread from leaking.
     if let Some(h) = stdin_writer {
-        let _ = h.join();
+        if let Err(panic) = h.join() {
+            crate::note_failure("a plugin reader thread", crate::describe_panic(panic));
+        }
     }
 
-    let (stdout, out_truncated) = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
-    let (stderr, _) = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    // A reader thread that panicked leaves the output empty, which is
+    // indistinguishable from "the plugin printed nothing" — say which it was.
+    let (stdout, out_truncated) = join_output(out_reader, "stdout");
+    let (stderr, _) = join_output(err_reader, "stderr");
 
     let Some(status) = status else {
         return Err(format!(

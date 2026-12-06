@@ -231,6 +231,24 @@ mod tests {
     use camio_core::{Body, HeaderList, HttpExchange, HttpResponse, HttpVersion, Source};
     use std::cell::RefCell;
 
+    /// A refused seed is counted as skipped, so `skipped > 0` whenever an
+    /// intended fetch was refused. Without it, "0 fetched / 0 skipped / seed
+    /// discovered" reads as an empty site when the truth is "nothing could be
+    /// reached" — the not-tested/not-vulnerable conflation on the crawl path.
+    #[test]
+    fn a_refused_seed_is_not_an_empty_site() {
+        let opts = CrawlOptions::default();
+        let never = |_r: HttpRequest| -> Option<HttpExchange> { None };
+        let send: &Sender = &never;
+        let result = crawl("https://target.test/", send, &opts);
+        assert!(result.fetched.is_empty(), "nothing was fetched");
+        assert_eq!(
+            result.skipped, 1,
+            "the refused seed is counted, so a caller can tell \"refused\" from \"no site\""
+        );
+        assert_eq!(result.discovered, vec!["https://target.test/".to_string()]);
+    }
+
     #[test]
     fn extracts_and_resolves_links() {
         let html = r##"

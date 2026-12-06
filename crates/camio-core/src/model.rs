@@ -161,6 +161,20 @@ impl HeaderList {
 
     /// Replace every existing header matching `name` (case-insensitively) with
     /// a single entry `(name, value)`, or append if none was present.
+    /// Drop every header with this name, returning how many were removed.
+    ///
+    /// Exists so a probe that changes a request's *framing* — clearing the body
+    /// for a TRACE/OPTIONS/HEAD probe — can drop the `Content-Length` /
+    /// `Transfer-Encoding` the base request carried. `prepare_request` only fills
+    /// a `Content-Length` when one is absent, so a stale one otherwise survives
+    /// onto a body-less probe: the request declares N bytes and sends none,
+    /// which a stateful target answers with a desync or a 400.
+    pub fn remove_all(&mut self, name: &str) -> usize {
+        let before = self.0.len();
+        self.0.retain(|h| !h.name.eq_ignore_ascii_case(name));
+        before - self.0.len()
+    }
+
     pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into();
         let value = value.into();
@@ -544,7 +558,11 @@ impl Severity {
 }
 
 /// Finding confidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Ordered strongest-last so `<`/`>` compare by strength and a merge can promote
+/// the weaker of two findings for the same host and title (see
+/// `camio_scan::upsert`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
     Tentative,

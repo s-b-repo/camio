@@ -83,15 +83,17 @@ impl DurableCollector {
             received_at_ms: trimmed.received_at_ms,
             body_summary: trimmed.body_summary,
         };
+        // `{e:#}` is anyhow's chain-preserving formatter: the outer message
+        // plus every `context`/`source` layer, which `to_string()` drops.
         store
             .record_oast_interaction(&row)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
         store
             .prune_oast_interactions(
                 self.retention.max_interactions,
                 self.retention.max_age.as_millis() as i64,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
         Ok(())
     }
 

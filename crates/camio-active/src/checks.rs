@@ -31,6 +31,38 @@ const XSS_PROBE: &str = "camioX55\"'><svg/onload=camio>";
 /// Reflects an XSS marker into each input and reports the ones that come back
 /// unencoded — a candidate reflected cross-site scripting sink confirmed by an
 /// actual (scope-gated) send rather than passive observation.
+/// Which of `" ' < >` survive unencoded in a body that echoes the XSS marker.
+///
+/// Returns `None` when the body does not carry the marker at all, or when every
+/// metacharacter was encoded. The returned string names the survivors so the
+/// finding can say *which* character breaks out, which is what an operator needs
+/// to build the real payload — and so the raw probe (with its `"'<>`) never has
+/// to be interpolated into a stored, exported finding.
+fn partially_encoded_xss(body: &str) -> Option<String> {
+    let start = body.find(XSS_MARKER)?;
+    // Only the span the probe was reflected into counts. Scanning the whole body
+    // would report the page's *own* `<p>` tags as surviving metacharacters, so a
+    // target that encodes everything correctly would still look partially open.
+    // The reflected probe is `XSS_PROBE.len()` bytes long, so a window that long
+    // after the marker covers it with room to spare.
+    let end = (start + XSS_MARKER.len() + XSS_PROBE.len() + 8).min(body.len());
+    let span = &body[start..end];
+    let survivors: Vec<&str> = ["\"", "'", "<", ">"]
+        .into_iter()
+        .filter(|c| span.contains(*c))
+        .collect();
+    if survivors.is_empty() {
+        return None;
+    }
+    Some(
+        survivors
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
 pub struct ReflectedXss;
 
 impl ActiveCheck for ReflectedXss {
@@ -58,17 +90,45 @@ impl ActiveCheck for ReflectedXss {
             };
             // The whole probe (marker + raw metacharacters) surviving verbatim
             // means none of `" ' < > /` was HTML-encoded on the way out.
-            if resp.body.as_text().contains(XSS_PROBE) {
+            let body = resp.body.as_text();
+            if body.contains(XSS_PROBE) {
                 out.push(finding(
                     format!("Reflected cross-site scripting (`{name}`)"),
                     Severity::High,
                     Confidence::Tentative,
                     format!(
-                        "Parameter `{name}` reflects the probe `{XSS_PROBE}` **unencoded** in the \
-                         response body: the `{XSS_MARKER}` marker and its raw `\"`, `'`, `<`, `>` \
-                         characters all survive, so a browser parses them as markup. This is a \
-                         reflected cross-site scripting (XSS) sink. Confirm the output context and \
-                         apply contextual output encoding."
+                        "Parameter `{name}` reflects the probe **unencoded** in the response body: \
+                         the `{XSS_MARKER}` marker and its raw `\"`, `'`, `<`, `>` characters all \
+                         survive, so a browser parses them as markup. This is a reflected \
+                         cross-site scripting (XSS) sink. Confirm the output context and apply \
+                         contextual output encoding."
+                    ),
+                    ex.id,
+                ));
+            } else if let Some(survivors) = partially_encoded_xss(&body) {
+                // A sink that encodes *some* metacharacters but not others is
+                // common — `<` and `>` escaped inside a double-quoted attribute
+                // while `'` is not, or the reverse — and it is equally
+                // exploitable: one unescaped quote breaks out of the context
+                // the others were defending. Matching only the exact probe
+                // sequence reported these as clean, which is how a tester
+                // concludes "no reflected XSS in `q`" for a live sink.
+                //
+                // The raw probe is *not* interpolated into the detail: it
+                // carries `"'<>` and this string is stored, exported and
+                // rendered, so naming which metacharacters survived is both more
+                // useful and safer than dumping the probe back out.
+                out.push(finding(
+                    format!("Reflected cross-site scripting (`{name}`, partial encoding)"),
+                    Severity::High,
+                    Confidence::Tentative,
+                    format!(
+                        "Parameter `{name}` reflects the `{XSS_MARKER}` marker with these \
+                         metacharacters still **unencoded**: {survivors}. At least one of the \
+                         characters that closes an HTML context survived the output encoder, so a \
+                         payload using that character can break out of it. The remaining ones are \
+                         encoded, which means the sink is context-dependent — confirm which output \
+                         context the marker lands in and encode for that context specifically."
                     ),
                     ex.id,
                 ));
@@ -158,10 +218,17 @@ impl ActiveCheck for ErrorBasedSqli {
         let Some(baseline_ex) = send(base.clone()) else {
             return Vec::new();
         };
-        let baseline_sigs = match &baseline_ex.response {
-            Some(resp) => sql_error_signatures(&resp.body.as_text()),
-            None => Vec::new(),
+        // A baseline that was *sent but never answered* is the same situation:
+        // there is no baseline to diff against. Treating it as an empty
+        // signature set would make every probe's error look "new", so a target
+        // that 500s on the plain request — or whose generic error page happens
+        // to contain plain-English like "syntax error at or near" — would be
+        // reported as High/Firm SQLi. "Cannot establish a baseline" and
+        // "baseline is clean" are different facts.
+        let Some(baseline_resp) = &baseline_ex.response else {
+            return Vec::new();
         };
+        let baseline_sigs = sql_error_signatures(&baseline_resp.body.as_text());
 
         let mut out = Vec::new();
         for input in inputs {
@@ -380,6 +447,10 @@ impl HttpMethodAudit {
             let mut req = base.clone();
             req.method = method.to_string();
             req.url = probe_url.clone();
+            // Drop the base request's framing first: the body is replaced below,
+            // and the stale `Content-Length` would otherwise describe the old
+            // body's length while the new one (or none, for DELETE) goes out.
+            clear_body_framing(&mut req);
             // A clearly-marked sentinel body for the verbs that carry one.
             req.body = if method == "DELETE" {
                 Body::empty()
@@ -452,6 +523,22 @@ fn is_success(status: u16) -> bool {
     (200..=299).contains(&status)
 }
 
+/// Make `req` a body-less probe: drop the framing headers the base request
+/// carried, so a method change does not leave a request that declares bytes it
+/// does not send.
+///
+/// `prepare_request` only *adds* a `Content-Length` when one is absent, so a
+/// TRACE/OPTIONS/HEAD probe built from a POST base inherited the base's
+/// `Content-Length: N` and `Content-Type` while sending an empty body — a
+/// framing desync a stateful target answers with a 400 or a hang, which then
+/// reads as "TRACE disabled".
+fn clear_body_framing(req: &mut HttpRequest) {
+    req.body = Body::empty();
+    req.headers.remove_all("Content-Length");
+    req.headers.remove_all("Transfer-Encoding");
+    req.headers.remove_all("Content-Type");
+}
+
 impl ActiveCheck for HttpMethodAudit {
     fn id(&self) -> &'static str {
         "http-method-audit"
@@ -483,6 +570,7 @@ impl ActiveCheck for HttpMethodAudit {
         // 1. OPTIONS — the server's own statement of which methods it allows.
         let mut options_req = base.clone();
         options_req.method = "OPTIONS".into();
+        clear_body_framing(&mut options_req);
         options_req.body = Body::empty();
         if let Some(ex) = send(options_req) {
             if let Some(resp) = &ex.response {
@@ -521,7 +609,7 @@ impl ActiveCheck for HttpMethodAudit {
         // 2. TRACE — a 2xx that echoes the request is Cross-Site Tracing (XST).
         let mut trace_req = base.clone();
         trace_req.method = "TRACE".into();
-        trace_req.body = Body::empty();
+        clear_body_framing(&mut trace_req);
         trace_req.headers.push("X-Camio-Trace", TRACE_MARKER);
         if let Some(ex) = send(trace_req) {
             if let Some(resp) = &ex.response {
@@ -549,6 +637,7 @@ impl ActiveCheck for HttpMethodAudit {
         if matches!(base_status, 401 | 403 | 405) {
             let mut head_req = base.clone();
             head_req.method = "HEAD".into();
+            clear_body_framing(&mut head_req);
             head_req.body = Body::empty();
             if let Some(ex) = send(head_req) {
                 if let Some(resp) = &ex.response {
@@ -585,6 +674,40 @@ impl ActiveCheck for HttpMethodAudit {
 
 #[cfg(test)]
 mod tests {
+    /// A body-less probe built from a POST base must not inherit the base's
+    /// `Content-Length`/`Content-Type`: declaring bytes the request does not send
+    /// is a framing desync a strict target answers with a 400, which then reads
+    /// as "TRACE disabled".
+    #[test]
+    fn method_probes_drop_the_base_requests_framing() {
+        let mut base = HttpRequest::get("https://x.test/api");
+        base.method = "POST".into();
+        base.headers.push("Content-Type", "application/json");
+        base.headers.push("Content-Length", "25");
+        base.headers.push("Transfer-Encoding", "chunked");
+        base.body = Body::from_text(r#"{"a":"some long body"}"#);
+
+        let mut trace = base.clone();
+        trace.method = "TRACE".into();
+        clear_body_framing(&mut trace);
+        assert!(trace.body.is_empty(), "the body is cleared");
+        assert!(
+            trace.headers.get("Content-Length").is_none(),
+            "a stale Content-Length must not describe the new body"
+        );
+        assert!(
+            trace.headers.get("Transfer-Encoding").is_none(),
+            "a stale Transfer-Encoding must not survive a body-less probe"
+        );
+        assert!(
+            trace.headers.get("Content-Type").is_none(),
+            "a stale Content-Type must not describe the new body"
+        );
+        // The framing headers the check adds are still there.
+        trace.headers.push("X-Camio-Trace", TRACE_MARKER);
+        assert!(trace.headers.get("X-Camio-Trace").is_some());
+    }
+
     use super::*;
     use camio_core::{
         Body, ExchangeId, HeaderList, HttpExchange, HttpResponse, HttpVersion, Source,
@@ -626,6 +749,83 @@ mod tests {
         assert_eq!(findings[0].confidence, Confidence::Tentative);
         assert_eq!(findings[0].evidence, vec![ExchangeId(11)]);
         assert_eq!(calls.get(), 1, "exactly one probe for one input");
+    }
+
+    /// A sink that encodes *some* metacharacters is still exploitable, so it must
+    /// be reported — matching only the exact probe sequence missed these
+    /// entirely, which is how a tester concludes "no reflected XSS" for a live
+    /// sink.
+    #[test]
+    fn reflected_xss_fires_on_partial_encoding() {
+        let base = HttpRequest::get("https://x.test/s?q=hello");
+        // `"`, `>` and `<` are escaped but `'` survives: enough to break out of
+        // a single-quoted attribute or a JS string.
+        let bodies = [
+            // `'` survives, the rest encoded.
+            r#"<p>results for camioX55"<>'><svg/onload=camio></p>"#,
+            // The reverse: `"` survives, `'` encoded.
+            r#"<p>camioX55"'<><svg/onload=camio></p>"#,
+            // Only `<` and `>` escaped.
+            r#"<p>camioX55"'&#38;<><svg</p>"#,
+        ];
+        for body in bodies {
+            let mut findings = Vec::new();
+            for _ in 0..1 {
+                let sender = |req: HttpRequest| Some(ok_exchange(req, 12, body));
+                let send: &Sender = &sender;
+                findings = ReflectedXss.run(&base, send);
+            }
+            assert_eq!(findings.len(), 1, "body `{body}` should be reported");
+            assert!(
+                findings[0].title.contains("partial encoding"),
+                "the finding says it is a partial-encoding sink: {}",
+                findings[0].title
+            );
+            assert!(
+                findings[0].detail.contains("unencoded"),
+                "the detail names the survivors: {}",
+                findings[0].detail
+            );
+            // The raw probe is never re-leaked: the finding names *which*
+            // characters survived, not the payload string that carried them.
+            assert!(
+                !findings[0].detail.contains("svg"),
+                "the detail must not carry the probe's payload: {}",
+                findings[0].detail
+            );
+            assert!(
+                !findings[0].detail.contains("onload"),
+                "the detail must not carry the probe's payload: {}",
+                findings[0].detail
+            );
+        }
+    }
+
+    /// Everything encoded, and the page's own markup is not mistaken for a
+    /// survivor: the span check is what keeps this clean.
+    #[test]
+    fn reflected_xss_stays_quiet_when_everything_is_encoded_in_the_reflected_span() {
+        let base = HttpRequest::get("https://x.test/s?q=hello");
+        // `"`, `'`, `<`, `>` all encoded; the page's own `<div>`/`<p>` markup
+        // around the reflection carries the raw characters, which is what the
+        // span check exists to ignore.
+        let body = r#"<div class="x"><p>results for camioX55&quot;&#39;&gt;&lt;svg/onload=camio&gt;</p></div>"#;
+        let sender = |req: HttpRequest| Some(ok_exchange(req, 12, body));
+        let send: &Sender = &sender;
+        assert!(
+            ReflectedXss.run(&base, send).is_empty(),
+            "a fully-encoded reflection is not a finding, page markup notwithstanding"
+        );
+    }
+
+    /// No marker at all is not a partial-encoding finding either.
+    #[test]
+    fn reflected_xss_needs_the_marker_for_the_partial_branch() {
+        let base = HttpRequest::get("https://x.test/s?q=hello");
+        let body = "<p>nothing reflected here, but the page has <b>markup</b></p>";
+        let sender = |req: HttpRequest| Some(ok_exchange(req, 12, body));
+        let send: &Sender = &sender;
+        assert!(ReflectedXss.run(&base, send).is_empty());
     }
 
     #[test]

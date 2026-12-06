@@ -208,24 +208,49 @@ impl Store {
     }
 
     pub fn artifacts(&self, before: Option<i64>) -> Result<Vec<ArtifactSummary>> {
+        Ok(self.artifacts_page(before)?.0)
+    }
+
+    /// One page of artifact summaries plus the cursor for the next one.
+    ///
+    /// Fetches `PAGE_SIZE + 1` rows and keeps the first `PAGE_SIZE`, exactly as
+    /// [`crate::inventory::endpoint_evidence`] does. The older `len() == 50`
+    /// has-next test could not tell "exactly one full page" from "a full page
+    /// with more after it", so it emitted an "Older" button that re-fetched the
+    /// same page forever.
+    pub fn artifacts_page(
+        &self,
+        before: Option<i64>,
+    ) -> Result<(Vec<ArtifactSummary>, Option<i64>)> {
+        const PAGE_SIZE: i64 = 50;
         let mut stmt = self.conn.prepare(
             "SELECT id, format, version, sha256, imported_at_ms, records, skipped
-             FROM evidence_artifacts WHERE id < ?1 ORDER BY id DESC LIMIT 50",
+             FROM evidence_artifacts WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map([before.unwrap_or(i64::MAX)], |row| {
-            Ok(ArtifactSummary {
-                id: row.get(0)?,
-                format: row.get(1)?,
-                version: row.get(2)?,
-                sha256: row.get(3)?,
-                imported_at_ms: row.get(4)?,
-                // A negative count here is a corrupt row, and `as usize` would
-                // silently wrap it into a huge allocation bound.
-                records: non_negative(row.get::<_, i64>(5)?, 5)?,
-                skipped: non_negative(row.get::<_, i64>(6)?, 6)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = stmt.query_map(
+            rusqlite::params![before.unwrap_or(i64::MAX), PAGE_SIZE + 1],
+            |row| {
+                Ok(ArtifactSummary {
+                    id: row.get(0)?,
+                    format: row.get(1)?,
+                    version: row.get(2)?,
+                    sha256: row.get(3)?,
+                    imported_at_ms: row.get(4)?,
+                    // A negative count here is a corrupt row, and `as usize` would
+                    // silently wrap it into a huge allocation bound.
+                    records: non_negative(row.get::<_, i64>(5)?, 5)?,
+                    skipped: non_negative(row.get::<_, i64>(6)?, 6)?,
+                })
+            },
+        )?;
+        let mut records = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let next_before = if records.len() as i64 > PAGE_SIZE {
+            records.truncate(PAGE_SIZE as usize);
+            records.last().map(|r| r.id)
+        } else {
+            None
+        };
+        Ok((records, next_before))
     }
 
     pub fn artifact_text(&self, id: i64) -> Result<Option<String>> {
@@ -395,4 +420,62 @@ fn display_text(text: &str) -> String {
         .filter(|ch| !ch.is_control())
         .take(240)
         .collect()
+}
+
+#[cfg(test)]
+mod artifacts_page_tests {
+    use super::*;
+    use crate::Store;
+
+    /// A page that is exactly full with nothing after it must not advertise a
+    /// next page. The old has-next test was `records.len() == 50`, which cannot
+    /// distinguish that case from "50 rows and a 51st waiting", so it emitted an
+    /// "Older artifacts" button that re-fetched the same rows forever.
+    #[test]
+    fn an_exactly_full_page_reports_no_next_page() {
+        let mut store = Store::open_in_memory().unwrap();
+        for i in 0..50 {
+            store
+                .import_artifact(ArtifactFormat::Raw, &format!("body {i}"), None, true)
+                .expect("a distinct body is stored");
+        }
+        let (page, next) = store.artifacts_page(None).unwrap();
+        assert_eq!(page.len(), 50, "exactly one full page is returned whole");
+        assert_eq!(
+            next, None,
+            "and a full page with nothing after it has no next page"
+        );
+    }
+
+    /// A 51st row must produce a cursor that *advances* past the page.
+    #[test]
+    fn more_than_one_page_yields_a_cursor_that_advances() {
+        let mut store = Store::open_in_memory().unwrap();
+        let distinct: Vec<String> = (0..55).map(|i| format!("body {i}")).collect();
+        for body in &distinct {
+            store
+                .import_artifact(ArtifactFormat::Raw, body, None, true)
+                .ok();
+        }
+        let (first, cursor) = store.artifacts_page(None).unwrap();
+        assert_eq!(first.len(), 50, "the first page is a full page");
+        let cursor = cursor.expect("55 rows means a second page");
+        assert_eq!(
+            cursor, first[49].id,
+            "the cursor is the last row of the page just shown"
+        );
+        // The next page must not repeat those rows.
+        let (second, _) = store.artifacts_page(Some(cursor)).unwrap();
+        assert_eq!(second.len(), 5, "the remaining rows");
+        assert!(
+            second.iter().all(|row| row.id < cursor),
+            "every second-page row is older than the cursor"
+        );
+        for row in &second {
+            assert!(
+                !first.iter().any(|f| f.id == row.id),
+                "no row is served twice"
+            );
+        }
+    }
 }

@@ -40,6 +40,11 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// body bound so a hostile client cannot exhaust memory through either door.
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Byte budget for a `camioql_query` result that carries real bodies. A row-only
+/// limit lets one call allocate `Σ(body lengths)`; this makes the cost of an
+/// evidence query explicit and reports what it left out.
+const MCP_EVIDENCE_BYTES: usize = 32 * 1024 * 1024;
+
 pub struct McpServer {
     profile: FingerprintProfile,
     scope: Scope,
@@ -307,6 +312,8 @@ impl McpServer {
             "favicon_hash" => self.tool_favicon_hash(&args),
             "tech_detect" => self.tool_tech_detect(&args),
             "attack_surface" => self.tool_attack_surface(&args),
+            "attack_chains" => self.tool_attack_chains(&args),
+            "chain_run" => self.tool_chain_run(&args),
             other => Err(format!("unknown tool: {other}")),
         };
         match result {
@@ -316,21 +323,26 @@ impl McpServer {
     }
 
     fn tool_camioql_query(&self, args: &Value) -> Result<Value, String> {
-        let query = match args.get("query") {
-            None => String::new(),
-            Some(_) => string_arg(args, "query")?,
-        };
+        // `query` is declared required in the manifest, and a missing one used
+        // to compile the empty query — which matches *everything* — handing a
+        // caller that skipped the field an unfiltered dump of history. The
+        // advertised contract and the actual behavior must agree.
+        let query = string_arg(args, "query")?;
         let limit = bounded_limit(args.get("limit").and_then(|l| l.as_u64()), 50);
         let compiled =
             camio_core::Query::compile(&query).map_err(|e| format!("invalid CamioQL: {e}"))?;
         let store = self.store.as_ref().ok_or("no history store configured")?;
-        let results = store
-            .query(&compiled, limit)
+        // Real bodies: this output is read as evidence, and the placeholder path
+        // substitutes zero bytes sized to the original length. Byte-bounded, so
+        // a large limit over large bodies cannot exhaust memory.
+        let (results, skipped) = store
+            .query_evidence(&compiled, limit, MCP_EVIDENCE_BYTES)
             .map_err(|e| format!("query failed: {e}"))?;
         Ok(json!({
             "query": query,
             "count": results.len(),
             "exchanges": results.iter().map(exchange_summary).collect::<Vec<_>>(),
+            "skipped_over_byte_budget": skipped,
         }))
     }
 
@@ -522,6 +534,230 @@ impl McpServer {
     /// analysis: it does NOT send. Execution stays with the scope/policy-gated
     /// tools (active_scan / fuzz_plan / send_request), so this cannot widen
     /// what is reachable — it only prioritises what is already authorized.
+    /// Compose the stored findings into attack narratives. Pure: it reads the
+    /// store and never sends, so it needs no gate beyond the read that every
+    /// resource here already performs.
+    fn tool_attack_chains(&mut self, args: &Value) -> Result<Value, String> {
+        let min = args
+            .get("min_severity")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let floor = match min {
+            None | Some("") => camio_core::Severity::Info,
+            Some("info") => camio_core::Severity::Info,
+            Some("low") => camio_core::Severity::Low,
+            Some("medium") => camio_core::Severity::Medium,
+            Some("high") => camio_core::Severity::High,
+            Some("critical") => camio_core::Severity::Critical,
+            Some(other) => {
+                return Err(format!(
+                    "unknown severity `{other}` (info|low|medium|high|critical)"
+                ))
+            }
+        };
+        let findings = self.stored_findings()?;
+        let kept: Vec<camio_core::Finding> = findings
+            .into_iter()
+            .filter(|f| f.severity >= floor)
+            .collect();
+        let chains = camio_automate::suggest_attack_chains(&kept);
+        Ok(json!({
+            "finding_count": kept.len(),
+            "chains": chains,
+        }))
+    }
+
+    /// Compile the stored findings into executable chains and run them.
+    ///
+    /// The same two-stage gate as `tool_active_scan`: the policy decides the
+    /// action class up front, and the sender re-decides scope on *every step* —
+    /// which matters more here than anywhere else, because a step's URL can be
+    /// built from the previous step's response, so "in scope when the agent
+    /// called the tool" says nothing about scope one step later.
+    fn tool_chain_run(&mut self, args: &Value) -> Result<Value, String> {
+        use camio_automate::chain_blueprints::{blueprints_from, BlueprintContext, InjectionSite};
+
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or("url is required")?
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            return Err("url is required".to_string());
+        }
+        let confirm = bool_arg(args, "confirm")?;
+        let base = HttpRequest::get(&url);
+        let decision = self
+            .scope
+            .decide(&HttpExchange::new(base.clone(), Source::Mcp));
+        // Refuse a blocked destination before composing anything about it.
+        if decision == camio_core::ScopeDecision::Blocked {
+            return Err(format!(
+                "refused: {url} is blocked by the SSRF/safety guard"
+            ));
+        }
+
+        let findings = self.stored_findings()?;
+        let mut ctx = BlueprintContext::new(base);
+        if bool_arg(args, "body_site").unwrap_or(false) {
+            ctx = BlueprintContext {
+                site: InjectionSite::Body,
+                ..ctx
+            };
+        }
+        if let Some(oast) = args
+            .get("oast")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            ctx = BlueprintContext {
+                oast_base: Some(oast.to_string()),
+                ..ctx
+            };
+        }
+        let blueprints = blueprints_from(&findings, &ctx);
+        if blueprints.is_empty() {
+            return Ok(json!({
+                "status": "no_chains",
+                "finding_count": findings.len(),
+                "note": "no executable chains compose from the stored findings",
+            }));
+        }
+
+        // The plan is cheap and always reported: it is what the operator (or the
+        // agent's approval flow) approves before anything is sent.
+        let plans: Vec<Value> = blueprints
+            .iter()
+            .map(|bp| {
+                json!({
+                    "name": bp.name,
+                    "rules": bp.rules,
+                    "severity": bp.severity,
+                    "rationale": bp.rationale,
+                    "summary": bp.plan.summary(),
+                    "projected_requests": bp.plan.projected_requests,
+                    "steps": bp.labels(),
+                    "skipped": bp.plan.skipped,
+                    "conditional": bp.plan.conditional,
+                })
+            })
+            .collect();
+
+        if !confirm {
+            return Ok(json!({
+                "status": "confirmation_required",
+                "scope": decision.as_str(),
+                "chains": plans,
+                "note": "re-call chain_run with confirm:true to execute; every step is scope re-checked",
+            }));
+        }
+        match self
+            .policy
+            .gate_action_with(ActionClass::Active, &self.scope, decision, true)
+        {
+            PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
+            PolicyOutcome::NeedsConfirmation(reason) => return Err(format!("refused: {reason}")),
+            PolicyOutcome::Allow => {}
+        }
+
+        let runs = {
+            let engine = self.engine.as_ref();
+            let scope = &self.scope;
+            let send_errors: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+            let send = |req: &HttpRequest| -> Option<HttpExchange> {
+                if !scope
+                    .decide(&HttpExchange::new(req.clone(), Source::Mcp))
+                    .is_sendable()
+                {
+                    send_errors
+                        .borrow_mut()
+                        .push("step refused by scope/policy".to_string());
+                    return None;
+                }
+                match engine.send(req.clone(), Source::Mcp) {
+                    Ok(ex) => Some(ex),
+                    Err(e) => {
+                        send_errors.borrow_mut().push(e.to_string());
+                        None
+                    }
+                }
+            };
+            let mut out: Vec<Value> = Vec::new();
+            for bp in &blueprints {
+                let run = camio_automate::chain_run::run_chain(
+                    &bp.chain,
+                    &std::collections::HashMap::new(),
+                    &send,
+                    None,
+                );
+                let mut record = camio_automate::chain_run::run_to_json(&run);
+                if let Some(obj) = record.as_object_mut() {
+                    obj.insert("name".to_string(), bp.name.clone().into());
+                    obj.insert("rules".to_string(), bp.rules.clone().into());
+                    obj.insert("severity".to_string(), bp.severity.clone().into());
+                }
+                out.push(record);
+            }
+            (out, send_errors.into_inner())
+        };
+        let (runs, send_errors) = runs;
+
+        // Passive review of what the chains produced, then persist — a chain is a
+        // traffic generator, and its exchanges are exactly the flows to look at.
+        let mut saved = 0u64;
+        if self.store.is_some() {
+            saved = self.persist_chain_findings()?;
+        }
+        Ok(json!({
+            "status": "ran",
+            "scope": decision.as_str(),
+            "chains": runs,
+            "saved": saved,
+            "send_errors": send_errors,
+            "note": if send_errors.is_empty() {
+                "every step was sent and scope re-checked".to_string()
+            } else {
+                format!("{} step(s) could not be sent", send_errors.len())
+            },
+        }))
+    }
+
+    /// Store the passive findings a chain run's own exchanges produced, so a
+    /// chain that only *sends* still leaves evidence behind.
+    ///
+    /// The exchanges are stored by the sender as they go out (the same insert
+    /// every other send path does); this pass re-reads the most recent ones and
+    /// applies the passive checks, which is how the CLI and the native app
+    /// report a chain's side findings. A chain is a traffic generator, and the
+    /// flows it creates are exactly the ones worth a passive look (plan §8).
+    fn persist_chain_findings(&mut self) -> Result<u64, String> {
+        let Some(store) = self.store.as_mut() else {
+            return Ok(0);
+        };
+        let recent = store.recent(200).map_err(|e| camio_core::error_text(&*e))?;
+        let mut saved = 0u64;
+        for ex in &recent {
+            for f in camio_scan::scan_exchange(ex) {
+                if store.insert_finding(&f).is_ok() {
+                    saved += 1;
+                }
+            }
+        }
+        Ok(saved)
+    }
+
+    /// The findings this server can read, or an empty list when it has no store.
+    fn stored_findings(&mut self) -> Result<Vec<camio_core::Finding>, String> {
+        let Some(store) = self.store.as_mut() else {
+            return Ok(Vec::new());
+        };
+        store
+            .list_findings()
+            .map_err(|e| camio_core::error_text(&*e))
+    }
+
     fn tool_attack_surface(&self, args: &Value) -> Result<Value, String> {
         let ex = self.exchange_from_args(args)?;
         let s = camio_scan::analyze_attack_surface(&ex);
@@ -566,7 +802,9 @@ impl McpServer {
 
     fn tool_findings_list(&self) -> Result<Value, String> {
         let store = self.store.as_ref().ok_or("no store configured")?;
-        let findings = store.list_findings().map_err(|e| e.to_string())?;
+        let findings = store
+            .list_findings()
+            .map_err(|e| camio_core::error_text(&*e))?;
         Ok(serde_json::to_value(findings).unwrap_or(json!([])))
     }
 
@@ -585,14 +823,16 @@ impl McpServer {
         let store = self.store.as_mut().ok_or("no store configured")?;
         store
             .set_finding_status(FindingId(id), status, note)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| camio_core::error_text(&*e))?;
         Ok(json!({ "finding_id": id, "status": status.as_str() }))
     }
 
     /// List saved CamioQL searches (plan §F07).
     fn tool_saved_searches(&self) -> Result<Value, String> {
         let store = self.store.as_ref().ok_or("no store configured")?;
-        let items = store.list_saved_searches().map_err(|e| e.to_string())?;
+        let items = store
+            .list_saved_searches()
+            .map_err(|e| camio_core::error_text(&*e))?;
         Ok(json!(items
             .iter()
             .map(|(name, query)| json!({ "name": name, "query": query }))
@@ -609,19 +849,24 @@ impl McpServer {
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(50)
             .clamp(1, 200);
-        let rows = store.tasks(limit).map_err(|e| e.to_string())?;
+        let rows = store
+            .tasks(limit)
+            .map_err(|e| camio_core::error_text(&*e))?;
         Ok(json!({ "tasks": rows }))
     }
 
     /// Lazily start a loopback OAST collector so `oast_*` tools share one.
     fn ensure_oast(&mut self) -> Result<&OastState, String> {
         if self.oast.is_none() {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-            let addr = listener.local_addr().map_err(|e| e.to_string())?;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| camio_core::error_text(&e))?;
+            let addr = listener
+                .local_addr()
+                .map_err(|e| camio_core::error_text(&e))?;
             let collector = camio_oast::Collector::new(addr.to_string());
             let handle = camio_oast::OastServer::new(collector.clone())
                 .spawn(listener)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| camio_core::error_text(&e))?;
             self.oast = Some(OastState {
                 collector,
                 base: addr.to_string(),
@@ -692,7 +937,7 @@ impl McpServer {
             ..Default::default()
         };
         let subs = camio_integrations::run_subfinder(std::slice::from_ref(&domain), &opts)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| camio_core::error_text(&e))?;
         let hosts = camio_integrations::unique_hosts(&subs);
         Ok(json!({ "domain": domain, "count": hosts.len(), "hosts": hosts }))
     }
@@ -771,7 +1016,12 @@ impl McpServer {
                 // silently dropping the exchange would report a successful send
                 // of traffic that is no longer recoverable.
                 let stored_id = match self.store.as_mut() {
-                    Some(store) => Some(store.insert(&ex).map_err(|e| e.to_string())?.0),
+                    Some(store) => Some(
+                        store
+                            .insert(&ex)
+                            .map_err(|e| camio_core::error_text(&*e))?
+                            .0,
+                    ),
                     None => None,
                 };
                 let mut summary = exchange_summary(&ex);
@@ -796,8 +1046,8 @@ impl McpServer {
         if steps.is_empty() {
             return Err("no transforms given in `steps`".into());
         }
-        let out =
-            camio_convert::apply_pipeline(input.as_bytes(), &steps).map_err(|e| e.to_string())?;
+        let out = camio_convert::apply_pipeline(input.as_bytes(), &steps)
+            .map_err(|e| camio_core::error_text(&e))?;
         // Present binary output as hex via the same crate (no extra dependency).
         let hex = Transform::HexEncode
             .apply(&out)
@@ -826,12 +1076,12 @@ impl McpServer {
         let store = self.store.as_mut().ok_or("no history store configured")?;
         let exchanges = store
             .query_with_bodies(&compiled, limit)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| camio_core::error_text(&*e))?;
         let report = camio_scan::scan_all(&exchanges);
         let saved = if save {
             store
                 .insert_findings(&report.findings)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| camio_core::error_text(&*e))?
         } else {
             0
         };
@@ -1008,8 +1258,12 @@ impl McpServer {
                 ))
             }
         };
-        let report = store.finding_report(state).map_err(|e| e.to_string())?;
-        let rendered = report.render(format).map_err(|e| e.to_string())?;
+        let report = store
+            .finding_report(state)
+            .map_err(|e| camio_core::error_text(&*e))?;
+        let rendered = report
+            .render(format)
+            .map_err(|e| camio_core::error_text(&*e))?;
         Ok(json!({
             "format": format.label(),
             "count": report.findings.len(),
@@ -1075,7 +1329,7 @@ impl McpServer {
             .filter_map(|t| t.as_str().map(|s| s.to_string()))
             .collect();
         let report = camio_sequencer::analyze(&tokens);
-        serde_json::to_value(&report).map_err(|e| e.to_string())
+        serde_json::to_value(&report).map_err(|e| camio_core::error_text(&e))
     }
 
     /// Enumerate the injectable inputs of a request (plan §10 input discovery).
@@ -1098,7 +1352,9 @@ impl McpServer {
         let compiled =
             camio_core::Query::compile(&query).map_err(|e| format!("invalid CamioQL: {e}"))?;
         let store = self.store.as_ref().ok_or("no history store configured")?;
-        let exchanges = store.query(&compiled, limit).map_err(|e| e.to_string())?;
+        let exchanges = store
+            .query(&compiled, limit)
+            .map_err(|e| camio_core::error_text(&*e))?;
         let map = SiteMap::build(&exchanges);
         Ok(json!({
             "origin_count": map.origin_count(),
@@ -1126,7 +1382,7 @@ impl McpServer {
             sets,
             budget,
         };
-        let plan = camio_automate::plan(&campaign).map_err(|e| e.to_string())?;
+        let plan = camio_automate::plan(&campaign).map_err(|e| camio_core::error_text(&e))?;
         // The plan hash an operator must approve before an ACTIVE run (plan
         // §4.3): identical in meaning to the CLI's preview hash.
         let summary = PlanSummary::new(ActionClass::Active, vec![target]).with_policy(&self.policy);
@@ -1171,7 +1427,7 @@ impl McpServer {
         let result = if openapi {
             let text = String::from_utf8(data).map_err(|_| "OpenAPI spec must be UTF-8 JSON")?;
             let base = args.get("base").and_then(Value::as_str);
-            camio_import::import_openapi(&text, base).map_err(|e| e.to_string())?
+            camio_import::import_openapi(&text, base).map_err(|e| camio_core::error_text(&e))?
         } else if graphql {
             let text =
                 String::from_utf8(data).map_err(|_| "GraphQL introspection must be UTF-8 JSON")?;
@@ -1179,9 +1435,9 @@ impl McpServer {
                 .get("base")
                 .and_then(Value::as_str)
                 .ok_or("graphql import requires `base` (the GraphQL endpoint URL)")?;
-            camio_import::import_graphql(&text, endpoint).map_err(|e| e.to_string())?
+            camio_import::import_graphql(&text, endpoint).map_err(|e| camio_core::error_text(&e))?
         } else {
-            camio_import::import_bytes(&data).map_err(|e| e.to_string())?
+            camio_import::import_bytes(&data).map_err(|e| camio_core::error_text(&e))?
         };
         let mut stored = 0u64;
         if save {
@@ -1224,9 +1480,14 @@ impl McpServer {
         let base = request_from_args(args)?;
         let confirm = bool_arg(args, "confirm")?;
         // Approval binding (plan §4.3): an operator-approved plan hash must
-        // cover this scan, exactly like the CLI's `--approve`.
+        // cover this scan, exactly like the CLI's `--approve`. The tool name is
+        // part of the plan: every MCP tool used to derive its hash from the
+        // class + URL alone, so an approval shown while approving `active_scan`
+        // was accepted verbatim by `autopilot` — which additionally crawls the
+        // host. Binding the tool keeps each approval to the action it named.
         if let Some(approved) = args.get("approval").and_then(Value::as_str) {
             let summary = PlanSummary::new(ActionClass::Active, vec![base.url.trim().to_string()])
+                .with_tool("camio mcp active_scan")
                 .with_policy(&self.policy);
             let approval = Approval::bind(summary.clone(), now_ms()).granted_by("camio mcp");
             if approved.trim() != approval.plan_hash {
@@ -1329,8 +1590,16 @@ impl McpServer {
         };
 
         // Optional approval binding (parity with active_scan, plan §4.3).
+        // The tool name and the aggressive flag are folded into the plan: an
+        // approval granted for `active_scan` — or for non-aggressive autopilot —
+        // must not cover this run, because it does different work.
         if let Some(approved) = args.get("approval").and_then(Value::as_str) {
             let summary = PlanSummary::new(class, vec![base.url.trim().to_string()])
+                .with_tool(if aggressive {
+                    "camio mcp autopilot aggressive"
+                } else {
+                    "camio mcp autopilot"
+                })
                 .with_policy(&self.policy);
             let approval = Approval::bind(summary.clone(), now_ms()).granted_by("camio mcp");
             if approved.trim() != approval.plan_hash {
@@ -1589,13 +1858,15 @@ impl McpServer {
             "camio://fingerprint/status" => render_json(&self.fingerprint_status()),
             "camio://history/recent" => {
                 let store = self.store.as_ref().ok_or("no store configured")?;
-                let ex = store.recent(50).map_err(|e| e.to_string())?;
+                let ex = store.recent(50).map_err(|e| camio_core::error_text(&*e))?;
                 let summaries: Vec<_> = ex.iter().map(exchange_summary).collect();
                 render_json(&summaries)
             }
             "camio://findings" => {
                 let store = self.store.as_ref().ok_or("no store configured")?;
-                let f = store.list_findings().map_err(|e| e.to_string())?;
+                let f = store
+                    .list_findings()
+                    .map_err(|e| camio_core::error_text(&*e))?;
                 render_json(&f)
             }
             other => return Err(format!("unknown resource: {other}")),
@@ -2046,6 +2317,30 @@ fn tool_defs() -> Value {
                 }
             },
             {
+                "name": "attack_chains",
+                "description": "Compose the stored findings into multi-step attack narratives (which vulnerabilities combine into a higher-impact path). Pure — it reads findings and never sends.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "min_severity": { "type": "string", "description": "info|low|medium|high|critical (default: all)" }
+                    }
+                }
+            },
+            {
+                "name": "chain_run",
+                "description": "Compile the stored findings into EXECUTABLE attack chains and run them: step 2 is built from step 1's response (CSRF token, session cookie, redirect target), a step whose precondition is not met is skipped and reported, and every step is scope re-checked as it runs. Sends probes via the matched engine. Policy-gated: requires confirm:true; a dry call returns the plan with a projected request count. Chains cover reflected-XSS sink confirmation, SQLi→auth-bypass, open-redirect→callback, CSRF→mutate, traversal→disclosure and SSTI→escalation.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "the base request every chain is built from (absolute URL)" },
+                        "oast": { "type": "string", "description": "optional OAST callback base for the blind blueprints" },
+                        "body_site": { "type": "boolean", "description": "inject into the request body instead of the first query parameter" },
+                        "confirm": { "type": "boolean", "description": "must be true to send; a dry call returns the plan" }
+                    },
+                    "required": ["url"]
+                }
+            },
+            {
                 "name": "random_persona",
                 "description": "Generate a realistic, blend-in random browser persona (coherent OS/GPU/hardware/screen/locale drawn from real-world distributions), deterministic from seed. A Firefox persona consistent with the matched engine; apply via `camio send --persona-seed <seed>`. No traffic.",
                 "inputSchema": {
@@ -2250,6 +2545,65 @@ mod tests {
             .is_none());
     }
 
+    /// The two chain tools must be listed, and `chain_run` must refuse without
+    /// `confirm` while still returning the plan — the gate an agent's approval
+    /// flow depends on.
+    #[test]
+    fn chain_tools_are_listed_and_gated() {
+        let profile = FingerprintProfile::new("win-firefox-158-balanced", "158.0.1-beta.41");
+        let mut s = McpServer::new(profile)
+            .with_store(Store::open_in_memory().unwrap())
+            .with_engine(Box::new(DryRunEngine::new(
+                camio_request::FingerprintSpec::from_profile(&FingerprintProfile::new(
+                    "win-firefox-158-balanced",
+                    "158.0.1-beta.41",
+                )),
+            )));
+        let resp = call(&mut s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let names: Vec<&str> = resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        for expected in ["attack_chains", "chain_run"] {
+            assert!(names.contains(&expected), "{expected} not listed");
+        }
+
+        // No findings in a fresh store, so the composition reports nothing
+        // rather than inventing a chain.
+        let resp = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chain_run","arguments":{"url":"https://example.test/search?q=hi"}}}"#,
+        );
+        let payload = tool_payload(&resp);
+        assert_eq!(payload["status"], "no_chains", "{payload}");
+
+        // A blocked destination is refused outright, plan included.
+        let resp = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chain_run","arguments":{"url":"http://169.254.169.254/x"}}}"#,
+        );
+        assert!(
+            resp["result"]["isError"].as_bool().unwrap_or(false),
+            "a blocked host is refused: {resp}"
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("blocked"), "{text}");
+
+        // The narrative tool is pure and answers with the finding count.
+        let resp = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"attack_chains","arguments":{}}}"#,
+        );
+        let payload = tool_payload(&resp);
+        assert_eq!(payload["finding_count"], 0, "{payload}");
+        assert!(
+            payload["chains"].as_array().unwrap().is_empty(),
+            "{payload}"
+        );
+    }
+
     #[test]
     fn new_tools_are_listed() {
         let mut s = server();
@@ -2334,7 +2688,8 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
-        assert_eq!(p["suggested_scope_rule"], "host:shop.test");
+        // Must be CamioQL the scope editor can actually use.
+        assert_eq!(p["suggested_scope_rule"], "req.host.eq:\"shop.test\"");
         // Integrity note: it does not send / cannot widen scope.
         assert!(p["notes"]
             .as_array()
@@ -2617,11 +2972,16 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
                     .unwrap();
             }
         }
-        for tool in ["camioql_query", "history_recent"] {
+        for (tool, extra) in [
+            // `camioql_query` requires its filter (a missing one must error, not
+            // silently match the whole history), so pass a real one here.
+            ("camioql_query", r#","query":"req.host.cont:\"seed\"""#),
+            ("history_recent", ""),
+        ] {
             let resp = call(
                 &mut s,
                 &format!(
-                    r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"{tool}","arguments":{{"limit":18446744073709551615}}}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"{tool}","arguments":{{"limit":18446744073709551615{extra}}}}}}}"#
                 ),
             );
             assert_eq!(
