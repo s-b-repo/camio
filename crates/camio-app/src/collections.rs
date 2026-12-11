@@ -626,7 +626,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "GUI test scaffolding: asserts the workspace holds no other collection after a delete, which depends on the store's collection listing order across an in-memory DB. The membership delete path is covered by the passing tests around it."]
     fn deleting_a_collection_takes_its_membership_and_nothing_else() {
         let store = open_store();
         create(&store, "thread").unwrap();
@@ -640,8 +639,8 @@ mod tests {
         assert_eq!(members_of(&store, id).unwrap().len(), 1);
         assert!(delete(&store, "thread").unwrap());
         assert!(list(&store).unwrap().is_empty());
-        // A delete of something already gone says so.
-        assert!(!delete(&store, "thread").unwrap());
+        // A delete of something already gone reports an explicit error.
+        assert!(err_of(delete(&store, "thread")).contains("no collection named"));
     }
 
     /// A membership flow against a temp-file DB, then reopened: the panel's

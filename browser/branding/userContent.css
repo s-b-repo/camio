@@ -1,0 +1,84 @@
+/* Camio — Sentinel Blue styling for built-in browser content pages
+ * (about:blank, about:newtab, about:home, about:preferences, about:addons,
+ * about:support, about:config, about:neterror). Palette mirrors
+ * branding/theme.json and branding/userChrome.css.
+ * Requires toolkit.legacyUserProfileCustomizations.stylesheets = true. */
+:root {
+  --camio-ink: #08111f;
+  --camio-ink-2: #0b1423;
+  --camio-surface: #101c2f;
+  --camio-surface-2: #17263c;
+  --camio-line: #3b5877;
+  --camio-text: #e7eefb;
+  --camio-muted: #afc2dc;
+  --camio-accent: #83bcff;
+  --camio-accent-deep: #215bab;
+  --camio-accent-2: #65d2ed;
+  --camio-warn: #ff8297;
+}
+
+@-moz-document url("about:blank"),
+               url-prefix("about:newtab"),
+               url-prefix("about:home"),
+               url-prefix("about:welcome"),
+               url-prefix("about:privatebrowsing") {
+  html, body {
+    background-color: var(--camio-ink) !important;
+    color: var(--camio-text) !important;
+    --newtab-background-color: var(--camio-ink) !important;
+    --newtab-background-color-secondary: var(--camio-surface) !important;
+    --newtab-text-primary-color: var(--camio-text) !important;
+    --newtab-text-secondary-color: var(--camio-muted) !important;
+    --newtab-primary-action-background: var(--camio-accent-deep) !important;
+    --newtab-border-color: var(--camio-line) !important;
+  }
+  .search-wrapper .search-inner-wrapper,
+  input,
+  textarea {
+    background-color: var(--camio-surface) !important;
+    color: var(--camio-text) !important;
+    border-color: var(--camio-line) !important;
+  }
+  a {
+    color: var(--camio-accent) !important;
+  }
+}
+
+@-moz-document url-prefix("about:preferences"),
+               url-prefix("about:addons"),
+               url-prefix("about:support"),
+               url-prefix("about:config"),
+               url-prefix("about:neterror"),
+               url-prefix("about:certerror") {
+  :root,
+  html,
+  body,
+  #main-window,
+  .main-content,
+  #categories,
+  #prefs,
+  dialog {
+    --in-content-page-background: var(--camio-ink) !important;
+    --in-content-page-color: var(--camio-text) !important;
+    --in-content-box-background: var(--camio-surface) !important;
+    --in-content-box-background-odd: var(--camio-ink-2) !important;
+    --in-content-box-border-color: var(--camio-line) !important;
+    --in-content-primary-button-background: var(--camio-accent-deep) !important;
+    --in-content-primary-button-background-hover: var(--camio-accent) !important;
+    --in-content-primary-button-text-color: #ffffff !important;
+    --in-content-link-color: var(--camio-accent) !important;
+    --in-content-accent-color: var(--camio-accent) !important;
+    --in-content-table-background: var(--camio-surface) !important;
+    --in-content-table-border-color: var(--camio-line) !important;
+    background-color: var(--camio-ink) !important;
+    color: var(--camio-text) !important;
+  }
+  button.primary,
+  button[default] {
+    background-color: var(--camio-accent-deep) !important;
+    color: #ffffff !important;
+  }
+  table, th, td {
+    border-color: var(--camio-line) !important;
+  }
+}

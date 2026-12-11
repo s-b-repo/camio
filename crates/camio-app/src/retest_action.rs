@@ -151,10 +151,11 @@ impl super::CamioApp {
         }
         // Hand the finding to the flow's own state and run it: the flow reads the
         // id and the mark flag from the pane, exactly as if the operator had
-        // typed them on the Retest surface.
+        // typed them on the Retest surface. The caller already clicked "Send retest"
+        // in the preview prompt, so this invocation is explicitly confirmed.
         self.offensive.retest_id = finding_id.to_string();
         self.offensive.retest_mark = mark;
-        self.run_retest();
+        self.run_retest_confirmed(true);
     }
 
     /// Resolve the replay a retest would make, for the confirmation step.

@@ -88,6 +88,56 @@ pub fn browsing_context_get_tree_command(id: u64) -> Value {
     json!({ "id": id, "method": "browsingContext.getTree", "params": {} })
 }
 
+/// Build a WebDriver BiDi `script.evaluate` command for a browsing context (F23).
+pub fn script_evaluate_command(id: u64, context: &str, expression: &str) -> Value {
+    json!({
+        "id": id,
+        "method": "script.evaluate",
+        "params": {
+            "expression": expression,
+            "target": { "context": context },
+            "awaitPromise": false,
+            "resultOwnership": "none",
+        },
+    })
+}
+
+/// Evaluate a JavaScript expression in `context` via `script.evaluate` and
+/// return its string or JSON value using `next_reply` + `parse_command_outcome`.
+pub fn eval_in_context(
+    transport: &mut impl BiDiTransport,
+    id: u64,
+    context: &str,
+    expression: &str,
+) -> Result<Value, String> {
+    transport
+        .send(&script_evaluate_command(id, context, expression))
+        .map_err(|e| format!("sending script.evaluate: {e}"))?;
+    let reply = next_reply(transport, id)
+        .map_err(|e| format!("reading script.evaluate reply: {e}"))?
+        .ok_or_else(|| "BiDi connection closed waiting for script.evaluate".to_string())?;
+    match parse_command_outcome(&reply) {
+        Some(CommandOutcome::Ok(res)) => {
+            if let Some(exc) = res.get("exceptionDetails") {
+                let text = exc
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("script exception");
+                return Err(format!("script exception: {text}"));
+            }
+            Ok(res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .cloned()
+                .unwrap_or(res))
+        }
+        Some(CommandOutcome::Err { error, message }) => {
+            Err(format!("BiDi error {error}: {message}"))
+        }
+        None => Err("malformed BiDi reply to script.evaluate".to_string()),
+    }
+}
+
 /// Extract the browsing-context ids from a `browsingContext.getTree` result,
 /// descending into children (a window's tabs are nested).
 pub fn parse_contexts(result: &Value) -> Vec<String> {
@@ -335,7 +385,7 @@ pub fn attach_and_subscribe(
 
 /// Read the next message that answers command `id`, skipping events (which
 /// carry no `id`). Returns `Ok(None)` when the transport closes first.
-fn next_reply(transport: &mut impl BiDiTransport, id: u64) -> std::io::Result<Option<Value>> {
+pub fn next_reply(transport: &mut impl BiDiTransport, id: u64) -> std::io::Result<Option<Value>> {
     // Bounded so a browser that never answers cannot hang the CLI forever.
     const REPLY_DEADLINE_READS: usize = 200;
     for _ in 0..REPLY_DEADLINE_READS {

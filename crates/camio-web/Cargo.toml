@@ -16,6 +16,7 @@ camio-scan.workspace = true
 camio-active.workspace = true
 camio-automate.workspace = true
 camio-import.workspace = true
+camio-integrations.workspace = true
 camio-engine.workspace = true
 camio-oast.workspace = true
 camio-sequencer.workspace = true

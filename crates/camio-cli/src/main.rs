@@ -159,9 +159,11 @@ enum Command {
     /// Print realistic, blend-in random User-Agent string(s), weighted by
     /// real-world market share and deterministic from --seed.
     Useragent(UseragentArgs),
-    /// Launch the native desktop app — every capability in one window.
+    /// Launch the browser-window workbench — every capability in one window.
     App(AppArgs),
-    /// Launch the local web workbench and print its session URL.
+    /// Launch the standalone native desktop GUI (`camio-app`, egui/eframe).
+    Native(NativeArgs),
+    /// Launch the local web workbench (default 127.0.0.1:777) and print its session URL.
     Ui(UiArgs),
     /// Create the workspace config (`camio.toml`): ask what you are authorized
     /// to test, then write it. After this, `camio ui` and `camio app` need no
@@ -410,6 +412,12 @@ struct SendArgs {
     /// Maximum redirect hops to follow with --follow-redirects.
     #[arg(long, default_value_t = 5)]
     max_redirects: u32,
+    /// Export request as a reproducible snippet (`curl|python|raw`) without sending (or alongside --confirm).
+    #[arg(long)]
+    export: Option<String>,
+    /// Persistent session cookie jar JSON file (reads matching cookies and captures Set-Cookie).
+    #[arg(long)]
+    cookie_jar: Option<PathBuf>,
     /// Actually send. Without this, prints a preview with the scope decision.
     #[arg(long)]
     confirm: bool,
@@ -655,6 +663,7 @@ fn main() -> Result<()> {
         Command::Pow { action } => pow_cmd(action),
         Command::Useragent(args) => useragent_cmd(args),
         Command::App(args) => app_cmd(args),
+        Command::Native(args) => native_cmd(args),
         Command::Ui(args) => ui_cmd(args),
         Command::Setup(args) => setup::run_setup(&args),
         Command::Doctor(args) => setup::run_doctor(&args),
@@ -868,6 +877,40 @@ enum BrowserCmd {
     /// Nothing is sent by Camio itself; the browser's own requests are paused
     /// before they reach the origin.
     Intercept(InterceptArgs),
+    /// Inspect the live DOM of a browsing context via WebDriver BiDi (F23):
+    /// forms, hidden inputs, external scripts, DOM-XSS sinks, storage keys.
+    Dom {
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        context: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check clickjacking framing posture (X-Frame-Options / CSP frame-ancestors)
+    /// and generate a self-contained HTML proof-of-concept artifact (F23).
+    Clickjack {
+        /// Stored exchange ID (number) or target URL.
+        target: String,
+        #[arg(long, default_value = "camio.db")]
+        db: PathBuf,
+        /// Write the self-contained HTML PoC to this path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Custom decoy button label inside the PoC overlay.
+        #[arg(long, default_value = "Continue")]
+        label: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rebrand an unpacked LibreWolf/Camoufox/Firefox directory into Camio Browser
+    /// (product strings, Sentinel Blue userChrome/userContent, camio-user.js, autoconfig).
+    Rebrand {
+        /// Directory of the unpacked browser distribution.
+        dir: PathBuf,
+    },
 }
 
 /// Capture the managed browser's traffic over WebDriver BiDi (plan §5, F05).
@@ -1321,13 +1364,152 @@ fn intercept_cmd(args: InterceptArgs) -> Result<()> {
     Ok(())
 }
 
-/// Dispatch the browser protocol surfaces (F05).
+/// Dispatch the browser protocol surfaces (F05 / F23 / browser rebrand).
 fn browser_cmd(action: BrowserCmd) -> Result<()> {
     match action {
         BrowserCmd::Contexts { port, session } => browser_contexts_cmd(port, session.as_deref()),
         BrowserCmd::Probe { port, session } => browser_probe_cmd(port, session.as_deref()),
         BrowserCmd::Intercept(args) => intercept_cmd(args),
+        BrowserCmd::Dom {
+            port,
+            session,
+            context,
+            json,
+        } => browser_dom_cmd(port, session.as_deref(), context.as_deref(), json),
+        BrowserCmd::Clickjack {
+            target,
+            db,
+            out,
+            label,
+            json,
+        } => browser_clickjack_cmd(&target, &db, out.as_deref(), &label, json),
+        BrowserCmd::Rebrand { dir } => {
+            let summary = camio_engine::rebrand::rebrand_app_dir(&dir)?;
+            println!(
+                "Rebranded Camio Browser at {} ({} manifest(s), {} asset(s), autoconfig={})",
+                dir.display(),
+                summary.renamed_manifests.len(),
+                summary.staged_files.len(),
+                summary.autoconfig_target.display()
+            );
+            Ok(())
+        }
     }
+}
+
+fn browser_dom_cmd(
+    port: u16,
+    session: Option<&str>,
+    context: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
+    use camio_engine::bidi::{
+        browsing_context_get_tree_command, eval_in_context, next_reply, parse_command_outcome,
+        parse_contexts, session_path, CommandOutcome,
+    };
+    use camio_engine::ws::WebSocketBiDiTransport;
+
+    let addr = format!("127.0.0.1:{port}");
+    let path = session_path(session);
+    let mut transport = WebSocketBiDiTransport::connect(&addr, &addr, &path)
+        .with_context(|| format!("connecting to the BiDi agent on {addr}{path}"))?;
+    let target_ctx = match context {
+        Some(c) if !c.trim().is_empty() => c.trim().to_string(),
+        _ => {
+            use camio_engine::bidi::BiDiTransport;
+            transport.send(&browsing_context_get_tree_command(1))?;
+            let reply = next_reply(&mut transport, 1)?
+                .ok_or_else(|| anyhow::anyhow!("BiDi connection closed listing contexts"))?;
+            let contexts = match parse_command_outcome(&reply) {
+                Some(CommandOutcome::Ok(res)) => parse_contexts(&res),
+                Some(CommandOutcome::Err { error, message }) => {
+                    bail!("listing browsing contexts failed ({error}): {message}")
+                }
+                None => bail!("malformed reply listing browsing contexts"),
+            };
+            contexts
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("no open browsing context found in session"))?
+        }
+    };
+
+    let raw_val = eval_in_context(&mut transport, 2, &target_ctx, camio_scan::DOM_INSPECT_JS)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let raw_str = raw_val
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("expected JSON string from DOM inspector"))?;
+    let report = camio_scan::parse_dom_inspection(raw_str).map_err(|e| anyhow::anyhow!(e))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("DOM audit — {} ({})", report.title, report.url);
+        println!(
+            "  forms: {} · external scripts: {} · inline sink hits: {} · iframes: {} · cookies: {}",
+            report.forms.len(),
+            report.scripts.len(),
+            report.inline_sink_hits.len(),
+            report.iframes.len(),
+            report.cookies_count
+        );
+        for hit in &report.inline_sink_hits {
+            println!("  [sink] {hit}");
+        }
+        for f in &report.forms {
+            let hidden = f.inputs.iter().filter(|i| i.hidden).count();
+            println!(
+                "  [form] {} {} ({} input(s), {} hidden)",
+                f.method,
+                f.action,
+                f.inputs.len(),
+                hidden
+            );
+        }
+    }
+    Ok(())
+}
+
+fn browser_clickjack_cmd(
+    target: &str,
+    db: &std::path::Path,
+    out_path: Option<&std::path::Path>,
+    label: &str,
+    as_json: bool,
+) -> Result<()> {
+    let posture = if let Ok(id) = target.trim().parse::<i64>() {
+        let store = open_store(&db.to_path_buf())?;
+        let ex = store
+            .get(camio_core::ExchangeId(id))?
+            .ok_or_else(|| anyhow::anyhow!("no exchange #{id} in {}", db.display()))?;
+        camio_scan::analyze_exchange_framing(&ex)
+    } else {
+        let headers = camio_core::HeaderList::new();
+        camio_scan::analyze_framing(target.trim(), &headers)
+    };
+    let html = camio_scan::build_clickjacking_poc(&posture, label);
+    if let Some(p) = out_path {
+        std::fs::write(p, &html).with_context(|| format!("writing PoC to {}", p.display()))?;
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "posture": posture,
+                "poc_html": html,
+                "written_to": out_path.map(|p| p.display().to_string()),
+            }))?
+        );
+    } else {
+        println!("Target  : {}", posture.target_url);
+        println!("Verdict : {}", posture.verdict.as_str());
+        println!("Reason  : {}", posture.reason);
+        if let Some(p) = out_path {
+            println!("PoC HTML: {}", p.display());
+        } else {
+            println!("\n{html}");
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a named browser profile to an isolated directory under `root` (F04).
@@ -1374,7 +1556,7 @@ fn launch_cmd(args: LaunchArgs) -> Result<()> {
             ScopeDecision::InScope => {}
         }
     }
-    let cam = Camoufox::find(&args.install_root)?;
+    let cam = Camoufox::find_or_system(&args.install_root)?;
     let profile = profile_for_persona(args.preset, parse_os(&args.os)?, args.persona_seed);
     // A named profile resolves to an isolated, persistent directory; otherwise
     // the explicit --profile path is used (F04 named isolated profiles).
@@ -1472,6 +1654,31 @@ fn send_cmd(args: SendArgs) -> Result<()> {
         );
     }
 
+    let mut jar = match &args.cookie_jar {
+        Some(path) if path.is_file() => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading cookie jar {}", path.display()))?;
+            serde_json::from_str::<camio_request::session::CookieJar>(&text)
+                .with_context(|| format!("parsing cookie jar {}", path.display()))?
+        }
+        _ => camio_request::session::CookieJar::new(),
+    };
+    let applied_cookies = jar.apply_to_request(&mut req);
+    if applied_cookies > 0 {
+        eprintln!("applied {applied_cookies} cookie(s) from cookie jar");
+    }
+
+    if let Some(fmt_str) = args.export.as_deref() {
+        let fmt = camio_request::snippet::SnippetFormat::parse(fmt_str).ok_or_else(|| {
+            anyhow::anyhow!("unknown --export format `{fmt_str}` (use curl|python|raw)")
+        })?;
+        let snippet = camio_request::snippet::render_snippet(&req, fmt);
+        if !args.confirm {
+            println!("{snippet}");
+            return Ok(());
+        }
+    }
+
     let probe = HttpExchange::new(req.clone(), Source::Replay);
     let decision = scope.decide(&probe);
     let policy = Policy::safe();
@@ -1536,6 +1743,11 @@ fn send_cmd(args: SendArgs) -> Result<()> {
                 eprintln!("warning: could not write audit log: {e}");
             }
 
+            let mut captured_cookies = 0usize;
+            if args.cookie_jar.is_some() {
+                captured_cookies += jar.capture_from_exchange(&ex);
+            }
+
             // Follow redirects (F09): each hop is re-decided against scope (so the
             // SSRF guard and include rules still apply) before it is sent.
             let mut hops = 0u32;
@@ -1563,18 +1775,11 @@ fn send_cmd(args: SendArgs) -> Result<()> {
                         next.method = ex.request.method.clone();
                         next.body = ex.request.body.clone();
                     }
-                    // Carry the request headers to the next hop, following the same
-                    // rules a browser/curl use:
-                    //  - drop `Host` (recomputed from the new URL);
-                    //  - drop `Authorization`/`Cookie` when the host changes, so
-                    //    credentials never leak to a different origin;
-                    //  - drop body/content headers when the method falls back to
-                    //    GET (there is no body on those hops).
-                    // Without this the preserved 307/308 body went out with no
-                    // Content-Type, and auth/session context was lost on same-host
-                    // hops.
                     let cross_host = next.host() != ex.request.host();
                     next.headers = forward_redirect_headers(&ex.request, cross_host, keeps_body);
+                    if args.cookie_jar.is_some() {
+                        jar.apply_to_request(&mut next);
+                    }
                     let hop_decision =
                         scope.decide(&HttpExchange::new(next.clone(), Source::Replay));
                     if !hop_decision.is_sendable() {
@@ -1588,9 +1793,22 @@ fn send_cmd(args: SendArgs) -> Result<()> {
                     eprintln!("redirect {hops}: {status} → {next_url}");
                     ex = eng.send(next, Source::Replay).context("sending redirect")?;
                     id = store.insert(&ex).context("storing redirect exchange")?;
+                    if args.cookie_jar.is_some() {
+                        captured_cookies += jar.capture_from_exchange(&ex);
+                    }
                 }
             }
 
+            if let Some(jar_path) = &args.cookie_jar {
+                std::fs::write(jar_path, serde_json::to_string_pretty(&jar)?)
+                    .with_context(|| format!("writing cookie jar {}", jar_path.display()))?;
+                if captured_cookies > 0 {
+                    eprintln!(
+                        "captured {captured_cookies} Set-Cookie update(s) into {}",
+                        jar_path.display()
+                    );
+                }
+            }
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&ex)?);
             } else {
@@ -1599,6 +1817,15 @@ fn send_cmd(args: SendArgs) -> Result<()> {
                     println!("  followed {hops} redirect(s)");
                 }
                 println!("  stored as #{} in {}", id.0, args.db.display());
+            }
+            if let Some(fmt_str) = args.export.as_deref() {
+                if let Some(fmt) = camio_request::snippet::SnippetFormat::parse(fmt_str) {
+                    println!(
+                        "\n--- {} ---\n{}",
+                        fmt.as_str(),
+                        camio_request::snippet::render_snippet(&ex.request, fmt)
+                    );
+                }
             }
             Ok(())
         }
@@ -3246,7 +3473,11 @@ fn scan_cmd(args: ScanArgs) -> Result<()> {
     }
     if args.save {
         let n = store.insert_findings(&report.findings)?;
-        println!("saved {n} finding(s) to {}", args.db.display());
+        if args.json {
+            eprintln!("saved {n} finding(s) to {}", args.db.display());
+        } else {
+            println!("saved {n} finding(s) to {}", args.db.display());
+        }
     }
     Ok(())
 }
@@ -3355,6 +3586,12 @@ struct FuzzArgs {
     /// How many result rows to print.
     #[arg(long, default_value_t = 30)]
     show: usize,
+    /// Optional regex pattern to extract from each response body (Grep-Extract).
+    #[arg(long)]
+    grep: Option<String>,
+    /// Print structural Anomaly Clusters (grouped by status + body length bucket + flags, rarest first).
+    #[arg(long)]
+    cluster: bool,
     #[arg(long)]
     json: bool,
 }
@@ -3518,10 +3755,50 @@ fn fuzz_cmd(args: FuzzArgs) -> Result<()> {
     }
 
     let classified = camio_automate::classify(&results, baseline.as_ref(), None);
+    let clusters = if args.cluster || args.json {
+        camio_automate::cluster_results(&classified)
+    } else {
+        Vec::new()
+    };
+    let greps = match args.grep.as_deref() {
+        Some(pat) => {
+            Some(camio_automate::grep_extract(&results, pat).map_err(|e| anyhow::anyhow!(e))?)
+        }
+        None => None,
+    };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&classified)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "results": classified,
+                "clusters": clusters,
+                "grep": greps,
+            }))?
+        );
     } else {
         print_classified(&classified, args.show);
+        if let Some(ref extracts) = greps {
+            for (i, hit) in extracts.iter().enumerate().take(args.show) {
+                if let Some(val) = hit {
+                    println!("  grep[{i}]: {val}");
+                }
+            }
+        }
+        if args.cluster && !clusters.is_empty() {
+            println!("\nAnomaly clusters (rarest first):");
+            for c in &clusters {
+                println!(
+                    "  count={:<4} code={:<4} ~len={:<6} flags=[{}] samples={}",
+                    c.count,
+                    c.status
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    c.len_bucket,
+                    c.flags.join(","),
+                    c.sample_payloads.join(", ")
+                );
+            }
+        }
     }
     if skipped > 0 {
         // A partially-failed campaign is not a clean run (plan §4.2).
@@ -5805,7 +6082,11 @@ fn activescan_cmd(args: ActiveArgs) -> Result<()> {
                 n += 1;
             }
         }
-        println!("saved {n} finding(s) to {}", args.db.display());
+        if args.json {
+            eprintln!("saved {n} finding(s) to {}", args.db.display());
+        } else {
+            println!("saved {n} finding(s) to {}", args.db.display());
+        }
     }
     Ok(())
 }
@@ -7050,16 +7331,13 @@ struct AppArgs {
 /// ends drift, and drift is how a capability ends up in one and not the other.
 fn app_cmd(args: AppArgs) -> Result<()> {
     let profile = profile_for_persona(args.preset, None, args.persona_seed);
-    let scope = build_scope_full(
+    let (scope, policy) = scope_from_flags_and_file(
         &args.scope_include,
         &args.scope_exclude,
         args.allow_private,
         args.allow_metadata,
+        args.allow_active,
     )?;
-    let policy = Policy {
-        allow_active: args.allow_active,
-        ..Policy::safe()
-    };
     // Ephemeral port: an app window does not need a stable address, and this
     // cannot collide with a `camio ui` the operator already has running.
     let cfg = camio_web::WebConfig {
@@ -7067,6 +7345,7 @@ fn app_cmd(args: AppArgs) -> Result<()> {
         db: args.db,
         profile,
         scope,
+        policy_live: std::sync::Arc::new(camio_web::policy_live(policy)),
         policy,
         profiles_root: args.profiles_root.clone(),
         plugins_dir: PathBuf::from("plugins"),
@@ -7123,7 +7402,7 @@ fn open_app_window(
     preset: Preset,
     os: &Option<String>,
 ) -> Result<Option<std::process::Child>> {
-    let Ok(cam) = engine::Camoufox::find(install_root) else {
+    let Ok(cam) = engine::Camoufox::find_or_system(install_root) else {
         return Ok(None);
     };
     let profile = profile_for_persona(preset, parse_os(os)?, None);
@@ -7144,15 +7423,106 @@ fn open_app_window(
     Ok(child)
 }
 
+#[derive(Parser)]
+struct NativeArgs {
+    #[arg(long, default_value = "camio.db")]
+    db: PathBuf,
+    #[arg(long, value_enum, default_value_t = Preset::Balanced)]
+    preset: Preset,
+    #[arg(long)]
+    persona_seed: Option<u64>,
+    #[arg(long = "scope-include")]
+    scope_include: Vec<String>,
+    #[arg(long = "scope-exclude")]
+    scope_exclude: Vec<String>,
+    #[arg(long)]
+    allow_private: bool,
+    #[arg(long)]
+    allow_metadata: bool,
+    #[arg(long)]
+    allow_active: bool,
+    #[arg(long)]
+    os: Option<String>,
+}
+
+fn find_native_app_binary() -> Result<PathBuf> {
+    let name = if cfg!(windows) {
+        "camio-app.exe"
+    } else {
+        "camio-app"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    bail!("could not find `{name}` next to `camio` or on PATH; build it with `cargo build -p camio-app`")
+}
+
+fn native_cmd(args: NativeArgs) -> Result<()> {
+    let bin = find_native_app_binary()?;
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--db").arg(&args.db);
+    let preset = match args.preset {
+        Preset::Off => "off",
+        Preset::Balanced => "balanced",
+        Preset::Hardened => "hardened",
+        Preset::Stealth => "stealth",
+    };
+    cmd.arg("--preset").arg(preset);
+    if let Some(seed) = args.persona_seed {
+        cmd.arg("--persona-seed").arg(seed.to_string());
+    }
+    if let Some(os) = args.os {
+        cmd.arg("--os").arg(os);
+    }
+    for inc in &args.scope_include {
+        cmd.arg("--scope-include").arg(inc);
+    }
+    for exc in &args.scope_exclude {
+        cmd.arg("--scope-exclude").arg(exc);
+    }
+    if args.allow_private {
+        cmd.arg("--allow-private");
+    }
+    if args.allow_metadata {
+        cmd.arg("--allow-metadata");
+    }
+    if args.allow_active {
+        cmd.arg("--allow-active");
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("launching native app {}", bin.display()))?;
+    if !status.success() {
+        bail!("camio-app exited with {status}");
+    }
+    Ok(())
+}
+
 // ===========================================================================
 // Web UI
 // ===========================================================================
 
 #[derive(Parser)]
 struct UiArgs {
-    /// Address to bind (loopback by default, plan §16).
-    #[arg(long, default_value = "127.0.0.1:8787")]
+    /// Address to bind (loopback by default; default port 777).
+    #[arg(long, default_value = "127.0.0.1:777")]
     addr: String,
+    /// Optional loopback port override (e.g. --port 8787 -> 127.0.0.1:8787).
+    #[arg(long)]
+    port: Option<u16>,
     #[arg(long, default_value = "camio.db")]
     db: PathBuf,
     #[arg(long, value_enum, default_value_t = Preset::Balanced)]
@@ -7250,11 +7620,16 @@ fn ui_cmd(args: UiArgs) -> Result<()> {
         args.allow_metadata,
         args.allow_active,
     )?;
+    let addr = match args.port {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => args.addr.clone(),
+    };
     let cfg = camio_web::WebConfig {
-        addr: args.addr.clone(),
+        addr,
         db: args.db.clone(),
         profile,
         scope,
+        policy_live: std::sync::Arc::new(camio_web::policy_live(policy)),
         policy,
         profiles_root: PathBuf::from("profiles"),
         plugins_dir: PathBuf::from("plugins"),
@@ -8139,5 +8514,39 @@ mod tests {
         let macro_cli = Cli::try_parse_from(["camio", "macro", "login.json", "--confirm"])
             .expect("macro parses");
         assert!(matches!(macro_cli.command, Command::Macro(_)));
+
+        let dom_cli = Cli::try_parse_from(["camio", "browser", "dom", "--port", "9222"])
+            .expect("browser dom parses");
+        assert!(matches!(dom_cli.command, Command::Browser { .. }));
+
+        let cj_cli = Cli::try_parse_from(["camio", "browser", "clickjack", "https://x.test/"])
+            .expect("browser clickjack parses");
+        assert!(matches!(cj_cli.command, Command::Browser { .. }));
+
+        let fuzz_cli = Cli::try_parse_from([
+            "camio",
+            "fuzz",
+            "https://x.test/?id=§1§",
+            "--payloads",
+            "sqli",
+            "--grep",
+            "id=([0-9]+)",
+            "--cluster",
+        ])
+        .expect("fuzz --grep --cluster parses");
+        assert!(matches!(fuzz_cli.command, Command::Fuzz(_)));
+
+        let ui_cli = Cli::try_parse_from(["camio", "ui"]).expect("ui parses");
+        if let Command::Ui(u) = ui_cli.command {
+            assert_eq!(u.addr, "127.0.0.1:777");
+            assert_eq!(u.port, None);
+        } else {
+            panic!("expected Command::Ui");
+        }
+
+        let native_cli =
+            Cli::try_parse_from(["camio", "native", "--db", "work.db", "--allow-active"])
+                .expect("native parses");
+        assert!(matches!(native_cli.command, Command::Native(_)));
     }
 }

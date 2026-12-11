@@ -301,6 +301,14 @@ impl McpServer {
             "oast_new_token" => self.tool_oast_new_token(),
             "oast_interactions" => self.tool_oast_interactions(&args),
             "subfinder_enum" => self.tool_subfinder(&args),
+            "integrations_status" => Ok(self.tool_integrations_status()),
+            "httpx_probe" => self.tool_httpx_probe(&args),
+            "nuclei_scan" => self.tool_nuclei_scan(&args),
+            "rustsploit_run" => self.tool_rustsploit_run(&args),
+            "collection_manage" => self.tool_collection_manage(&args),
+            "clickjack_poc" => self.tool_clickjack_poc(&args),
+            "request_snippet" => self.tool_request_snippet(&args),
+            "ws_discover" => self.tool_ws_discover(&args),
             "findings_set_status" => self.tool_findings_set_status(&args),
             "saved_searches" => self.tool_saved_searches(),
             "tasks_list" => self.tool_tasks_list(&args),
@@ -940,6 +948,264 @@ impl McpServer {
             .map_err(|e| camio_core::error_text(&e))?;
         let hosts = camio_integrations::unique_hosts(&subs);
         Ok(json!({ "domain": domain, "count": hosts.len(), "hosts": hosts }))
+    }
+
+    /// Report availability and detected versions of external tool adapters.
+    fn tool_integrations_status(&self) -> Value {
+        let tools: Vec<Value> = camio_integrations::registry()
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "purpose": t.purpose,
+                    "installed": t.installed,
+                    "version": t.version,
+                })
+            })
+            .collect();
+        json!({ "tools": tools })
+    }
+
+    /// Probe an authorized URL or host with ProjectDiscovery httpx.
+    fn tool_httpx_probe(&self, args: &Value) -> Result<Value, String> {
+        let target = string_arg(args, "target")?;
+        let confirm = bool_arg(args, "confirm")?;
+        let scope_url = if target.contains("://") {
+            target.clone()
+        } else {
+            format!("https://{target}/")
+        };
+        let decision = self.scope.decide(&HttpExchange::new(
+            HttpRequest::get(&scope_url),
+            Source::Mcp,
+        ));
+        match self
+            .policy
+            .gate_action_with(ActionClass::Active, &self.scope, decision, confirm)
+        {
+            PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
+            PolicyOutcome::NeedsConfirmation(r) => {
+                return Ok(json!({
+                    "status": "confirmation_required",
+                    "reason": r,
+                    "scope": decision.as_str(),
+                    "note": "re-call httpx_probe with confirm:true to probe",
+                }));
+            }
+            PolicyOutcome::Allow => {}
+        }
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(60)
+            .clamp(5, 300);
+        let opts = camio_integrations::HttpxOptions {
+            timeout: std::time::Duration::from_secs(timeout_secs),
+            ..Default::default()
+        };
+        let raw = camio_integrations::run_httpx_raw(std::slice::from_ref(&target), &opts, || false)
+            .map_err(|e| camio_core::error_text(&e))?;
+        let probes = camio_integrations::parse_httpx_jsonl(&raw);
+        Ok(json!({ "target": target, "count": probes.len(), "probes": probes }))
+    }
+
+    /// Run Nuclei against an authorized URL and store normalized findings.
+    fn tool_nuclei_scan(&mut self, args: &Value) -> Result<Value, String> {
+        let url = string_arg(args, "url")?;
+        let confirm = bool_arg(args, "confirm")?;
+        let decision = self
+            .scope
+            .decide(&HttpExchange::new(HttpRequest::get(&url), Source::Mcp));
+        match self
+            .policy
+            .gate_action_with(ActionClass::Active, &self.scope, decision, confirm)
+        {
+            PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
+            PolicyOutcome::NeedsConfirmation(r) => {
+                return Ok(json!({
+                    "status": "confirmation_required",
+                    "reason": r,
+                    "scope": decision.as_str(),
+                    "note": "re-call nuclei_scan with confirm:true to run nuclei",
+                }));
+            }
+            PolicyOutcome::Allow => {}
+        }
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(180)
+            .clamp(10, 600);
+        let opts = camio_integrations::NucleiOptions {
+            timeout: std::time::Duration::from_secs(timeout_secs),
+            ..Default::default()
+        };
+        let raw = camio_integrations::run_nuclei(std::slice::from_ref(&url), &opts)
+            .map_err(|e| camio_core::error_text(&e))?;
+        let findings = camio_integrations::nuclei_to_findings(&raw);
+        let saved = if let Some(store) = self.store.as_mut() {
+            store
+                .insert_findings(&findings)
+                .map_err(|e| camio_core::error_text(&*e))?
+        } else {
+            0
+        };
+        Ok(json!({ "url": url, "count": findings.len(), "saved": saved, "findings": findings }))
+    }
+
+    /// Run a reviewed rustsploit module against an authorized target.
+    fn tool_rustsploit_run(&mut self, args: &Value) -> Result<Value, String> {
+        let module = string_arg(args, "module")?;
+        let target = string_arg(args, "target")?;
+        let confirm = bool_arg(args, "confirm")?;
+        let scope_url = if target.contains("://") {
+            target.clone()
+        } else {
+            format!("https://{target}/")
+        };
+        let decision = self.scope.decide(&HttpExchange::new(
+            HttpRequest::get(&scope_url),
+            Source::Mcp,
+        ));
+        match self
+            .policy
+            .gate_action_with(ActionClass::Active, &self.scope, decision, confirm)
+        {
+            PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
+            PolicyOutcome::NeedsConfirmation(r) => {
+                return Ok(json!({
+                    "status": "confirmation_required",
+                    "reason": r,
+                    "scope": decision.as_str(),
+                    "note": "re-call rustsploit_run with confirm:true to execute",
+                }));
+            }
+            PolicyOutcome::Allow => {}
+        }
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(120)
+            .clamp(5, 300);
+        let opts = camio_integrations::RustploitOptions {
+            module: module.clone(),
+            target: target.clone(),
+            timeout: std::time::Duration::from_secs(timeout_secs),
+            ..Default::default()
+        };
+        let raw =
+            camio_integrations::run_rustsploit(&opts).map_err(|e| camio_core::error_text(&e))?;
+        let hits = camio_integrations::parse_rustsploit_output(&raw, &module, &target);
+        let run = camio_integrations::RustploitRun {
+            module: module.clone(),
+            target: target.clone(),
+            hits,
+            raw,
+            truncated: false,
+        };
+        let findings = camio_integrations::rustsploit_to_findings(&run);
+        let saved = if let Some(store) = self.store.as_mut() {
+            store
+                .insert_findings(&findings)
+                .map_err(|e| camio_core::error_text(&*e))?
+        } else {
+            0
+        };
+        Ok(json!({
+            "module": module,
+            "target": target,
+            "summary": run.summary(),
+            "hits": run.hits,
+            "saved_findings": saved,
+            "raw": camio_integrations::redact_secrets(&run.raw),
+        }))
+    }
+
+    /// Manage named workspace collections (create/list/show/add/remove/delete).
+    fn tool_collection_manage(&self, args: &Value) -> Result<Value, String> {
+        let store = self.store.as_ref().ok_or("no store configured")?;
+        let op = string_arg(args, "op")?;
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let resolve = |n: &str| {
+            store
+                .collection_id(n)
+                .map_err(|e| camio_core::error_text(&*e))?
+                .ok_or_else(|| format!("no collection `{n}`"))
+        };
+        match op.as_str() {
+            "list" => {
+                let cols: Vec<Value> = store
+                    .collections()
+                    .map_err(|e| camio_core::error_text(&*e))?
+                    .iter()
+                    .map(|c| json!({ "id": c.id, "name": c.name, "item_count": c.item_count }))
+                    .collect();
+                Ok(json!({ "collections": cols }))
+            }
+            "create" => {
+                if name.is_empty() {
+                    return Err("enter a collection `name`".into());
+                }
+                let id = store
+                    .collection_create(name)
+                    .map_err(|e| camio_core::error_text(&*e))?;
+                Ok(json!({ "id": id, "name": name }))
+            }
+            "show" => {
+                let cid = resolve(name)?;
+                let items: Vec<Value> = store
+                    .collection_items(cid)
+                    .map_err(|e| camio_core::error_text(&*e))?
+                    .iter()
+                    .map(|i| json!({ "kind": i.kind.as_str(), "ref_id": i.ref_id }))
+                    .collect();
+                Ok(json!({ "name": name, "items": items }))
+            }
+            "add" => {
+                let kind = camio_store::ItemKind::parse(
+                    args.get("kind").and_then(Value::as_str).unwrap_or(""),
+                )
+                .ok_or("unknown kind (exchange|finding|task)")?;
+                let ref_id = args
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or("missing `id`")?;
+                let cid = resolve(name)?;
+                let added = store
+                    .collection_add(cid, kind, ref_id)
+                    .map_err(|e| camio_core::error_text(&*e))?;
+                Ok(json!({ "added": added }))
+            }
+            "remove" => {
+                let kind = camio_store::ItemKind::parse(
+                    args.get("kind").and_then(Value::as_str).unwrap_or(""),
+                )
+                .ok_or("unknown kind (exchange|finding|task)")?;
+                let ref_id = args
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or("missing `id`")?;
+                let cid = resolve(name)?;
+                let removed = store
+                    .collection_remove(cid, kind, ref_id)
+                    .map_err(|e| camio_core::error_text(&*e))?;
+                Ok(json!({ "removed": removed }))
+            }
+            "delete" => {
+                let cid = resolve(name)?;
+                let deleted = store
+                    .collection_delete(cid)
+                    .map_err(|e| camio_core::error_text(&*e))?;
+                Ok(json!({ "deleted": deleted }))
+            }
+            other => Err(format!(
+                "unknown op `{other}` (list|create|show|add|remove|delete)"
+            )),
+        }
     }
 
     /// List recorded OAST interactions, optionally filtered to one token.
@@ -1847,6 +2113,67 @@ impl McpServer {
         Ok(json!({ "secrets": a.secrets, "endpoints": a.endpoints }))
     }
 
+    fn tool_clickjack_poc(&self, args: &Value) -> Result<Value, String> {
+        let decoy = args
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("Continue");
+        let posture = if let Some(id) = args.get("exchange_id").and_then(Value::as_i64) {
+            let store = self.store.as_ref().ok_or("no history store configured")?;
+            let ex = store
+                .get(camio_core::ExchangeId(id))
+                .map_err(|e| camio_core::error_text(&*e))?
+                .ok_or_else(|| format!("exchange #{id} not found"))?;
+            camio_scan::analyze_exchange_framing(&ex)
+        } else {
+            let url = string_arg(args, "url")?;
+            camio_scan::analyze_framing(&url, &camio_core::HeaderList::new())
+        };
+        let poc_html = camio_scan::build_clickjacking_poc(&posture, decoy);
+        Ok(json!({ "posture": posture, "poc_html": poc_html }))
+    }
+
+    fn tool_request_snippet(&self, args: &Value) -> Result<Value, String> {
+        let format_str = args.get("format").and_then(Value::as_str).unwrap_or("curl");
+        let fmt = camio_request::snippet::SnippetFormat::parse(format_str)
+            .ok_or_else(|| format!("unknown format `{format_str}` (curl|python|raw)"))?;
+        let req = if let Some(id) = args.get("exchange_id").and_then(Value::as_i64) {
+            let store = self.store.as_ref().ok_or("no history store configured")?;
+            let ex = store
+                .get(camio_core::ExchangeId(id))
+                .map_err(|e| camio_core::error_text(&*e))?
+                .ok_or_else(|| format!("exchange #{id} not found"))?;
+            ex.request
+        } else {
+            let url = string_arg(args, "url")?;
+            let mut r = HttpRequest::get(&url);
+            r.method = args
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_string();
+            if let Some(body) = args.get("body").and_then(Value::as_str) {
+                r.body = camio_core::Body::from_text(body.to_string());
+            }
+            r
+        };
+        Ok(json!({
+            "format": fmt.as_str(),
+            "snippet": camio_request::snippet::render_snippet(&req, fmt),
+        }))
+    }
+
+    fn tool_ws_discover(&self, args: &Value) -> Result<Value, String> {
+        let payload = string_arg(args, "payload")?;
+        let from_server = args
+            .get("from_server")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let msg = camio_automate::ws_inputs::WsMessage::text(payload, from_server);
+        let inputs = camio_automate::ws_inputs::collect_ws_inputs(&[msg]);
+        Ok(json!({ "count": inputs.len(), "inputs": inputs }))
+    }
+
     // --- Resources ----------------------------------------------------------
 
     fn read_resource(&self, params: &Value) -> Result<Value, String> {
@@ -2252,6 +2579,103 @@ fn tool_defs() -> Value {
                         "confirm": { "type": "boolean", "description": "must be true to enumerate" }
                     },
                     "required": ["domain"]
+                }
+            },
+            {
+                "name": "integrations_status",
+                "description": "Report availability and detected versions for nuclei, httpx, subfinder, and rustsploit.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "httpx_probe",
+                "description": "Probe an authorized target URL/host with ProjectDiscovery httpx.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" },
+                        "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 },
+                        "confirm": { "type": "boolean" }
+                    },
+                    "required": ["target"]
+                }
+            },
+            {
+                "name": "nuclei_scan",
+                "description": "Run Nuclei against an authorized URL and store normalized findings.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "timeout_secs": { "type": "integer", "minimum": 10, "maximum": 600 },
+                        "confirm": { "type": "boolean" }
+                    },
+                    "required": ["url"]
+                }
+            },
+            {
+                "name": "rustsploit_run",
+                "description": "Run a reviewed rustsploit module against an authorized target.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "module": { "type": "string" },
+                        "target": { "type": "string" },
+                        "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300 },
+                        "confirm": { "type": "boolean" }
+                    },
+                    "required": ["module", "target"]
+                }
+            },
+            {
+                "name": "collection_manage",
+                "description": "Create, list, inspect, update, or delete named workspace collections.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["list", "create", "show", "add", "remove", "delete"] },
+                        "name": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["exchange", "finding", "task"] },
+                        "id": { "type": "integer" }
+                    },
+                    "required": ["op"]
+                }
+            },
+            {
+                "name": "clickjack_poc",
+                "description": "Evaluate X-Frame-Options / CSP frame-ancestors on an exchange or URL and generate a local HTML clickjacking proof-of-concept.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "exchange_id": { "type": "integer" },
+                        "url": { "type": "string" },
+                        "label": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "request_snippet",
+                "description": "Export a stored exchange ID or request specification as curl, Python requests, or raw HTTP.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "exchange_id": { "type": "integer" },
+                        "url": { "type": "string" },
+                        "method": { "type": "string" },
+                        "body": { "type": "string" },
+                        "format": { "type": "string", "enum": ["curl", "python", "raw"], "default": "curl" }
+                    }
+                }
+            },
+            {
+                "name": "ws_discover",
+                "description": "Enumerate injectable inputs (JSON paths, embedded query params, token keys) in a WebSocket message payload.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "payload": { "type": "string" },
+                        "from_server": { "type": "boolean", "default": false }
+                    },
+                    "required": ["payload"]
                 }
             },
             {
@@ -3009,5 +3433,30 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
         );
         let text = resp["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(text.contains("fingerprint_target"));
+    }
+
+    #[test]
+    fn mcp_parity_tools_clickjack_snippet_and_ws_discover() {
+        let mut s = server();
+        let ws = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ws_discover","arguments":{"payload":"{\"user\":{\"id\":1,\"token\":\"abc\"}}"}}}"#,
+        );
+        assert!(tool_payload(&ws)["count"].as_u64().unwrap() >= 2);
+
+        let snip = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"request_snippet","arguments":{"url":"https://x.test/a","method":"POST","body":"k=1","format":"curl"}}}"#,
+        );
+        assert!(tool_payload(&snip)["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("curl -i -sS"));
+
+        let cj = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"clickjack_poc","arguments":{"url":"https://x.test/frame"}}}"#,
+        );
+        assert_eq!(tool_payload(&cj)["posture"]["verdict"], json!("framable"));
     }
 }

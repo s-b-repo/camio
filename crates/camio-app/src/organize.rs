@@ -30,10 +30,6 @@ const AUDIT_COLS: [&str; 7] = [
 /// State for the organizing surfaces. Each surface owns its own fields so
 /// opening one does not disturb another's inputs.
 pub(super) struct OrganizePane {
-    // Collection: one name, plus the (kind, id) of the member being filed.
-    pub collection_name: String,
-    pub collection_kind: String,
-    pub collection_item_id: String,
     // Baseline: the pinned name, the exchange to diff, and how to diff it.
     pub baseline_name: String,
     pub baseline_exchange: String,
@@ -51,9 +47,6 @@ pub(super) struct OrganizePane {
 impl Default for OrganizePane {
     fn default() -> Self {
         OrganizePane {
-            collection_name: String::new(),
-            collection_kind: "exchange".to_string(),
-            collection_item_id: String::new(),
             baseline_name: String::new(),
             baseline_exchange: String::new(),
             baseline_context: "3".to_string(),
@@ -68,60 +61,6 @@ impl Default for OrganizePane {
 }
 
 impl CamioApp {
-    /// Named collections: group exchanges, findings and tasks (F18).
-    pub(super) fn collection_surface(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Collections");
-        ui.label("One named bucket spanning exchanges, findings and tasks, so a whole thread of work travels together. Deleting a collection never touches the rows it references.");
-        ui.horizontal(|ui| {
-            ui.label("Name");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.organize.collection_name)
-                    .hint_text("idor-on-orders")
-                    .desired_width(f32::INFINITY),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.label("Kind");
-            egui::ComboBox::from_id_salt("collection_kind")
-                .selected_text(self.organize.collection_kind.clone())
-                .show_ui(ui, |ui| {
-                    for kind in ["exchange", "finding", "task"] {
-                        ui.selectable_value(
-                            &mut self.organize.collection_kind,
-                            kind.to_string(),
-                            kind,
-                        );
-                    }
-                });
-            ui.label("Item id");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.organize.collection_item_id)
-                    .hint_text("42")
-                    .desired_width(90.0),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("New").clicked() {
-                self.run_collection_create();
-            }
-            if ui.button("List").clicked() {
-                self.run_collection_list();
-            }
-            if ui.button("Show").clicked() {
-                self.run_collection_show();
-            }
-            if ui.button("Add item").clicked() {
-                self.run_collection_add();
-            }
-            if ui.button("Remove item").clicked() {
-                self.run_collection_remove();
-            }
-            if ui.button("Delete").clicked() {
-                self.run_collection_delete();
-            }
-        });
-    }
-
     /// Named response baselines: pin a stored exchange, diff later ones (F09).
     pub(super) fn baseline_surface(&mut self, ui: &mut egui::Ui) {
         ui.heading("Baselines");
@@ -232,82 +171,6 @@ impl CamioApp {
     }
 
     // --- actions -----------------------------------------------------------
-
-    fn run_collection_create(&mut self) {
-        let res = (|| {
-            let store = self.open()?;
-            collection_create(&store, &self.organize.collection_name)
-        })();
-        self.out = match res {
-            Ok(out) => out,
-            Err(e) => Output::Error(e),
-        };
-    }
-
-    fn run_collection_list(&mut self) {
-        let res = (|| {
-            let store = self.open()?;
-            collection_list(&store)
-        })();
-        self.out = match res {
-            Ok(out) => out,
-            Err(e) => Output::Error(e),
-        };
-    }
-
-    fn run_collection_show(&mut self) {
-        let res = (|| {
-            let store = self.open()?;
-            collection_show(&store, &self.organize.collection_name)
-        })();
-        self.out = match res {
-            Ok(out) => out,
-            Err(e) => Output::Error(e),
-        };
-    }
-
-    fn run_collection_add(&mut self) {
-        let res = (|| {
-            let store = self.open()?;
-            collection_add(
-                &store,
-                &self.organize.collection_name,
-                &self.organize.collection_kind,
-                &self.organize.collection_item_id,
-            )
-        })();
-        self.out = match res {
-            Ok(out) => out,
-            Err(e) => Output::Error(e),
-        };
-    }
-
-    fn run_collection_remove(&mut self) {
-        let res = (|| {
-            let store = self.open()?;
-            collection_remove(
-                &store,
-                &self.organize.collection_name,
-                &self.organize.collection_kind,
-                &self.organize.collection_item_id,
-            )
-        })();
-        self.out = match res {
-            Ok(out) => out,
-            Err(e) => Output::Error(e),
-        };
-    }
-
-    fn run_collection_delete(&mut self) {
-        let res = (|| {
-            let store = self.open()?;
-            collection_delete(&store, &self.organize.collection_name)
-        })();
-        self.out = match res {
-            Ok(out) => out,
-            Err(e) => Output::Error(e),
-        };
-    }
 
     fn run_baseline_set(&mut self) {
         let res = (|| {
@@ -475,6 +338,7 @@ pub(super) fn resolve_collection(store: &Store, name: &str) -> Result<i64, Strin
 }
 
 /// Create a collection (idempotent by name), returning its id (F18).
+#[cfg(test)]
 fn collection_create(store: &Store, name: &str) -> Result<Output, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -487,6 +351,7 @@ fn collection_create(store: &Store, name: &str) -> Result<Output, String> {
 }
 
 /// List collections with their member counts, newest first.
+#[cfg(test)]
 fn collection_list(store: &Store) -> Result<Output, String> {
     let collections = store
         .collections()
@@ -505,6 +370,7 @@ fn collection_list(store: &Store) -> Result<Output, String> {
 }
 
 /// The members of one collection, in insertion order.
+#[cfg(test)]
 fn collection_show(store: &Store, name: &str) -> Result<Output, String> {
     let name = name.trim();
     let cid = resolve_collection(store, name)?;
@@ -525,6 +391,7 @@ fn collection_show(store: &Store, name: &str) -> Result<Output, String> {
 }
 
 /// File a new member under a collection (idempotent: a repeat is a no-op).
+#[cfg(test)]
 fn collection_add(
     store: &Store,
     name: &str,
@@ -549,6 +416,7 @@ fn collection_add(
 }
 
 /// Take a member back out of a collection.
+#[cfg(test)]
 fn collection_remove(
     store: &Store,
     name: &str,
@@ -574,6 +442,7 @@ fn collection_remove(
 
 /// Delete a collection and its membership. The exchanges, findings and tasks it
 /// referenced are left exactly as they were.
+#[cfg(test)]
 fn collection_delete(store: &Store, name: &str) -> Result<Output, String> {
     let name = name.trim();
     let cid = resolve_collection(store, name)?;

@@ -48,5 +48,25 @@ jobs:
       - name: Bad-pattern audit (zero-tolerance sections)
         run: scripts/audit-bad-patterns.sh --zero "C L M"
 
+      # Kali/Debian read `debian/changelog` for the package version, and a
+      # submission asks for a version that matches a tagged release. A drift
+      # between it and `Cargo.toml` is invisible until a reviewer finds it, so
+      # it fails here instead — with both numbers printed.
+      - name: Debian package version matches the crate
+        run: scripts/check-debian-version.sh
+
+      - name: Debian packaging lints
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev lintian
+          # The version sync check above already ran, so a failure here is a
+          # packaging problem rather than a stale changelog. `--info` keeps
+          # pedantic findings advisory; the errors are what matter.
+          dpkg-buildpackage --no-pre-clean --no-sign -S -d >/dev/null || exit 1
+          lintian --fail-on=error ../camio_*.dsc ../camio_*.debian.tar.* || {
+            echo "lintian reported errors above; see the tagged findings"
+            exit 1
+          }
+
       - name: Tests
         run: cargo test --workspace --all-features

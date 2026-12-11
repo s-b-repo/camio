@@ -167,6 +167,7 @@ pub struct HexEditor {
     row_bytes: usize,
     top_row: usize,
     visible_rows: usize,
+    drag_anchor: Option<usize>,
 }
 
 impl Default for HexEditor {
@@ -180,6 +181,7 @@ impl Default for HexEditor {
             row_bytes: BYTES_PER_ROW,
             top_row: 0,
             visible_rows: DEFAULT_VISIBLE_ROWS,
+            drag_anchor: None,
         }
     }
 }
@@ -951,7 +953,11 @@ impl HexEditor {
         let caret_row = self.caret_row();
         if caret_row >= self.top_row && caret_row < visible_end {
             let row_top = origin.y + (caret_row - self.top_row) as f32 * metrics.row_height;
-            let x = origin.x + metrics.hex_x() + self.nibble.offset() as f32 * cell;
+            let col_in_row = (self.cursor % self.row_bytes.max(1)) as f32;
+            let x = origin.x
+                + metrics.hex_x()
+                + col_in_row * 3.0 * cell
+                + self.nibble.offset() as f32 * cell;
             painter.rect_filled(
                 egui::Rect::from_min_size(
                     egui::pos2(x, row_top),
@@ -968,7 +974,7 @@ impl HexEditor {
                 Rounding::ZERO,
                 theme_selection.stroke,
             );
-            let ax = origin.x + metrics.ascii_x(hex_width) + self.cursor as f32 * cell;
+            let ax = origin.x + metrics.ascii_x(hex_width) + col_in_row * cell;
             painter.rect_filled(
                 egui::Rect::from_min_size(
                     egui::pos2(ax, row_top),
@@ -982,7 +988,7 @@ impl HexEditor {
         // --- pointer -------------------------------------------------------
         let hover = ui.input(|input| input.pointer.hover_pos());
         // The press position is read once for both branches: a click moves the
-        // caret, a drag extends the selection from the same byte.
+        // caret, a drag extends the selection from the drag-start byte.
         let pressed = response
             .clicked()
             .then(|| response.interact_pointer_pos())
@@ -993,6 +999,17 @@ impl HexEditor {
                 // touched is the one that takes the next keystroke.
                 *typed = hit.pane;
                 self.move_to(hit.byte.min(self.data.len()), false);
+                self.drag_anchor = None;
+            }
+        }
+        if response.drag_started() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if let Some(hit) = metrics.hit(pos, origin, self.top_row, hex_width) {
+                    *typed = hit.pane;
+                    let start = hit.byte.min(self.data.len());
+                    self.drag_anchor = Some(start);
+                    self.move_to(start, false);
+                }
             }
         }
         let dragged = response
@@ -1002,16 +1019,27 @@ impl HexEditor {
         if let Some(position) = dragged {
             if let Some(hit) = metrics.hit(position, origin, self.top_row, hex_width) {
                 let byte = hit.byte.min(self.data.len());
-                if !self.has_selection() {
-                    self.begin_selection();
-                }
-                let anchor = self.selected_range().map_or(byte, |(a, _)| a);
+                let anchor = *self.drag_anchor.get_or_insert(byte);
                 self.set_selection(anchor, byte);
             }
         }
+        if response.drag_stopped() {
+            self.drag_anchor = None;
+        }
         let wheel = ui.input(|input| input.raw_scroll_delta.y);
         if wheel != 0.0 && hover.is_some_and(|p| rect.contains(p)) {
-            self.scroll_by((wheel / 40.0).round() as isize);
+            // In egui, positive raw_scroll_delta.y means scroll UP (smaller top_row).
+            let raw_rows = (-wheel / 32.0).round() as isize;
+            let step = if raw_rows == 0 {
+                if wheel > 0.0 {
+                    -1
+                } else {
+                    1
+                }
+            } else {
+                raw_rows
+            };
+            self.scroll_by(step);
             ui.ctx().request_repaint();
         }
 
@@ -1129,7 +1157,8 @@ impl GridMetrics {
             });
         }
         if x < self.hex_x() + hex_width {
-            let index = ((x - self.hex_x()) / (3.0 * self.char_width)).floor() as usize;
+            let index = (((x - self.hex_x()) / (3.0 * self.char_width)).floor() as usize)
+                .min(BYTES_PER_ROW - 1);
             return Some(Hit {
                 byte: row * BYTES_PER_ROW + index,
                 pane: TypedPane::Hex,
@@ -1137,7 +1166,7 @@ impl GridMetrics {
         }
         let ascii_x = self.ascii_x(hex_width);
         if x >= ascii_x && x < ascii_x + self.char_width * BYTES_PER_ROW as f32 {
-            let index = ((x - ascii_x) / self.char_width).floor() as usize;
+            let index = (((x - ascii_x) / self.char_width).floor() as usize).min(BYTES_PER_ROW - 1);
             return Some(Hit {
                 byte: row * BYTES_PER_ROW + index,
                 pane: TypedPane::Ascii,
@@ -1282,6 +1311,19 @@ impl super::CamioApp {
                 copy = Some(self.hex.editor.to_base64());
                 self.hex.note = format!("copied {} byte(s) as base64", self.hex.editor.len());
             }
+            if ui
+                .add_enabled(has_bytes, egui::Button::new("Send to Repeater"))
+                .clicked()
+            {
+                let text = String::from_utf8_lossy(self.hex.editor.bytes()).into_owned();
+                let len = self.hex.editor.len();
+                self.body = text;
+                if let Some(tab) = self.replay_tabs.get_mut(self.replay_active) {
+                    tab.body.clone_from(&self.body);
+                }
+                self.out = Output::Text(format!("Loaded {len} byte(s) into Repeater body."));
+                self.navigate(super::Surface::Replay);
+            }
             if ui.button("Copy selection (ASCII)").clicked() {
                 match self.hex.editor.copy_selection_ascii() {
                     Some(text) => {
@@ -1335,7 +1377,9 @@ impl super::CamioApp {
 
         ui.add_space(6.0);
         let font = egui::FontId::monospace(12.0);
-        let rows = (ui.available_height() / 22.0).clamp(4.0, 40.0) as usize;
+        // Reserve vertical room for the caret status bar + output pane so they
+        // never clip off the bottom of the window.
+        let rows = (((ui.available_height() - 64.0).max(88.0)) / 22.0).clamp(4.0, 28.0) as usize;
         // The widget is a method on the state machine: the panel owns the frame
         // it lives in and how many rows fit, nothing else. The pane is passed by
         // reference so clicking a column switches where the next keystroke lands.

@@ -141,12 +141,74 @@ enum Test {
     },
     /// Field presence (negated when bool is true).
     Exists(bool),
+    /// IPv4/IPv6 CIDR membership (negated when bool is true).
+    Cidr(CidrBlock, bool),
     /// No explicit operator: numeric `eq` if possible, else case-insensitive
     /// contains.
     Default {
         contains_lc: String,
         num: Option<i64>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CidrBlock {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl CidrBlock {
+    fn parse(raw: &str) -> Option<Self> {
+        let (ip_str, prefix_str) = raw.trim().split_once('/')?;
+        let ip_clean = ip_str.trim().trim_start_matches('[').trim_end_matches(']');
+        let prefix: u32 = prefix_str.trim().parse().ok()?;
+        match ip_clean.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(v4) => {
+                if prefix > 32 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                Some(CidrBlock::V4 {
+                    network: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            std::net::IpAddr::V6(v6) => {
+                if prefix > 128 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                Some(CidrBlock::V6 {
+                    network: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    fn contains_host(&self, host: &str) -> bool {
+        let cleaned = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let Ok(ip) = cleaned.parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        match (self, ip) {
+            (CidrBlock::V4 { network, mask }, std::net::IpAddr::V4(v4)) => {
+                (u32::from(v4) & *mask) == *network
+            }
+            (CidrBlock::V6 { network, mask }, std::net::IpAddr::V6(v6)) => {
+                (u128::from(v6) & *mask) == *network
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Whether evaluating `expr` requires message body bytes.
@@ -280,6 +342,8 @@ fn compile_clause(c: &Clause) -> Result<Node, ParseError> {
         Some(Operator::Lte) => Test::Num(Cmp::Lte, require_num(num, c)?),
         Some(Operator::Exists) => Test::Exists(false),
         Some(Operator::Nexists) => Test::Exists(true),
+        Some(Operator::Cidr) => Test::Cidr(parse_cidr(&c.value, c)?, false),
+        Some(Operator::Ncidr) => Test::Cidr(parse_cidr(&c.value, c)?, true),
     };
     Ok(Node::Clause {
         field: c.field.clone(),
@@ -293,6 +357,16 @@ fn require_num(num: Option<i64>, c: &Clause) -> Result<i64, ParseError> {
             "operator on field `{}` needs a numeric value, got `{}`",
             c.field.join("."),
             c.value
+        ),
+    })
+}
+
+fn parse_cidr(raw: &str, c: &Clause) -> Result<CidrBlock, ParseError> {
+    CidrBlock::parse(raw).ok_or_else(|| ParseError {
+        message: format!(
+            "invalid CIDR `{}` for `{}` (expected IPv4/prefix or IPv6/prefix)",
+            raw,
+            c.field.join(".")
         ),
     })
 }
@@ -341,6 +415,15 @@ fn eval(node: &Node, t: &dyn QueryTarget) -> bool {
 fn eval_clause(field: &[String], test: &Test, t: &dyn QueryTarget) -> bool {
     match test {
         Test::Exists(negate) => t.field_exists(field) ^ negate,
+
+        Test::Cidr(block, negate) => {
+            let matched = t
+                .get_str(field)
+                .as_deref()
+                .map(|s| block.contains_host(s))
+                .unwrap_or(false);
+            matched ^ negate
+        }
 
         Test::Contains(needle_lc, negate) => {
             let got = t.get_str(field);

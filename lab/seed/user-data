@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+mkdir -p /mnt/lab
+mount -o ro /dev/vdb /mnt/lab || true
+
+apk update
+apk add --no-cache python3
+
+cat <<'EOF' > /etc/local.d/camio-lab.start
+#!/bin/sh
+mkdir -p /mnt/lab
+mountpoint -q /mnt/lab || mount -o ro /dev/vdb /mnt/lab || true
+pkill -f '/mnt/lab/app.py' || true
+nohup python3 /mnt/lab/app.py >/var/log/camio-lab.log 2>&1 &
+EOF
+chmod +x /etc/local.d/camio-lab.start
+rc-update add local default || true
+/etc/local.d/camio-lab.start
+echo "CAMIO_LAB_READY" > /dev/ttyS0 || true

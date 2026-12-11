@@ -113,6 +113,18 @@ pub fn list(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<TaskRow>> {
     rows.collect()
 }
 
+/// Highest persisted task ID (excluding the legacy reserved proxy sentinel
+/// `9_000_001` so normal task numbering stays contiguous and never collides
+/// with prior sessions after restart).
+pub fn max_id(conn: &Connection) -> rusqlite::Result<i64> {
+    let max: Option<i64> = conn.query_row(
+        "SELECT MAX(id) FROM task_record WHERE id < 9000000",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(max.unwrap_or(0).max(0))
+}
+
 /// Mark every non-terminal record interrupted (plan §4.2 restart
 /// reconciliation). Returns how many records were reconciled.
 pub fn reconcile_interrupted(conn: &Connection, at_ms: i64) -> rusqlite::Result<usize> {
@@ -129,8 +141,17 @@ pub fn reconcile_interrupted(conn: &Connection, at_ms: i64) -> rusqlite::Result<
 
 /// Map a result row to a [`TaskRow`], refusing unknown states.
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
-    let state: String = r.get(2)?;
-    let state = TaskState::parse(&state).unwrap_or(TaskState::Failed);
+    let state_raw: String = r.get(2)?;
+    let state = TaskState::parse(&state_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown task state `{state_raw}`"),
+            )),
+        )
+    })?;
     Ok(TaskRow {
         id: r.get(0)?,
         kind: r.get(1)?,

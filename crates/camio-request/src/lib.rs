@@ -30,6 +30,9 @@
 pub mod budget;
 pub mod connect_guard;
 pub mod engine;
+pub mod measure;
+pub mod session;
+pub mod snippet;
 pub mod spec;
 
 #[cfg(feature = "impersonate")]

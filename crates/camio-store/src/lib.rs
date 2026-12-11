@@ -64,6 +64,7 @@ mod inventory;
 mod projects;
 mod report;
 mod review;
+pub mod scope;
 mod tasks;
 mod workflow;
 mod workspace;
@@ -85,6 +86,10 @@ pub use projects::{
 };
 pub use report::{FindingReport, ReportFormat};
 pub use review::{ReviewCandidate, ReviewCounts, ReviewTask};
+pub use scope::{
+    api_scope_rules, parse_op, scope_rules_status, DbScopeRuleStore, JsonFileStore, RuleSpec,
+    ScopeLive, ScopeRuleRow, ScopeRuleStore, ScopeRulesOp, MAX_EXPRESSION_BYTES, MAX_SCOPE_RULES,
+};
 pub use tasks::TaskRow;
 pub use workflow::{ReviewPlan, ReviewWorkflow, WorkflowVersion, MAX_REVIEW_EXCHANGES};
 pub use workspace::{FindingReview, ReviewState, SavedExchange, SavedQuery, WorkspaceSummary};
@@ -125,7 +130,7 @@ pub fn bounded_limit(raw: Option<u64>, default: usize) -> usize {
     raw.unwrap_or(default).clamp(1, MAX_PAGE_LIMIT as u64) as usize
 }
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// Triage lifecycle for a finding (plan §F14). Additive: the `findings` rows are
 /// untouched; a finding with no row here is treated as `open`.
@@ -309,6 +314,10 @@ impl Store {
             if version < 12 {
                 tx.execute_batch(BASELINE_SCHEMA)
                     .context("creating baseline schema")?;
+            }
+            if version < 13 {
+                tx.execute_batch(scope::SCHEMA)
+                    .context("creating scope-rules schema")?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -522,6 +531,12 @@ impl Store {
     /// Read durable task records, newest first.
     pub fn tasks(&self, limit: i64) -> Result<Vec<TaskRow>> {
         Ok(tasks::list(&self.conn, limit)?)
+    }
+
+    /// Highest durable task ID stored so a new [`TaskManager`] starts above
+    /// prior sessions instead of colliding with historical task rows.
+    pub fn max_task_id(&self) -> Result<i64> {
+        Ok(tasks::max_id(&self.conn)?)
     }
 
     /// Mark records still non-terminal after a restart as interrupted

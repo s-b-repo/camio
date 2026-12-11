@@ -78,8 +78,12 @@ pub struct Launched {
 /// launches gets the same chrome as the fork does.
 pub const CAMIO_USERCHROME_CSS: &str = include_str!("../../../browser/branding/userChrome.css");
 
+/// In-page content CSS for internal pages (`about:newtab`, `about:preferences`,
+/// `about:addons`, `about:config`, `about:support`), styled in Camio Sentinel Blue.
+pub const CAMIO_USERCONTENT_CSS: &str = include_str!("../../../browser/branding/userContent.css");
+
 /// Write the launched profile's files: the fingerprint `user.js` (with legacy
-/// stylesheets enabled) and the Camio `chrome/userChrome.css`.
+/// stylesheets enabled) and the Camio `chrome/userChrome.css` + `chrome/userContent.css`.
 ///
 /// `theme` is the app's *current* theme, and its palette is written into the
 /// browser's chrome: pick "Matrix" in the GUI and the browser's toolbars and
@@ -106,7 +110,32 @@ pub fn write_profile(
     std::fs::create_dir_all(&chrome).map_err(|e| format!("creating {}: {e}", chrome.display()))?;
     std::fs::write(chrome.join("userChrome.css"), themed_userchrome(theme))
         .map_err(|e| format!("writing userChrome.css: {e}"))?;
+    std::fs::write(chrome.join("userContent.css"), themed_usercontent(theme))
+        .map_err(|e| format!("writing userContent.css: {e}"))?;
     Ok(())
+}
+
+/// Render [`CAMIO_USERCONTENT_CSS`] with the active [`Theme`]'s palette variables.
+pub fn themed_usercontent(theme: &crate::theme::Theme) -> String {
+    let mut out = String::with_capacity(CAMIO_USERCONTENT_CSS.len() + 384);
+    out.push_str(CAMIO_USERCONTENT_CSS);
+    out.push_str("\n/* ---- Camio app theme override for content pages ---- */\n:root {\n");
+    out.push_str(&format!("  --camio-ink: {};\n", hex(theme.window)));
+    out.push_str(&format!("  --camio-ink-2: {};\n", hex(theme.window)));
+    out.push_str(&format!("  --camio-surface: {};\n", hex(theme.panel)));
+    out.push_str(&format!("  --camio-text: {};\n", hex(theme.text)));
+    out.push_str(&format!("  --camio-accent: {};\n", hex(theme.accent)));
+    let deep = [
+        (theme.accent[0] as u16 * 3 / 4) as u8,
+        (theme.accent[1] as u16 * 3 / 4) as u8,
+        (theme.accent[2] as u16 * 3 / 4) as u8,
+    ];
+    out.push_str(&format!("  --camio-accent-deep: {};\n", hex(deep)));
+    out.push_str("}\n");
+    if !theme.dark {
+        out.push_str(":root { color-scheme: light; }\n");
+    }
+    out
 }
 
 /// Render a hex `#rrggbb` literal for the browser CSS.

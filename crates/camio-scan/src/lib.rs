@@ -36,10 +36,15 @@ use camio_core::{Finding, HttpExchange, Severity};
 use serde::{Deserialize, Serialize};
 
 pub mod attack_surface;
+pub mod browser_audit;
 mod checks;
 mod review;
 
 pub use attack_surface::{analyze as analyze_attack_surface, AttackSurface};
+pub use browser_audit::{
+    analyze_exchange_framing, analyze_framing, build_clickjacking_poc, parse_dom_inspection,
+    DomForm, DomInput, DomInspection, FramingPosture, FramingVerdict, DOM_INSPECT_JS,
+};
 
 pub use camio_store::MAX_REVIEW_EXCHANGES;
 pub use review::{
@@ -138,7 +143,12 @@ pub fn scan_exchange(ex: &HttpExchange) -> Vec<Finding> {
     let checks = default_checks();
     let mut out = Vec::new();
     for check in &checks {
-        out.extend(check.check(ex));
+        for mut finding in check.check(ex) {
+            if finding.rule.is_none() {
+                finding.rule = Some(check.id().to_string());
+            }
+            out.push(finding);
+        }
     }
     out
 }

@@ -220,6 +220,198 @@ impl WorkflowDoc {
     }
 }
 
+/// One executed workflow step's summary, shared across CLI, web, and native front ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStepLog {
+    pub id: String,
+    pub action: String,
+    pub status: Option<u16>,
+    pub exchange_id: Option<i64>,
+    pub findings: Option<usize>,
+    pub output: Option<String>,
+    pub detail: String,
+}
+
+/// Complete execution result for a validated [`WorkflowDoc`].
+#[derive(Debug, Clone)]
+pub struct WorkflowRunResult {
+    pub name: String,
+    pub steps: Vec<WorkflowStepLog>,
+    pub findings: Vec<camio_core::Finding>,
+}
+
+/// Scope-gated request sender callback used by [`execute_doc`].
+pub type WorkflowSendFn<'a> =
+    &'a dyn Fn(camio_core::HttpRequest) -> Option<camio_core::HttpExchange>;
+
+/// Passive-scan callback used by [`execute_doc`].
+pub type WorkflowPassiveFn<'a> = &'a dyn Fn(&camio_core::HttpExchange) -> Vec<camio_core::Finding>;
+
+/// Active-scan callback used by [`execute_doc`].
+pub type WorkflowActiveFn<'a> =
+    &'a dyn Fn(&camio_core::HttpRequest, WorkflowSendFn<'_>) -> Vec<camio_core::Finding>;
+
+/// Transform callback (`op`, `input`) used by [`execute_doc`].
+pub type WorkflowTransformFn<'a> = &'a dyn Fn(&str, &str) -> Result<String, String>;
+
+/// Execute a validated [`WorkflowDoc`] using caller-supplied scope-gated request,
+/// passive-scan, active-scan, and transform handlers so all front ends share one
+/// forward-only execution path without pulling scan crates into `camio-automate`.
+pub fn execute_doc(
+    doc: &WorkflowDoc,
+    send: WorkflowSendFn<'_>,
+    passive_scan: WorkflowPassiveFn<'_>,
+    active_scan: WorkflowActiveFn<'_>,
+    transform: WorkflowTransformFn<'_>,
+) -> Result<WorkflowRunResult, String> {
+    use std::collections::HashMap;
+
+    if let Err(errs) = doc.validate() {
+        return Err(format!("workflow invalid: {}", errs.join("; ")));
+    }
+
+    enum StepOut {
+        Exchange(Box<camio_core::HttpExchange>),
+        Text(String),
+    }
+
+    let mut outputs: HashMap<String, StepOut> = HashMap::new();
+    let mut findings: Vec<camio_core::Finding> = Vec::new();
+    let mut steps: Vec<WorkflowStepLog> = Vec::new();
+
+    for step in &doc.steps {
+        let log = match &step.action {
+            Action::Request {
+                url,
+                method,
+                headers,
+                body,
+            } => {
+                let mut req = camio_core::HttpRequest::get(url);
+                req.method = if method.trim().is_empty() {
+                    "GET".into()
+                } else {
+                    method.trim().to_string()
+                };
+                for h in headers {
+                    if let Some((n, v)) = h.split_once(':') {
+                        req.headers.push(n.trim().to_string(), v.trim().to_string());
+                    }
+                }
+                if let Some(b) = body {
+                    req.body = camio_core::Body::from_text(b.clone());
+                }
+                match send(req) {
+                    Some(ex) => {
+                        let status = ex.response.as_ref().map(|r| r.status);
+                        let eid = ex.id.0;
+                        outputs.insert(step.id.clone(), StepOut::Exchange(Box::new(ex)));
+                        WorkflowStepLog {
+                            id: step.id.clone(),
+                            action: "request".into(),
+                            status,
+                            exchange_id: Some(eid),
+                            findings: None,
+                            output: None,
+                            detail: format!(
+                                "HTTP {}",
+                                status
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "no response".into())
+                            ),
+                        }
+                    }
+                    None => WorkflowStepLog {
+                        id: step.id.clone(),
+                        action: "request".into(),
+                        status: None,
+                        exchange_id: None,
+                        findings: None,
+                        output: None,
+                        detail: "skipped (out of scope or send failed)".into(),
+                    },
+                }
+            }
+            Action::PassiveScan { on } => match outputs.get(on) {
+                Some(StepOut::Exchange(ex)) => {
+                    let found = passive_scan(ex);
+                    let n = found.len();
+                    findings.extend(found);
+                    WorkflowStepLog {
+                        id: step.id.clone(),
+                        action: "passive_scan".into(),
+                        status: None,
+                        exchange_id: None,
+                        findings: Some(n),
+                        output: None,
+                        detail: format!("{n} passive finding(s) on `{on}`"),
+                    }
+                }
+                _ => return Err(format!("step `{}`: `{on}` produced no response", step.id)),
+            },
+            Action::ActiveScan { url } => {
+                let base = camio_core::HttpRequest::get(url);
+                let found = active_scan(&base, send);
+                let n = found.len();
+                findings.extend(found);
+                WorkflowStepLog {
+                    id: step.id.clone(),
+                    action: "active_scan".into(),
+                    status: None,
+                    exchange_id: None,
+                    findings: Some(n),
+                    output: None,
+                    detail: format!("{n} active finding(s) on {url}"),
+                }
+            }
+            Action::Transform { input, op } => {
+                let resolved = match parse_reference(input) {
+                    Some((ref_id, field)) => match outputs.get(ref_id) {
+                        Some(StepOut::Exchange(ex)) => match field {
+                            "url" => ex.request.url.clone(),
+                            "status" => ex
+                                .response
+                                .as_ref()
+                                .map(|r| r.status.to_string())
+                                .unwrap_or_default(),
+                            "body" => ex
+                                .response
+                                .as_ref()
+                                .map(|r| r.body.as_text().into_owned())
+                                .unwrap_or_default(),
+                            other => return Err(format!("unknown exchange field `{other}`")),
+                        },
+                        Some(StepOut::Text(t)) => match field {
+                            "value" => t.clone(),
+                            other => return Err(format!("unknown transform field `{other}`")),
+                        },
+                        None => return Err(format!("referenced step `{ref_id}` did not run")),
+                    },
+                    None => input.clone(),
+                };
+                let text = transform(op, &resolved)?;
+                outputs.insert(step.id.clone(), StepOut::Text(text.clone()));
+                WorkflowStepLog {
+                    id: step.id.clone(),
+                    action: "transform".into(),
+                    status: None,
+                    exchange_id: None,
+                    findings: None,
+                    output: Some(text.chars().take(500).collect()),
+                    detail: format!("{op} -> {} char(s)", text.len()),
+                }
+            }
+        };
+        steps.push(log);
+    }
+
+    Ok(WorkflowRunResult {
+        name: doc.name.clone(),
+        steps,
+        findings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +624,40 @@ mod tests {
             .unwrap_err()
             .iter()
             .any(|e| e.contains("duplicate step id")));
+    }
+
+    #[test]
+    fn execute_doc_runs_request_and_transform_steps_in_order() {
+        let d = doc(vec![
+            step("seed", req("https://x.test/")),
+            step(
+                "enc",
+                Action::Transform {
+                    input: "$seed.status".into(),
+                    op: "base64-encode".into(),
+                },
+            ),
+        ]);
+        let run = execute_doc(
+            &d,
+            &|request| {
+                let mut ex = camio_core::HttpExchange::new(request, camio_core::Source::Automate);
+                ex.response = Some(camio_core::HttpResponse {
+                    status: 204,
+                    version: camio_core::HttpVersion::Http11,
+                    headers: camio_core::HeaderList::new(),
+                    body: camio_core::Body::empty(),
+                    reason: None,
+                });
+                Some(ex)
+            },
+            &|_ex| vec![],
+            &|_req, _send| vec![],
+            &|_op, input| Ok(format!("t:{input}")),
+        )
+        .expect("workflow execution succeeds");
+        assert_eq!(run.steps.len(), 2);
+        assert_eq!(run.steps[0].status, Some(204));
+        assert_eq!(run.steps[1].output.as_deref(), Some("t:204"));
     }
 }

@@ -19,6 +19,7 @@ mod hexedit;
 mod inventory;
 mod offensive;
 mod organize;
+mod parity;
 mod profiles;
 mod retest_action;
 mod supply;
@@ -208,6 +209,7 @@ enum Surface {
     Chains,
     Retest,
     Crawl,
+    Assessment,
     Dast,
     WorkflowBuilder,
     Combo,
@@ -224,6 +226,9 @@ enum Surface {
     // scope/policy gate — see `hexedit` and `workflow_canvas`.
     HexEditor,
     WorkflowCanvas,
+    Oast,
+    Backup,
+    Projects,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -259,15 +264,56 @@ enum MrTarget {
     Method,
     Body,
     Header,
+    RespHeader,
+    RespBody,
+    RespReason,
 }
 
 impl MrTarget {
+    const ALL: [Self; 7] = [
+        Self::Url,
+        Self::Method,
+        Self::Body,
+        Self::Header,
+        Self::RespHeader,
+        Self::RespBody,
+        Self::RespReason,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             MrTarget::Url => "url",
             MrTarget::Method => "method",
             MrTarget::Body => "body",
             MrTarget::Header => "header",
+            MrTarget::RespHeader => "resp-header",
+            MrTarget::RespBody => "resp-body",
+            MrTarget::RespReason => "status-reason",
+        }
+    }
+
+    fn needs_header_name(self) -> bool {
+        matches!(self, Self::Header | Self::RespHeader)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RespView {
+    Pretty,
+    Headers,
+    Raw,
+    Hex,
+}
+
+impl RespView {
+    const ALL: [Self; 4] = [Self::Pretty, Self::Headers, Self::Raw, Self::Hex];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pretty => "Pretty",
+            Self::Headers => "Headers",
+            Self::Raw => "Raw",
+            Self::Hex => "Hex",
         }
     }
 }
@@ -298,6 +344,14 @@ struct ReplayTab {
     headers: String,
     body: String,
     response: String,
+    last_status: Option<u16>,
+    last_reason: String,
+    last_len: usize,
+    last_ms: i64,
+    last_id: Option<i64>,
+    last_headers: Vec<(String, String)>,
+    last_body: String,
+    resp_view: RespView,
 }
 
 impl Default for ReplayTab {
@@ -309,6 +363,14 @@ impl Default for ReplayTab {
             headers: String::new(),
             body: String::new(),
             response: String::new(),
+            last_status: None,
+            last_reason: String::new(),
+            last_len: 0,
+            last_ms: 0,
+            last_id: None,
+            last_headers: Vec::new(),
+            last_body: String::new(),
+            resp_view: RespView::Pretty,
         }
     }
 }
@@ -333,6 +395,8 @@ struct CamioApp {
     utility: utility::UtilityPane,
     offensive: offensive::OffensivePane,
     supply: supply::SupplyPane,
+    parity: parity::ParityPane,
+    scope_live: camio_store::ScopeLive,
     // request builder & tabbed Repeater
     url: String,
     method: String,
@@ -352,11 +416,19 @@ struct CamioApp {
     seq_text: String,
     cmp_a: String,
     cmp_b: String,
+    // navigation rail
+    nav_rail_open: bool,
+    nav_filter: String,
+    collapsed_groups: std::collections::HashSet<&'static str>,
     // match & replace
     mr_target: MrTarget,
     mr_header: String,
     mr_find: String,
     mr_replace: String,
+    mr_rules: Vec<MatchReplaceRule>,
+    // ws frame discovery (F10)
+    ws_discover_payload: String,
+    ws_discover_from_server: bool,
     // fuzz
     attack: AttackKind,
     payloads: String,
@@ -391,6 +463,8 @@ struct CamioApp {
     active_pending: Option<mpsc::Receiver<Result<Vec<camio_core::Finding>, String>>>,
     // autopilot
     ap_fuzz: bool,
+    // full assessment: the crawl budget of the site sweep
+    sweep_pages: usize,
     // report export (0=md, 1=json, 2=html, 3=sarif)
     report_fmt: usize,
     // nuclei (external) runner, as a tracked background task
@@ -463,6 +537,25 @@ impl CamioApp {
             .unwrap_or(Surface::Status);
         // The durable task sink writes to the same workspace DB the UI reads.
         let task_sink_db = cfg.db.clone();
+        let scope_store: std::sync::Arc<dyn camio_store::scope::ScopeRuleStore> =
+            std::sync::Arc::new(camio_store::DbScopeRuleStore::new(&cfg.db));
+        let scope_live = match camio_store::ScopeLive::load(&cfg.scope, scope_store) {
+            Ok(live) => live,
+            Err(e) => {
+                let note = format!("could not load DB scope rules ({e}); using fallback scope");
+                *engine_error.get_or_insert(String::new()) = note;
+                let fallback_path = std::env::temp_dir().join(format!(
+                    "camio-app-scope-fallback-{}.json",
+                    std::process::id()
+                ));
+                let fallback_store: std::sync::Arc<dyn camio_store::scope::ScopeRuleStore> =
+                    std::sync::Arc::new(camio_store::JsonFileStore::beside_db(&fallback_path));
+                camio_store::ScopeLive::load(&cfg.scope, fallback_store)
+                    .expect("fallback JsonFileStore scope load should succeed")
+            }
+        };
+        let mut cfg = cfg;
+        cfg.scope = scope_live.snapshot();
         let mut app = CamioApp {
             cfg,
             engine,
@@ -478,6 +571,8 @@ impl CamioApp {
             utility: utility::UtilityPane::default(),
             offensive: offensive::OffensivePane::default(),
             supply: supply::SupplyPane::default(),
+            parity: parity::ParityPane::default(),
+            scope_live,
             workflows: workflows::WorkflowView::default(),
             url: String::new(),
             method: "GET".to_string(),
@@ -499,6 +594,12 @@ impl CamioApp {
             mr_header: "User-Agent".to_string(),
             mr_find: String::new(),
             mr_replace: String::new(),
+            nav_rail_open: true,
+            nav_filter: String::new(),
+            collapsed_groups: std::collections::HashSet::new(),
+            mr_rules: Vec::new(),
+            ws_discover_payload: String::new(),
+            ws_discover_from_server: false,
             attack: AttackKind::Sniper,
             payloads: "sqli".to_string(),
             budget: "200".to_string(),
@@ -542,6 +643,7 @@ impl CamioApp {
             active_save: true,
             active_pending: None,
             ap_fuzz: false,
+            sweep_pages: 50,
             report_fmt: 0,
             nuclei_url: String::new(),
             // Background tasks are durable (plan §4.2): their records mirror
@@ -735,34 +837,72 @@ impl CamioApp {
             Output::Text(serde_json::to_string_pretty(&report).unwrap_or_else(|e| e.to_string()));
     }
 
+    fn build_mr_rule(&self) -> Result<MatchReplaceRule, String> {
+        let target = match self.mr_target {
+            MrTarget::Url => MatchTarget::Url,
+            MrTarget::Method => MatchTarget::Method,
+            MrTarget::Body => MatchTarget::RequestBody,
+            MrTarget::Header => MatchTarget::RequestHeader(self.mr_header.trim().to_string()),
+            MrTarget::RespHeader => MatchTarget::ResponseHeader(self.mr_header.trim().to_string()),
+            MrTarget::RespBody => MatchTarget::ResponseBody,
+            MrTarget::RespReason => MatchTarget::ResponseReason,
+        };
+        MatchReplaceRule::literal(
+            format!("ui-{}", self.mr_target.label()),
+            target,
+            self.mr_find.clone(),
+            self.mr_replace.clone(),
+            None,
+        )
+        .map_err(|e| camio_core::error_text(&e))
+    }
+
+    fn apply_matchreplace(&self) -> Result<(usize, String, HttpRequest), String> {
+        let rule = self.build_mr_rule()?;
+        let mut req = self.built_request()?;
+        let before = req.raw();
+        let mut set = RuleSet::new();
+        for r in &self.mr_rules {
+            set.push(r.clone());
+        }
+        set.push(rule);
+        let n = set.apply_to_request(&mut req);
+        Ok((n, before, req))
+    }
+
     fn run_matchreplace(&mut self) {
-        let res = (|| {
-            let target = match self.mr_target {
-                MrTarget::Url => MatchTarget::Url,
-                MrTarget::Method => MatchTarget::Method,
-                MrTarget::Body => MatchTarget::RequestBody,
-                MrTarget::Header => MatchTarget::RequestHeader(self.mr_header.trim().to_string()),
-            };
-            let rule = MatchReplaceRule::literal(
-                "ui",
-                target,
-                self.mr_find.clone(),
-                self.mr_replace.clone(),
-                None,
-            )
-            .map_err(|e| camio_core::error_text(&e))?;
-            let mut req = self.built_request()?;
-            let before = req.raw();
-            let n = RuleSet::new().with(rule).apply_to_request(&mut req);
-            Ok::<_, String>(format!(
+        self.out = match self.apply_matchreplace() {
+            Ok((n, before, req)) => Output::Text(format!(
                 "applied {n} rule(s)\n\n--- before ---\n{before}\n--- after ---\n{}",
                 req.raw()
-            ))
-        })();
-        self.out = match res {
-            Ok(t) => Output::Text(t),
+            )),
             Err(e) => Output::Error(e),
         };
+    }
+
+    fn send_matchreplace_to_repeater(&mut self) {
+        match self.apply_matchreplace() {
+            Ok((n, _before, req)) => {
+                self.method.clone_from(&req.method);
+                self.url.clone_from(&req.url);
+                self.headers = req
+                    .headers
+                    .iter()
+                    .map(|h| format!("{}: {}", h.name, h.value))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.body = req.body.as_text().into_owned();
+                if let Some(tab) = self.replay_tabs.get_mut(self.replay_active) {
+                    tab.method.clone_from(&self.method);
+                    tab.url.clone_from(&self.url);
+                    tab.headers.clone_from(&self.headers);
+                    tab.body.clone_from(&self.body);
+                }
+                self.out = Output::Text(format!("Applied {n} rule(s) -> loaded into Repeater."));
+                self.navigate(Surface::Replay);
+            }
+            Err(e) => self.out = Output::Error(e),
+        }
     }
 
     fn run_discover(&mut self) {
@@ -787,16 +927,56 @@ impl CamioApp {
         };
     }
 
-    fn run_scope(&mut self) {
-        if self.url.trim().is_empty() {
-            self.out = Output::Error("enter a URL".into());
+    fn run_ws_discover(&mut self) {
+        let payload = self.ws_discover_payload.trim().to_string();
+        if payload.is_empty() {
+            self.out = Output::Error("paste a WebSocket frame payload first".into());
             return;
         }
-        let d = self.cfg.scope.decide(&HttpExchange::new(
-            HttpRequest::get(self.url.trim()),
-            Source::Replay,
-        ));
-        self.out = Output::Text(format!("{}  ->  {}", self.url.trim(), d.as_str()));
+        let msg = camio_automate::ws_inputs::WsMessage::text(payload, self.ws_discover_from_server);
+        let inputs = camio_automate::ws_inputs::collect_ws_inputs(&[msg]);
+        self.out = Output::Table {
+            cols: vec!["Kind".into(), "Path".into(), "Preview".into()],
+            rows: inputs
+                .inputs()
+                .iter()
+                .map(|i| vec![format!("{:?}", i.kind), i.path.clone(), i.preview.clone()])
+                .collect(),
+        };
+    }
+
+    /// Decide the shared live scope for `url` and report it.
+    ///
+    /// The Repeater's own **Check scope** button evaluates whatever is in its
+    /// URL field ([`Self::run_scope`]); the Scope surface evaluates the field it
+    /// owns, so a target can be checked *before* it is pasted anywhere else —
+    /// which is the point of a scope check. Both answer from the same live
+    /// handle every send decides with (plan §16), so the answer is what the next
+    /// request will actually be told.
+    ///
+    /// An unparseable or blank URL is a validation error, not a scope decision:
+    /// `decide` would report it as `blocked`, which tells the operator their
+    /// target is dangerous when the field is simply empty.
+    /// Visible crate-wide (private-to-the-root is enough: every surface module is a
+    /// descendant of the crate root), which is how `parity`'s Scope field calls it.
+    fn run_scope_for(&mut self, url: &str) {
+        let url = url.trim();
+        if url.is_empty() {
+            self.out = Output::Error("enter a URL to check against the scope".into());
+            return;
+        }
+        let request = HttpRequest::get(url);
+        let decision = self
+            .scope_live
+            .decide(&HttpExchange::new(request.clone(), Source::Replay));
+        self.out = Output::Text(format!("{}  ->  {}", url, decision.as_str()));
+    }
+
+    fn run_scope(&mut self) {
+        // Cloned because the caller hands over `&mut self` while the answer is
+        // produced from a field of it.
+        let url = self.url.clone();
+        self.run_scope_for(&url);
     }
 
     fn run_payloads(&mut self) {
@@ -972,15 +1152,12 @@ impl CamioApp {
             let plan = camio_automate::plan(&campaign).map_err(|e| camio_core::error_text(&e))?;
             let clean = strip_clean(&base);
             let decision = self
-                .cfg
-                .scope
+                .scope_live
                 .decide(&HttpExchange::new(clean.clone(), Source::Automate));
-            match self.cfg.policy.gate_action_with(
-                ActionClass::Active,
-                &self.cfg.scope,
-                decision,
-                self.confirm,
-            ) {
+            match self
+                .scope_live
+                .gate(&self.cfg.policy, decision, self.confirm)
+            {
                 PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
                 PolicyOutcome::NeedsConfirmation(r) => {
                     return Err(format!(
@@ -1014,8 +1191,7 @@ impl CamioApp {
             let mut unstored = 0usize;
             for g in &generated {
                 if !self
-                    .cfg
-                    .scope
+                    .scope_live
                     .decide(&HttpExchange::new(g.request.clone(), Source::Automate))
                     .is_sendable()
                 {
@@ -1050,20 +1226,34 @@ impl CamioApp {
                     results.len()
                 );
             }
-            Ok::<_, String>(camio_automate::classify(&results, baseline.as_ref(), None))
+            let classified = camio_automate::classify(&results, baseline.as_ref(), None);
+            let greps = if self.parity.fuzz_grep.trim().is_empty() {
+                None
+            } else {
+                Some(camio_automate::grep_extract(
+                    &results,
+                    self.parity.fuzz_grep.trim(),
+                )?)
+            };
+            Ok::<_, String>((classified, greps))
         })();
         self.out = match res {
-            Ok(rows) => Output::Table {
-                cols: vec![
+            Ok((rows, greps)) => {
+                let clusters = camio_automate::cluster_results(&rows);
+                let mut cols = vec![
                     "Code".into(),
                     "Len".into(),
                     "Flags".into(),
                     "Payload".into(),
-                ],
-                rows: rows
+                ];
+                if greps.is_some() {
+                    cols.push("Grep".into());
+                }
+                let table_rows = rows
                     .iter()
-                    .map(|r| {
-                        vec![
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let mut cells = vec![
                             r.status
                                 .map(|s| s.to_string())
                                 .unwrap_or_else(|| "-".into()),
@@ -1072,20 +1262,35 @@ impl CamioApp {
                                 .unwrap_or_else(|| "-".into()),
                             r.flags.join(","),
                             r.payloads.join(" | "),
-                        ]
+                        ];
+                        if let Some(ref g) = greps {
+                            cells.push(
+                                g.get(i)
+                                    .and_then(|v| v.clone())
+                                    .unwrap_or_else(|| "-".into()),
+                            );
+                        }
+                        cells
                     })
-                    .collect(),
-            },
+                    .collect();
+                self.parity.last_clusters = clusters;
+                Output::Table {
+                    cols,
+                    rows: table_rows,
+                }
+            }
             Err(e) => Output::Error(e),
         };
     }
 
     fn run_send(&mut self) {
         let res = (|| {
-            let req = self.built_request()?;
+            let mut req = self.built_request()?;
+            if self.parity.use_session {
+                self.parity.session_jar.apply_to_request(&mut req);
+            }
             let decision = self
-                .cfg
-                .scope
+                .scope_live
                 .decide(&HttpExchange::new(req.clone(), Source::Replay));
             match self
                 .cfg
@@ -1103,28 +1308,51 @@ impl CamioApp {
                         .engine
                         .send(req, Source::Replay)
                         .map_err(|e| format!("send failed: {e}"))?;
+                    if self.parity.use_session {
+                        self.parity.session_jar.capture_from_exchange(&ex);
+                    }
                     let id = self.open()?.insert(&ex).ok().map(|i| i.0);
                     let resp = ex.response.as_ref();
+                    let last_status = resp.map(|r| r.status);
+                    let last_reason = resp.and_then(|r| r.reason.clone()).unwrap_or_default();
+                    let last_len = resp.map(|r| r.body.len()).unwrap_or(0);
+                    let last_ms = ex.timings.map(|t| t.roundtrip_ms).unwrap_or(0);
+                    let last_headers: Vec<(String, String)> = resp
+                        .map(|r| {
+                            r.headers
+                                .iter()
+                                .map(|h| (h.name.clone(), h.value.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let last_body = resp
+                        .map(|r| r.body.as_text().chars().take(20000).collect::<String>())
+                        .unwrap_or_default();
                     let formatted = format!(
                         "{} {}  ({} bytes, {} ms, stored #{})\n\n{}\n\n{}",
-                        resp.map(|r| r.status.to_string())
+                        last_status
+                            .map(|s| s.to_string())
                             .unwrap_or_else(|| "-".into()),
-                        resp.and_then(|r| r.reason.clone()).unwrap_or_default(),
-                        resp.map(|r| r.body.len()).unwrap_or(0),
-                        ex.timings.map(|t| t.roundtrip_ms).unwrap_or(0),
+                        last_reason,
+                        last_len,
+                        last_ms,
                         id.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
-                        resp.map(|r| r
-                            .headers
+                        last_headers
                             .iter()
-                            .map(|h| format!("{}: {}", h.name, h.value))
+                            .map(|(n, v)| format!("{n}: {v}"))
                             .collect::<Vec<_>>()
-                            .join("\n"))
-                            .unwrap_or_default(),
-                        resp.map(|r| r.body.as_text().chars().take(20000).collect::<String>())
-                            .unwrap_or_default(),
+                            .join("\n"),
+                        last_body,
                     );
                     if let Some(tab) = self.replay_tabs.get_mut(self.replay_active) {
                         tab.response = formatted.clone();
+                        tab.last_status = last_status;
+                        tab.last_reason = last_reason;
+                        tab.last_len = last_len;
+                        tab.last_ms = last_ms;
+                        tab.last_id = id;
+                        tab.last_headers = last_headers;
+                        tab.last_body = last_body;
                     }
                     Ok(formatted)
                 }
@@ -1195,45 +1423,133 @@ impl CamioApp {
 
     // --- UI ----------------------------------------------------------------
 
-    /// The Burp-style horizontal tool tab bar (top of the window). Groups are
-    /// laid out left-to-right with a thin separator between them; the active tab
-    /// is accent-coloured with an underline, like Burp Suite's tool tabs.
+    /// Compact single-row core workflow bar (keeps vertical workspace clean;
+    /// the full 62-tool directory lives in `rail_ui` on the left).
     fn nav_ui(&mut self, ui: &mut egui::Ui) {
         let accent = self.theme.accent_color();
+        const QUICK_TABS: &[(Surface, &str)] = &[
+            (Surface::Status, "Dashboard"),
+            (Surface::Sitemap, "Target"),
+            (Surface::Proxy, "Proxy"),
+            (Surface::Replay, "Repeater"),
+            (Surface::Fuzz, "Intruder"),
+            (Surface::Scan, "Scanner"),
+            (Surface::Findings, "Findings"),
+            (Surface::Browser, "Browser"),
+            (Surface::Projects, "Projects"),
+            (Surface::Settings, "Settings"),
+        ];
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(3.0, 4.0);
-            for (gi, (_group, items)) in workbench::NAV.iter().enumerate() {
-                if gi > 0 {
-                    ui.add_space(5.0);
-                    ui.separator();
-                    ui.add_space(5.0);
-                }
-                for (surface, label) in *items {
-                    let active = self.surface == *surface;
-                    let color = if active {
-                        accent
-                    } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    let resp = ui.selectable_label(
-                        active,
-                        egui::RichText::new(*label).color(color).size(13.5),
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            if ui
+                .selectable_label(self.nav_rail_open, "☰ Tools")
+                .on_hover_text("Toggle full tools rail")
+                .clicked()
+            {
+                self.nav_rail_open = !self.nav_rail_open;
+            }
+            ui.separator();
+            for (surface, label) in QUICK_TABS {
+                let active = self.surface == *surface;
+                let color = if active {
+                    accent
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                let resp = ui
+                    .selectable_label(active, egui::RichText::new(*label).color(color).size(13.5));
+                if active {
+                    let r = resp.rect;
+                    ui.painter().hline(
+                        r.x_range(),
+                        r.bottom() + 1.0,
+                        egui::Stroke::new(2.0_f32, accent),
                     );
-                    if active {
-                        // Burp-style active-tab underline.
-                        let r = resp.rect;
-                        ui.painter().hline(
-                            r.x_range(),
-                            r.bottom() + 1.0,
-                            egui::Stroke::new(2.0_f32, accent),
-                        );
-                    }
-                    if resp.clicked() {
-                        self.navigate(*surface);
-                    }
+                }
+                if resp.clicked() {
+                    self.navigate(*surface);
                 }
             }
         });
+    }
+
+    /// Filterable left navigation rail over every group/tool in `workbench::NAV`.
+    fn rail_ui(&mut self, ui: &mut egui::Ui) {
+        let accent = self.theme.accent_color();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.nav_filter)
+                    .hint_text("Filter 62 tools…")
+                    .desired_width((ui.available_width() - 28.0).max(90.0)),
+            );
+            if !self.nav_filter.is_empty() && ui.small_button("×").clicked() {
+                self.nav_filter.clear();
+            }
+        });
+        ui.add_space(4.0);
+        let q = self.nav_filter.trim().to_ascii_lowercase();
+        let mut clicked: Option<Surface> = None;
+        let mut toggle_group: Option<&'static str> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("left-tools-rail")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (group, items) in workbench::NAV {
+                    let matches: Vec<(Surface, &str)> = if q.is_empty() {
+                        items.to_vec()
+                    } else {
+                        items
+                            .iter()
+                            .copied()
+                            .filter(|(_, label)| {
+                                label.to_ascii_lowercase().contains(&q)
+                                    || group.to_ascii_lowercase().contains(&q)
+                            })
+                            .collect()
+                    };
+                    if matches.is_empty() {
+                        continue;
+                    }
+                    let collapsed = q.is_empty() && self.collapsed_groups.contains(group);
+                    let arrow = if collapsed { "▸" } else { "▾" };
+                    ui.add_space(3.0);
+                    if ui
+                        .selectable_label(
+                            false,
+                            egui::RichText::new(format!("{arrow} {group} ({})", matches.len()))
+                                .small()
+                                .strong()
+                                .weak(),
+                        )
+                        .clicked()
+                    {
+                        toggle_group = Some(*group);
+                    }
+                    if !collapsed {
+                        for (surface, label) in matches {
+                            let active = self.surface == surface;
+                            let text = if active {
+                                egui::RichText::new(format!("  {label}"))
+                                    .color(accent)
+                                    .strong()
+                            } else {
+                                egui::RichText::new(format!("  {label}"))
+                            };
+                            if ui.selectable_label(active, text).clicked() {
+                                clicked = Some(surface);
+                            }
+                        }
+                    }
+                }
+            });
+        if let Some(group) = toggle_group {
+            if !self.collapsed_groups.insert(group) {
+                self.collapsed_groups.remove(group);
+            }
+        }
+        if let Some(surface) = clicked {
+            self.navigate(surface);
+        }
     }
 
     fn central_ui(&mut self, ui: &mut egui::Ui) {
@@ -1261,6 +1577,10 @@ impl CamioApp {
                 | Surface::Baseline
                 | Surface::Label
                 | Surface::Audit
+                | Surface::Scope
+                | Surface::Oast
+                | Surface::Backup
+                | Surface::Projects
         ) {
             egui::ScrollArea::vertical()
                 .id_salt(surface)
@@ -1291,6 +1611,10 @@ impl CamioApp {
                         Surface::Baseline => self.baseline_surface(ui),
                         Surface::Label => self.label_surface(ui),
                         Surface::Audit => self.audit_surface(ui),
+                        Surface::Scope => self.scope_surface(ui),
+                        Surface::Oast => self.oast_surface(ui),
+                        Surface::Backup => self.backup_surface(ui),
+                        Surface::Projects => self.projects_surface(ui),
                         // The remaining surfaces are rendered by the second
                         // match below; the two matches split the enum, so this
                         // arm cannot be exhaustive. Rendering nothing beats
@@ -1301,170 +1625,185 @@ impl CamioApp {
                 });
             return;
         }
-        match surface {
-            Surface::Fingerprint => self.fingerprint_surface(ui),
-            Surface::Sitemap => {
-                ui.heading("Site map");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("filter (CamioQL, optional)")
-                        .desired_width(f32::INFINITY),
-                );
-                if ui.button("Build").clicked() {
-                    self.run_sitemap();
+        let needs_outer_scroll = !matches!(surface, Surface::HexEditor | Surface::WorkflowCanvas);
+        let render_body = |this: &mut Self, ui: &mut egui::Ui| {
+            match surface {
+                Surface::Fingerprint => this.fingerprint_surface(ui),
+                Surface::Sitemap => {
+                    ui.heading("Site map");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut this.query)
+                            .hint_text("filter (CamioQL, optional)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Build").clicked() {
+                        this.run_sitemap();
+                    }
                 }
-            }
-            Surface::Replay => self.replay_surface(ui),
-            Surface::Discover => {
-                ui.heading("Discover inputs");
-                self.request_builder(ui);
-                if ui.button("Discover").clicked() {
-                    self.run_discover();
+                Surface::Replay => this.replay_surface(ui),
+                Surface::Discover => {
+                    ui.heading("Discover inputs");
+                    this.request_builder(ui);
+                    if ui.button("Discover HTTP inputs").clicked() {
+                        this.run_discover();
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.heading("WebSocket Frame Discovery (F10)");
+                    ui.label("Extract JSON paths, form keys, and nested fields from a WebSocket text frame payload.");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut this.ws_discover_payload)
+                            .hint_text(r#"{"action":"transfer","amount":100,"token":"abc"}"#)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(4),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut this.ws_discover_from_server, "from_server frame");
+                        if ui.button("Discover WS inputs").clicked() {
+                            this.run_ws_discover();
+                        }
+                    });
                 }
-            }
-            Surface::Fuzz => self.fuzz_surface(ui),
-            Surface::Macro => self.macro_surface(ui),
-            Surface::Convert => {
-                ui.heading("Convert");
-                ui.label("Pipeline runs left-to-right, e.g. base64,gzip or base64-decode.");
-                ui.label("Input");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.convert_in).desired_width(f32::INFINITY),
-                );
-                ui.label("Steps");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.convert_steps)
-                        .desired_width(f32::INFINITY),
-                );
-                if ui.button("Apply").clicked() {
-                    self.run_convert();
+                Surface::Fuzz => this.fuzz_surface(ui),
+                Surface::Macro => this.macro_surface(ui),
+                Surface::Convert => {
+                    ui.heading("Convert");
+                    ui.label("Pipeline runs left-to-right, e.g. base64,gzip or base64-decode.");
+                    ui.label("Input");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut this.convert_in)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label("Steps");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut this.convert_steps)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Apply").clicked() {
+                        this.run_convert();
+                    }
                 }
-            }
-            Surface::Comparer => {
-                ui.heading("Comparer");
-                ui.label("Byte/line diff between two blobs.");
-                ui.label("A");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.cmp_a)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(5),
-                );
-                ui.label("B");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.cmp_b)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(5),
-                );
-                if ui.button("Diff").clicked() {
-                    self.run_compare();
+                Surface::Comparer => {
+                    ui.heading("Comparer");
+                    ui.label("Byte/line diff between two blobs.");
+                    ui.label("A");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut this.cmp_a)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(5),
+                    );
+                    ui.label("B");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut this.cmp_b)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(5),
+                    );
+                    if ui.button("Diff").clicked() {
+                        this.run_compare();
+                    }
                 }
-            }
-            Surface::Jwt => {
-                ui.heading("JWT decode");
-                ui.label("Decodes header + payload. The signature is NOT verified.");
-                ui.add(egui::TextEdit::multiline(&mut self.jwt_token).desired_width(f32::INFINITY));
-                if ui.button("Decode").clicked() {
-                    self.run_jwt();
+                Surface::Jwt => {
+                    ui.heading("JWT decode");
+                    ui.label("Decodes header + payload. The signature is NOT verified.");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut this.jwt_token).desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Decode").clicked() {
+                        this.run_jwt();
+                    }
                 }
-            }
-            Surface::Sequencer => {
-                ui.heading("Sequencer");
-                ui.label("Token randomness estimate (one sample per line). Statistical estimate, not a proof.");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.seq_text)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(8),
-                );
-                if ui.button("Analyze").clicked() {
-                    self.run_sequencer();
+                Surface::Sequencer => {
+                    ui.heading("Sequencer");
+                    ui.label("Token randomness estimate (one sample per line). Statistical estimate, not a proof.");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut this.seq_text)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(8),
+                    );
+                    if ui.button("Analyze").clicked() {
+                        this.run_sequencer();
+                    }
                 }
-            }
-            Surface::MatchReplace => self.matchreplace_surface(ui),
-            Surface::Scope => {
-                ui.heading("Scope check");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.url)
-                        .hint_text("http://169.254.169.254/")
-                        .desired_width(f32::INFINITY),
-                );
-                if ui.button("Check").clicked() {
-                    self.run_scope();
+                Surface::MatchReplace => this.matchreplace_surface(ui),
+                Surface::Payloads => {
+                    ui.heading("Payloads");
+                    ui.label("Built-in packs — for AUTHORIZED testing only.");
+                    if ui.button("Load").clicked() {
+                        this.run_payloads();
+                    }
                 }
-            }
-            Surface::Payloads => {
-                ui.heading("Payloads");
-                ui.label("Built-in packs — for AUTHORIZED testing only.");
-                if ui.button("Load").clicked() {
-                    self.run_payloads();
+                Surface::Import => {
+                    ui.heading("Import traffic");
+                    ui.label("Preview or store a HAR or Burp items XML archive of up to 4 MiB.");
+                    ui.label("Path");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut this.import_path)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label("…or paste content");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut this.import_content)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(6),
+                    );
+                    ui.checkbox(&mut this.import_save, "store exchanges");
+                    if ui
+                        .add_enabled(
+                            this.archive_pending.is_none(),
+                            egui::Button::new(if this.import_save {
+                                "Import exchanges"
+                            } else {
+                                "Preview archive"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        this.run_import(ui.ctx());
+                    }
                 }
+                Surface::ActiveScan => this.active_scan_surface(ui),
+                Surface::Autopilot => this.autopilot_surface(ui),
+                Surface::AnalyzeJs => this.analyze_js_surface(ui),
+                Surface::Ai => this.ai_surface(ui),
+                Surface::Proxy => this.proxy_surface(ui),
+                Surface::Browser => this.browser_surface(ui),
+                Surface::Profiles => this.profiles_surface(ui),
+                Surface::Plugins => this.plugins_surface(ui),
+                // Ported for native/web parity (plan §7 "no gaps"): the web
+                // workbench had these surfaces and the native app did not.
+                Surface::Chains => this.chains_surface(ui),
+                Surface::Retest => this.retest_surface(ui),
+                Surface::Crawl => this.crawl_surface(ui),
+                Surface::Assessment => this.assessment_surface(ui),
+                Surface::Dast => this.dast_surface(ui),
+                Surface::WorkflowBuilder => this.workflow_builder_surface(ui),
+                Surface::WorkflowCanvas => this.workflow_canvas_surface(ui),
+                Surface::HexEditor => this.hex_editor_surface(ui),
+                Surface::Combo => this.combo_surface(ui),
+                Surface::Encode => this.encode_surface(ui),
+                Surface::EncodeChain => this.encode_chain_surface(ui),
+                Surface::FaviconHash => this.favicon_hash_surface(ui),
+                Surface::Sbom => this.sbom_surface(ui),
+                Surface::UserAgent => this.user_agent_surface(ui),
+                Surface::Captcha => this.captcha_surface(ui),
+                Surface::Pow => this.pow_surface(ui),
+                Surface::Diff => this.diff_surface(ui),
+                _ => {}
             }
-            Surface::Import => {
-                ui.heading("Import traffic");
-                ui.label("Preview or store a HAR or Burp items XML archive of up to 4 MiB.");
-                ui.label("Path");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.import_path).desired_width(f32::INFINITY),
-                );
-                ui.label("…or paste content");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.import_content)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(6),
-                );
-                ui.checkbox(&mut self.import_save, "store exchanges");
-                if ui
-                    .add_enabled(
-                        self.archive_pending.is_none(),
-                        egui::Button::new(if self.import_save {
-                            "Import exchanges"
-                        } else {
-                            "Preview archive"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.run_import(ui.ctx());
-                }
-            }
-            Surface::ActiveScan => self.active_scan_surface(ui),
-            Surface::Autopilot => self.autopilot_surface(ui),
-            Surface::AnalyzeJs => self.analyze_js_surface(ui),
-            Surface::Ai => self.ai_surface(ui),
-            Surface::Proxy => self.proxy_surface(ui),
-            Surface::Browser => self.browser_surface(ui),
-            Surface::Profiles => self.profiles_surface(ui),
-            Surface::Plugins => self.plugins_surface(ui),
-            // Ported for native/web parity (plan §7 "no gaps"): the web
-            // workbench had these surfaces and the native app did not.
-            Surface::Collection => self.collection_surface(ui),
-            Surface::Baseline => self.baseline_surface(ui),
-            Surface::Label => self.label_surface(ui),
-            Surface::Audit => self.audit_surface(ui),
-            Surface::Chains => self.chains_surface(ui),
-            Surface::Retest => self.retest_surface(ui),
-            Surface::Crawl => self.crawl_surface(ui),
-            Surface::Dast => self.dast_surface(ui),
-            Surface::WorkflowBuilder => self.workflow_builder_surface(ui),
-            Surface::WorkflowCanvas => self.workflow_canvas_surface(ui),
-            Surface::HexEditor => self.hex_editor_surface(ui),
-            Surface::Combo => self.combo_surface(ui),
-            Surface::Encode => self.encode_surface(ui),
-            Surface::EncodeChain => self.encode_chain_surface(ui),
-            Surface::FaviconHash => self.favicon_hash_surface(ui),
-            Surface::Sbom => self.sbom_surface(ui),
-            Surface::UserAgent => self.user_agent_surface(ui),
-            Surface::Captcha => self.captcha_surface(ui),
-            Surface::Pow => self.pow_surface(ui),
-            Surface::Diff => self.diff_surface(ui),
-            // `Status` is handled by the scroll-area path above; a new variant
-            // should render nothing rather than panic the UI thread.
-            _ => {}
-        }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            this.output_ui(ui);
+        };
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        self.output_ui(ui);
+        if needs_outer_scroll {
+            egui::ScrollArea::vertical()
+                .id_salt(("central-scroll", surface))
+                .auto_shrink([false, false])
+                .show(ui, |ui| render_body(self, ui));
+        } else {
+            render_body(self, ui);
+        }
     }
 
     fn proxy_surface(&mut self, ui: &mut egui::Ui) {
@@ -1699,10 +2038,14 @@ impl CamioApp {
             require_confirmation: false,
             ..self.cfg.policy
         };
+        let mut rules = RuleSet::new();
+        for rule in &self.mr_rules {
+            rules.push(rule.clone());
+        }
         let config = ProxyConfig {
-            scope: self.cfg.scope.clone(),
+            scope: self.scope_live.snapshot(),
             policy,
-            rules: RuleSet::new(),
+            rules,
             tls_intercept: self.proxy_tls,
             ..ProxyConfig::default()
         };
@@ -1861,13 +2204,96 @@ impl CamioApp {
     }
 
     fn fingerprint_surface(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Fingerprint ported to sent requests");
-        ui.label("The matched request engine derives this JA3/JA4 · HTTP/2 · header-order profile from the Camoufox build, so tool traffic and the browser share one identity (plan §6.2–6.3). The same profile is written to the browser's about:config on launch.");
-        ui.add_space(8.0);
+        ui.heading("Fingerprint & Transport Parity");
+        ui.label("The matched request engine derives this JA3/JA4 · HTTP/2 · header-order profile from the Camoufox build, so tool traffic and the browser share one identity (plan §6.2–6.3). Render profiles as JSON, Firefox user.js, or Camoufox config, generate reproducible personas, or measure live echo parity.");
+        ui.add_space(6.0);
+
         let spec = FingerprintSpec::from_profile(&self.cfg.profile);
-        if ui.button("Copy as JSON to output").clicked() {
-            self.out = Output::Text(pretty_json(&spec));
-        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Preset:");
+            egui::ComboBox::from_id_salt("fp-preset")
+                .selected_text(self.parity.fp_preset.label())
+                .show_ui(ui, |ui| {
+                    for p in camio_core::Preset::ALL {
+                        ui.selectable_value(&mut self.parity.fp_preset, p, p.label());
+                    }
+                });
+            ui.label("OS:");
+            egui::ComboBox::from_id_salt("fp-os")
+                .selected_text(format!("{:?}", self.parity.fp_os))
+                .show_ui(ui, |ui| {
+                    for os in [
+                        camio_core::BrowserOs::Linux,
+                        camio_core::BrowserOs::Windows,
+                        camio_core::BrowserOs::Macos,
+                    ] {
+                        ui.selectable_value(&mut self.parity.fp_os, os, format!("{os:?}"));
+                    }
+                });
+            ui.label("Format:");
+            egui::ComboBox::from_id_salt("fp-fmt")
+                .selected_text(self.parity.fp_format.label())
+                .show_ui(ui, |ui| {
+                    for fmt in parity::FpRenderFormat::ALL {
+                        ui.selectable_value(&mut self.parity.fp_format, fmt, fmt.label());
+                    }
+                });
+            if ui.button("Render profile").clicked() {
+                let profile =
+                    camio_core::profile_for_os(self.parity.fp_preset, Some(self.parity.fp_os));
+                self.out = Output::Text(match self.parity.fp_format {
+                    parity::FpRenderFormat::JsonSpec => pretty_json(&profile),
+                    parity::FpRenderFormat::UserJs => profile.to_user_js(),
+                    parity::FpRenderFormat::CamoufoxConfig => {
+                        serde_json::to_string_pretty(&profile.to_camoufox_config())
+                            .unwrap_or_else(|e| e.to_string())
+                    }
+                });
+            }
+            if ui.button("Active spec JSON").clicked() {
+                self.out = Output::Text(pretty_json(&spec));
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Random personas:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.parity.fp_random_count).desired_width(40.0),
+            );
+            ui.label("Seed (optional):");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.parity.fp_random_seed)
+                    .hint_text("entropy")
+                    .desired_width(110.0),
+            );
+            if ui.button("Generate persona pool").clicked() {
+                let count = self
+                    .parity
+                    .fp_random_count
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(3)
+                    .clamp(1, 50);
+                let seed = self
+                    .parity
+                    .fp_random_seed
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or_else(|_| camio_core::SplitMix64::from_entropy().next_u64());
+                let personas = camio_core::Persona::random_pool(seed, count);
+                self.out = Output::Text(format!("seed: {seed}\n\n{}", pretty_json(&personas)));
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Echo URL:");
+            ui.add(egui::TextEdit::singleline(&mut self.parity.fp_echo_url).desired_width(240.0));
+            ui.checkbox(&mut self.confirm, "confirm");
+            if ui.button("Measure live parity").clicked() {
+                self.run_fingerprint_measure();
+            }
+        });
+
         ui.add_space(6.0);
         egui::Grid::new("fp")
             .num_columns(2)
@@ -1920,6 +2346,12 @@ impl CamioApp {
             );
             ui.label("Budget");
             ui.add(egui::TextEdit::singleline(&mut self.budget).desired_width(70.0));
+            ui.label("Grep");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.parity.fuzz_grep)
+                    .hint_text("regex (optional)")
+                    .desired_width(140.0),
+            );
         });
         ui.checkbox(&mut self.confirm, "confirm (run the active test)");
         ui.horizontal(|ui| {
@@ -1930,27 +2362,38 @@ impl CamioApp {
                 self.run_fuzz();
             }
         });
+        if !self.parity.last_clusters.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Anomaly clusters:");
+                for c in &self.parity.last_clusters {
+                    ui.monospace(format!(
+                        "[{} | {} B x{}]",
+                        c.status
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        c.len_bucket,
+                        c.count
+                    ));
+                }
+            });
+        }
     }
 
     fn matchreplace_surface(&mut self, ui: &mut egui::Ui) {
         ui.heading("Match & Replace");
-        ui.label("Rewrite an outgoing request. Build the request below, then a literal find/replace on the chosen part.");
+        ui.label("Rewrite outgoing requests or register active Proxy Match & Replace rules (request & response).");
         self.request_builder(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Part");
             egui::ComboBox::from_id_salt("mr_target")
                 .selected_text(self.mr_target.label())
                 .show_ui(ui, |ui| {
-                    for t in [
-                        MrTarget::Url,
-                        MrTarget::Method,
-                        MrTarget::Body,
-                        MrTarget::Header,
-                    ] {
+                    for t in MrTarget::ALL {
                         ui.selectable_value(&mut self.mr_target, t, t.label());
                     }
                 });
-            if self.mr_target == MrTarget::Header {
+            if self.mr_target.needs_header_name() {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.mr_header)
                         .hint_text("header name")
@@ -1958,14 +2401,50 @@ impl CamioApp {
                 );
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Find");
             ui.add(egui::TextEdit::singleline(&mut self.mr_find).desired_width(200.0));
             ui.label("Replace");
             ui.add(egui::TextEdit::singleline(&mut self.mr_replace).desired_width(200.0));
         });
-        if ui.button("Preview rewrite").clicked() {
-            self.run_matchreplace();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Preview rewrite").clicked() {
+                self.run_matchreplace();
+            }
+            if ui.button("Apply & send to Repeater").clicked() {
+                self.send_matchreplace_to_repeater();
+            }
+            if ui.button("+ Add active Proxy rule").clicked() {
+                match self.build_mr_rule() {
+                    Ok(rule) => {
+                        self.mr_rules.push(rule);
+                        self.out = Output::Text(format!(
+                            "Added Match & Replace rule ({} active rule(s) wired to Proxy).",
+                            self.mr_rules.len()
+                        ));
+                    }
+                    Err(e) => self.out = Output::Error(e),
+                }
+            }
+            if !self.mr_rules.is_empty() && ui.button("Clear proxy rules").clicked() {
+                self.mr_rules.clear();
+            }
+        });
+        if !self.mr_rules.is_empty() {
+            ui.add_space(6.0);
+            ui.strong(format!("Active Proxy Rules ({}):", self.mr_rules.len()));
+            let mut remove_idx = None;
+            for (idx, rule) in self.mr_rules.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.monospace(format!("#{idx} {} -> {:?}", rule.name, rule.target));
+                    if ui.small_button("Remove").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = remove_idx {
+                self.mr_rules.remove(idx);
+            }
         }
     }
 
@@ -1980,9 +2459,23 @@ impl CamioApp {
             .collect::<Vec<_>>()
             .join("\n");
         self.body = ex.request.body.as_text().into_owned();
-        let resp_preview = ex
-            .response
-            .as_ref()
+        let resp_ref = ex.response.as_ref();
+        let last_status = resp_ref.map(|r| r.status);
+        let last_reason = resp_ref.and_then(|r| r.reason.clone()).unwrap_or_default();
+        let last_len = resp_ref.map(|r| r.body.len()).unwrap_or(0);
+        let last_ms = ex.timings.map(|t| t.roundtrip_ms).unwrap_or(0);
+        let last_headers: Vec<(String, String)> = resp_ref
+            .map(|r| {
+                r.headers
+                    .iter()
+                    .map(|h| (h.name.clone(), h.value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let last_body = resp_ref
+            .map(|r| r.body.as_text().chars().take(12000).collect::<String>())
+            .unwrap_or_default();
+        let resp_preview = resp_ref
             .map(|r| {
                 format!(
                     "{} {}\n{}\n\n{}",
@@ -2003,6 +2496,13 @@ impl CamioApp {
             tab.headers.clone_from(&self.headers);
             tab.body.clone_from(&self.body);
             tab.response = resp_preview;
+            tab.last_status = last_status;
+            tab.last_reason = last_reason;
+            tab.last_len = last_len;
+            tab.last_ms = last_ms;
+            tab.last_id = Some(ex.id.0);
+            tab.last_headers = last_headers;
+            tab.last_body = last_body;
         }
     }
 
@@ -2097,12 +2597,57 @@ impl CamioApp {
             cols[0].strong("Request");
             self.request_builder(&mut cols[0]);
             cols[0].checkbox(&mut self.confirm, "confirm (actually send)");
+            cols[0].horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.parity.use_session,
+                    format!(
+                        "use Session Cookie Jar ({} cookie(s))",
+                        self.parity.session_jar.entries().len()
+                    ),
+                );
+                if ui.small_button("Clear jar").clicked() {
+                    self.parity.session_jar.clear();
+                }
+            });
             cols[0].horizontal_wrapped(|ui| {
                 if ui.button("Send (Ctrl+Enter)").clicked() || ctrl_enter {
                     self.run_send();
                 }
+                if ui.button("Copy cURL").clicked() {
+                    if let Ok(req) = self.built_request() {
+                        let snip = camio_request::snippet::render_snippet(
+                            &req,
+                            camio_request::snippet::SnippetFormat::Curl,
+                        );
+                        ui.ctx().copy_text(snip.clone());
+                        self.out = Output::Text(snip);
+                    }
+                }
+                if ui.button("Copy Python").clicked() {
+                    if let Ok(req) = self.built_request() {
+                        let snip = camio_request::snippet::render_snippet(
+                            &req,
+                            camio_request::snippet::SnippetFormat::PythonRequests,
+                        );
+                        ui.ctx().copy_text(snip.clone());
+                        self.out = Output::Text(snip);
+                    }
+                }
                 if ui.button("→ Intruder").clicked() {
                     self.navigate(Surface::Fuzz);
+                }
+                if ui.button("→ Match & Replace").clicked() {
+                    self.navigate(Surface::MatchReplace);
+                }
+                if ui.button("→ Comparer A").clicked() {
+                    if let Some(tab) = self.replay_tabs.get(self.replay_active) {
+                        self.cmp_a = if tab.last_body.is_empty() {
+                            tab.response.clone()
+                        } else {
+                            tab.last_body.clone()
+                        };
+                    }
+                    self.navigate(Surface::Comparer);
                 }
                 if ui.button("→ Active scan").clicked() {
                     self.navigate(Surface::ActiveScan);
@@ -2116,20 +2661,91 @@ impl CamioApp {
                 }
             });
 
-            cols[1].strong("Response");
-            let resp_text = self
+            let active_idx = self.replay_active;
+            cols[1].horizontal_wrapped(|ui| {
+                ui.strong("Response");
+                if let Some(tab) = self.replay_tabs.get_mut(active_idx) {
+                    if let Some(st) = tab.last_status {
+                        ui.monospace(format!(
+                            "{st} {} · {} B · {} ms",
+                            tab.last_reason, tab.last_len, tab.last_ms
+                        ));
+                    }
+                    ui.separator();
+                    for view in RespView::ALL {
+                        ui.selectable_value(&mut tab.resp_view, view, view.label());
+                    }
+                }
+            });
+            let rendered_resp = self
                 .replay_tabs
-                .get(self.replay_active)
-                .map(|t| t.response.as_str())
-                .unwrap_or("");
-            if resp_text.is_empty() {
+                .get(active_idx)
+                .map(|tab| {
+                    if tab.response.is_empty()
+                        && tab.last_body.is_empty()
+                        && tab.last_headers.is_empty()
+                    {
+                        return String::new();
+                    }
+                    match tab.resp_view {
+                        RespView::Pretty => {
+                            let body = serde_json::from_str::<serde_json::Value>(&tab.last_body)
+                                .and_then(|v| serde_json::to_string_pretty(&v))
+                                .unwrap_or_else(|_| tab.last_body.clone());
+                            if tab.last_status.is_some() {
+                                let hdrs = tab
+                                    .last_headers
+                                    .iter()
+                                    .map(|(n, v)| format!("{n}: {v}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                format!(
+                                    "{} {} ({} B, {} ms{})\n\n{}\n\n{}",
+                                    tab.last_status.map(|s| s.to_string()).unwrap_or_default(),
+                                    tab.last_reason,
+                                    tab.last_len,
+                                    tab.last_ms,
+                                    tab.last_id.map(|id| format!(", #{id}")).unwrap_or_default(),
+                                    hdrs,
+                                    body
+                                )
+                            } else {
+                                tab.response.clone()
+                            }
+                        }
+                        RespView::Headers => tab
+                            .last_headers
+                            .iter()
+                            .map(|(n, v)| format!("{n}: {v}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        RespView::Raw => tab.response.clone(),
+                        RespView::Hex => {
+                            let mut hex = String::new();
+                            for (i, chunk) in tab.last_body.as_bytes().chunks(16).enumerate() {
+                                hex.push_str(&format!("{:06x}  ", i * 16));
+                                for b in chunk {
+                                    hex.push_str(&format!("{b:02x} "));
+                                }
+                                hex.push('\n');
+                            }
+                            if hex.is_empty() {
+                                "(empty body)".to_string()
+                            } else {
+                                hex
+                            }
+                        }
+                    }
+                })
+                .unwrap_or_default();
+            if rendered_resp.is_empty() {
                 cols[1].weak("Send a request to inspect headers and body side-by-side.");
             } else {
                 egui::ScrollArea::both()
-                    .id_salt(("repeater-resp", self.replay_active))
-                    .max_height(260.0)
+                    .id_salt(("repeater-resp", active_idx))
+                    .max_height(300.0)
                     .show(&mut cols[1], |ui| {
-                        ui.label(egui::RichText::new(resp_text).monospace());
+                        ui.label(egui::RichText::new(rendered_resp).monospace());
                     });
             }
         });
@@ -2212,6 +2828,37 @@ impl CamioApp {
             if ui.add_enabled(!busy, egui::Button::new("Suggest tests")).clicked() {
                 let context = self.findings_context();
                 self.start_ai(camio_ai::suggest_tests(&context));
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Attack plan")).clicked() {
+                let target = if self.ai_prompt.trim().is_empty() {
+                    self.pinned_exchange_summary()
+                } else {
+                    self.ai_prompt.clone()
+                };
+                if target.trim().is_empty() {
+                    self.out = Output::Error("enter a target/endpoint description or pin an exchange first".into());
+                } else {
+                    let (sys, usr) = camio_ai::attack_plan_prompt(&target);
+                    self.start_ai(vec![Message::system(sys), Message::user(usr)]);
+                }
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Payload mutations")).clicked() {
+                let payload = if self.ai_prompt.trim().is_empty() {
+                    self.waf_payload.clone()
+                } else {
+                    self.ai_prompt.clone()
+                };
+                let (sys, usr) = camio_ai::payload_mutations_prompt(&payload, None);
+                self.start_ai(vec![Message::system(sys), Message::user(usr)]);
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Triage")).clicked() {
+                let context = if self.ai_prompt.trim().is_empty() {
+                    self.findings_context()
+                } else {
+                    self.ai_prompt.clone()
+                };
+                let (sys, usr) = camio_ai::triage_prompt(&context);
+                self.start_ai(vec![Message::system(sys), Message::user(usr)]);
             }
             if ui.button("Attack chains").clicked() {
                 match self.open().and_then(|s| s.list_findings().map_err(|e| camio_core::error_text(&*e))) {
@@ -2303,8 +2950,11 @@ impl CamioApp {
     }
 
     fn macro_surface(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Multi-Step Auth Macros");
-        ui.label("Execute a login / CSRF token capture flow and inspect extracted session tokens.");
+        ui.heading("Multi-Step Auth Macros & Session Cookie Jar");
+        ui.label("Execute a login / CSRF token capture flow or manage cookies injected across Repeater requests.");
+        self.session_jar_ui(ui);
+        ui.add_space(8.0);
+        ui.strong("Auth Macro JSON");
         ui.add(
             egui::TextEdit::multiline(&mut self.macro_json)
                 .desired_width(f32::INFINITY)
@@ -2322,16 +2972,11 @@ impl CamioApp {
                     return Err("macro has no steps".into());
                 }
                 for step in &mac.steps {
-                    let d = self.cfg.scope.decide(&HttpExchange::new(
+                    let d = self.scope_live.decide(&HttpExchange::new(
                         HttpRequest::get(&step.url),
                         Source::Automate,
                     ));
-                    match self.cfg.policy.gate_action_with(
-                        ActionClass::Active,
-                        &self.cfg.scope,
-                        d,
-                        self.confirm,
-                    ) {
+                    match self.scope_live.gate(&self.cfg.policy, d, self.confirm) {
                         PolicyOutcome::Deny(r) => {
                             return Err(format!("step `{}` refused: {r}", step.name))
                         }
@@ -2343,8 +2988,7 @@ impl CamioApp {
                 }
                 let session = camio_automate::run_auth_macro(&mac, &|req| {
                     if !self
-                        .cfg
-                        .scope
+                        .scope_live
                         .decide(&HttpExchange::new(req.clone(), Source::Automate))
                         .is_sendable()
                     {
@@ -2451,15 +3095,12 @@ impl CamioApp {
         let gate = (|| {
             let base = self.built_request()?;
             let decision = self
-                .cfg
-                .scope
+                .scope_live
                 .decide(&HttpExchange::new(base.clone(), Source::Scanner));
-            match self.cfg.policy.gate_action_with(
-                ActionClass::Active,
-                &self.cfg.scope,
-                decision,
-                self.confirm,
-            ) {
+            match self
+                .scope_live
+                .gate(&self.cfg.policy, decision, self.confirm)
+            {
                 PolicyOutcome::Deny(r) => Err(format!("refused: {r}")),
                 PolicyOutcome::NeedsConfirmation(r) => Err(format!(
                     "{r}. Tick 'confirm' to run (scope {}).",
@@ -2477,7 +3118,7 @@ impl CamioApp {
         };
 
         let profile = self.cfg.profile.clone();
-        let scope = self.cfg.scope.clone();
+        let scope = self.scope_live.snapshot();
         let db = self.cfg.db.clone();
         let save = self.active_save;
         let ctx = ctx.clone();
@@ -2610,15 +3251,12 @@ impl CamioApp {
         let res = (|| {
             let base = self.built_request()?;
             let decision = self
-                .cfg
-                .scope
+                .scope_live
                 .decide(&HttpExchange::new(base.clone(), Source::Scanner));
-            match self.cfg.policy.gate_action_with(
-                ActionClass::Active,
-                &self.cfg.scope,
-                decision,
-                self.confirm,
-            ) {
+            match self
+                .scope_live
+                .gate(&self.cfg.policy, decision, self.confirm)
+            {
                 PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
                 PolicyOutcome::NeedsConfirmation(r) => {
                     return Err(format!(
@@ -2630,7 +3268,7 @@ impl CamioApp {
             }
             let store = std::cell::RefCell::new(self.open()?);
             let engine = self.engine.as_ref();
-            let scope = &self.cfg.scope;
+            let scope = &self.scope_live;
             let statuses = std::cell::RefCell::new(Vec::<Option<u16>>::new());
             let send = |req: HttpRequest| -> Option<HttpExchange> {
                 if !scope
@@ -2770,6 +3408,152 @@ impl CamioApp {
         };
     }
 
+    /// The one-click full assessment (parity with the web workbench's
+    /// "Full assessment"): recon, every active check, a bounded crawl of the
+    /// site with those checks on each page, and the optional stack-recommended
+    /// fuzz — one target, everything Camio can say about it.
+    ///
+    /// The Scope surface lands here when a target is added, because that is the
+    /// question the operator has just asked. Same engine and gates as the CLI's
+    /// `camio autopilot --crawl --fuzz`.
+    fn assessment_surface(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Full assessment");
+        ui.colored_label(
+            egui::Color32::from_rgb(210, 153, 34),
+            "One target, everything: recon, every active check, a bounded crawl of the site with those checks on each page, and optional fuzzing. SENDS probes — in-scope + confirm required.",
+        );
+        self.request_builder(ui);
+        ui.horizontal(|ui| {
+            ui.label("Pages to crawl");
+            ui.add(egui::DragValue::new(&mut self.sweep_pages).range(1..=200));
+        });
+        ui.checkbox(
+            &mut self.ap_fuzz,
+            "fuzz the payload categories the stack recommends",
+        );
+        ui.checkbox(&mut self.confirm, "confirm (run the sweep)");
+        ui.checkbox(&mut self.active_save, "save findings");
+        if ui.button("Run full assessment").clicked() {
+            self.run_assessment();
+        }
+    }
+
+    fn run_assessment(&mut self) {
+        let res = (|| {
+            let base = self.built_request()?;
+            let decision = self
+                .scope_live
+                .decide(&HttpExchange::new(base.clone(), Source::Scanner));
+            match self
+                .scope_live
+                .gate(&self.cfg.policy, decision, self.confirm)
+            {
+                PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
+                PolicyOutcome::NeedsConfirmation(r) => {
+                    return Err(format!(
+                        "{r}. Tick 'confirm' to run (scope {}).",
+                        decision.as_str()
+                    ))
+                }
+                PolicyOutcome::Allow => {}
+            }
+            let store = std::cell::RefCell::new(self.open()?);
+            let engine = self.engine.as_ref();
+            let scope = &self.scope_live;
+            // Scope is re-decided per probe: a rule removed while the sweep is
+            // in flight has to be able to stop it mid-run.
+            let send = |req: HttpRequest| -> Option<HttpExchange> {
+                if !scope
+                    .decide(&HttpExchange::new(req.clone(), Source::Scanner))
+                    .is_sendable()
+                {
+                    return None;
+                }
+                match engine.send(req, Source::Scanner) {
+                    Ok(mut ex) => {
+                        if let Ok(id) = store.borrow_mut().insert(&ex) {
+                            ex.id = id;
+                        }
+                        Some(ex)
+                    }
+                    Err(e) => {
+                        eprintln!("camio: assessment probe failed: {e}");
+                        None
+                    }
+                }
+            };
+            let opts = camio_active::SweepOptions {
+                max_pages: self.sweep_pages.max(1),
+                fuzz: self.ap_fuzz,
+                fuzz_budget: 200,
+                rate_per_second: None,
+            };
+            let report = camio_active::run_sweep(&base, &send, &opts);
+            if self.active_save {
+                for f in &report.findings {
+                    let _ = store.borrow_mut().insert_finding(f);
+                }
+            }
+            let stack = report
+                .surface
+                .as_ref()
+                .map(|s| {
+                    if s.technologies.is_empty() {
+                        "(none fingerprinted)".to_string()
+                    } else {
+                        s.technologies.join(", ")
+                    }
+                })
+                .unwrap_or_else(|| "(baseline refused)".to_string());
+            let mut rows: Vec<Vec<String>> = report
+                .findings
+                .iter()
+                .map(|f| {
+                    vec![
+                        "finding".into(),
+                        format!("{:?}", f.severity).to_lowercase(),
+                        f.rule.clone().unwrap_or_default(),
+                        f.title.clone(),
+                    ]
+                })
+                .collect();
+            if let Some(fz) = &report.fuzz {
+                for r in &fz.results {
+                    rows.push(vec![
+                        format!("fuzz:{}", r.category),
+                        r.result.status.map(|s| s.to_string()).unwrap_or_default(),
+                        r.input_name.clone(),
+                        format!("{} [{}]", r.payload, r.result.flags.join(",")),
+                    ]);
+                }
+            }
+            let header = format!(
+                "stack: {stack}  ·  {} page(s) swept ({} beyond the seed)  ·  {} request(s)  ·  {} finding(s)",
+                report.swept_pages, report.crawled_pages, report.exchanges, report.findings.len()
+            );
+            Ok::<_, String>((header, report.statuses, rows))
+        })();
+        self.out = match res {
+            Ok((header, statuses, rows)) => {
+                let line = format!("{header}  ·  responses: {}", statuses.oneline());
+                if rows.is_empty() {
+                    Output::Text(format!("{line}\n\nno findings or flagged fuzz hits"))
+                } else {
+                    Output::Table {
+                        cols: vec![
+                            format!("Source ({line})"),
+                            "Status/Sev".into(),
+                            "Rule/Input".into(),
+                            "Title/Payload".into(),
+                        ],
+                        rows,
+                    }
+                }
+            }
+            Err(e) => Output::Error(e),
+        };
+    }
+
     fn analyze_js_surface(&mut self, ui: &mut egui::Ui) {
         ui.heading("Analyze JS / secrets");
         ui.label("Passively extract hard-coded secrets and endpoints from a JavaScript (or any) blob — no traffic sent.");
@@ -2818,51 +3602,6 @@ impl CamioApp {
         }
     }
 
-    /// Run Nuclei (external) as a tracked background task against an in-scope
-    /// target, saving the normalized findings to the workspace store. The task
-    /// shows up (with progress message + Cancel) on the Tasks surface.
-    fn start_nuclei(&mut self) {
-        let url = self.nuclei_url.trim().to_string();
-        if url.is_empty() {
-            return;
-        }
-        let decision = self
-            .cfg
-            .scope
-            .decide(&HttpExchange::new(HttpRequest::get(&url), Source::Scanner));
-        if !decision.is_sendable() {
-            self.out = Output::Error(format!(
-                "target is {} — only in-scope targets may be scanned",
-                decision.as_str()
-            ));
-            return;
-        }
-        let db = self.cfg.db.clone();
-        let id = self.tasks.spawn("nuclei", move |ctx| {
-            ctx.set_message(format!("scanning {url}"));
-            let opts = camio_integrations::NucleiOptions {
-                timeout: std::time::Duration::from_secs(300),
-                ..Default::default()
-            };
-            let raw = camio_integrations::run_nuclei_cancellable(
-                std::slice::from_ref(&url),
-                &opts,
-                || ctx.is_cancelled(),
-            )
-            .map_err(|e| camio_core::error_text(&e))?;
-            let findings = camio_integrations::nuclei_to_findings(&raw);
-            let mut store = Store::open(&db).map_err(|e| camio_core::error_text(&*e))?;
-            let n = store
-                .insert_findings(&findings)
-                .map_err(|e| camio_core::error_text(&*e))?;
-            Ok(format!("{n} new finding(s) saved to {}", db.display()))
-        });
-        self.out = Output::Text(format!(
-            "Started Nuclei as task #{} — see the Tasks surface for progress.",
-            id.0
-        ));
-    }
-
     /// The Profiles & Personas surface: pick the identity, see exactly what it
     /// produces, and launch *that* profile.
     fn profiles_surface(&mut self, ui: &mut egui::Ui) {
@@ -2892,7 +3631,10 @@ impl CamioApp {
                 }
             }
         };
-        profiles::ui(ui, &mut self.profiles, &mut launch);
+        // The surface honours the workspace's reduce-motion preference, which is
+        // where the operator set it (Settings → Reduce motion), so a persona
+        // card that animates anyway would be lying about the setting.
+        profiles::ui(ui, &mut self.profiles, self.theme.motion, &mut launch);
     }
 
     fn browser_surface(&mut self, ui: &mut egui::Ui) {
@@ -2977,6 +3719,29 @@ impl CamioApp {
     fn settings_surface(&mut self, ui: &mut egui::Ui) {
         ui.heading("Workspace settings");
         self.workspace_settings(ui);
+        ui.separator();
+        ui.label(
+            egui::RichText::new("EXECUTION POLICY & WEB WORKBENCH")
+                .small()
+                .weak(),
+        );
+        ui.checkbox(
+            &mut self.cfg.policy.allow_active,
+            "Allow active testing (Intruder, Active scan, Autopilot, Attack chains, DAST)",
+        );
+        ui.horizontal_wrapped(|ui| {
+            let web_cmd = format!(
+                "camio ui --addr 127.0.0.1:777 --db {}",
+                self.cfg.db.display()
+            );
+            ui.label("Browser UI (port 777):");
+            ui.monospace(&web_cmd);
+            if ui.small_button("Copy command").clicked() {
+                ui.ctx().copy_text(web_cmd);
+                self.out =
+                    Output::Text("Copied browser workbench command (default port 777).".into());
+            }
+        });
         ui.separator();
         ui.label("Themes apply live. Save theme to keep your preferences.");
         ui.add_space(8.0);
@@ -3081,6 +3846,12 @@ impl CamioApp {
             ui.add(egui::TextEdit::singleline(&mut self.method).desired_width(80.0));
             ui.label("URL");
             ui.add(egui::TextEdit::singleline(&mut self.url).desired_width(f32::INFINITY));
+            // Check the *target about to be sent* against the live scope without
+            // leaving the surface — the answer is what the send would be told,
+            // so it belongs beside the URL rather than on another panel.
+            if ui.small_button("Check scope").clicked() {
+                self.run_scope();
+            }
         });
         ui.label("Headers (one per line: Name: Value)");
         ui.add(
@@ -3097,12 +3868,50 @@ impl CamioApp {
     }
 
     fn output_ui(&self, ui: &mut egui::Ui) {
+        match &self.out {
+            Output::None => {
+                ui.weak("Results appear here.");
+                return;
+            }
+            Output::Text(t) => {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("RESULT").small().strong().weak());
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(t.clone());
+                    }
+                });
+            }
+            Output::Error(e) => {
+                ui.horizontal(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(248, 81, 73), "ERROR");
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(e.clone());
+                    }
+                });
+            }
+            Output::Table { cols, rows } => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("RESULTS ({} row(s))", rows.len()))
+                            .small()
+                            .strong()
+                            .weak(),
+                    );
+                    if !rows.is_empty() && ui.small_button("Copy TSV").clicked() {
+                        let mut tsv = cols.join("\t");
+                        for row in rows {
+                            tsv.push('\n');
+                            tsv.push_str(&row.join("\t"));
+                        }
+                        ui.ctx().copy_text(tsv);
+                    }
+                });
+            }
+        }
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| match &self.out {
-                Output::None => {
-                    ui.weak("Results appear here.");
-                }
+                Output::None => {}
                 Output::Error(e) => {
                     ui.colored_label(egui::Color32::from_rgb(248, 81, 73), e);
                 }
@@ -3285,6 +4094,27 @@ impl eframe::App for CamioApp {
                         if ui.button("Search tools   Ctrl K").clicked() {
                             self.toggle_command();
                         }
+                        ui.separator();
+                        ui.checkbox(&mut self.confirm, "Confirm")
+                            .on_hover_text("Authorize active/mutating actions");
+                        let rules_len = self.scope_live.rules().len();
+                        let active_label = if self.cfg.policy.allow_active {
+                            format!("Active: ON · Scope: {rules_len}")
+                        } else {
+                            format!("Active: OFF · Scope: {rules_len}")
+                        };
+                        let active_color = if self.cfg.policy.allow_active {
+                            egui::Color32::from_rgb(63, 185, 80)
+                        } else {
+                            egui::Color32::from_rgb(210, 153, 34)
+                        };
+                        if ui
+                            .button(egui::RichText::new(active_label).color(active_color))
+                            .on_hover_text("Click to configure Scope & Active testing policy")
+                            .clicked()
+                        {
+                            self.navigate(Surface::Scope);
+                        }
                     });
                 });
             });
@@ -3299,6 +4129,12 @@ impl eframe::App for CamioApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("LOCAL STORE").small().monospace());
                     ui.label(egui::RichText::new(self.cfg.db.display().to_string()).small());
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Browser UI: camio ui (127.0.0.1:777)")
+                            .small()
+                            .weak(),
+                    );
                     if self.ai_pending.is_some() {
                         ui.separator();
                         ui.label("AI request running");
@@ -3317,6 +4153,19 @@ impl eframe::App for CamioApp {
                     .inner_margin(egui::Margin::symmetric(13.0, 6.0)),
             )
             .show(ctx, |ui| self.nav_ui(ui));
+        if self.nav_rail_open {
+            egui::SidePanel::left("tools_rail")
+                .resizable(true)
+                .default_width(215.0)
+                .width_range(165.0..=320.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(panel)
+                        .stroke(line)
+                        .inner_margin(egui::Margin::same(10.0)),
+                )
+                .show(ctx, |ui| self.rail_ui(ui));
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -3376,6 +4225,7 @@ fn surface_from_name(s: &str) -> Option<Surface> {
         "chains" | "attack-chains" => Surface::Chains,
         "retest" => Surface::Retest,
         "crawl" => Surface::Crawl,
+        "assessment" | "full-assessment" | "assess" => Surface::Assessment,
         "dast" => Surface::Dast,
         "wfbuilder" | "workflow-builder" => Surface::WorkflowBuilder,
         "wfcanvas" | "workflow-canvas" | "canvas" => Surface::WorkflowCanvas,
@@ -3394,6 +4244,9 @@ fn surface_from_name(s: &str) -> Option<Surface> {
         "profiles" | "profile" | "personas" => Surface::Profiles,
         "plugins" => Surface::Plugins,
         "settings" => Surface::Settings,
+        "oast" | "oast-collector" => Surface::Oast,
+        "backup" | "backup-verify" | "verify-bundle" => Surface::Backup,
+        "projects" | "project" => Surface::Projects,
         _ => return None,
     })
 }
@@ -3565,6 +4418,7 @@ mod surface_wiring_tests {
             Surface::Chains,
             Surface::Retest,
             Surface::Crawl,
+            Surface::Assessment,
             Surface::Dast,
             Surface::WorkflowBuilder,
             Surface::Combo,
@@ -3649,7 +4503,9 @@ mod panel_smoke_tests {
     /// uses), so the panels read a real SQLite database and never touch the
     /// operator's own.
     fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("camio-app-panel-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("camio-app-panel-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -3716,6 +4572,54 @@ mod panel_smoke_tests {
         app.enter_workbench(Surface::Findings);
         crate::testsupport::run_panel(|ui| {
             app.findings_ui(ui);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_parity_surfaces_render_and_scope_rules_persist_in_sqlite() {
+        let dir = temp_dir();
+        let db = dir.join("workspace.db");
+        let mut app = test_app(&db);
+
+        // Add a live rule through the app's DB-backed ScopeLive and confirm it persists across reload.
+        let added = app
+            .scope_live
+            .add(&camio_store::scope::RuleSpec {
+                enable: true,
+                include: true,
+                expression: r#"req.host.cont:"unified.test""#.to_string(),
+                allow_private: false,
+                allow_metadata: false,
+            })
+            .expect("rule should compile and persist");
+        assert_eq!(
+            app.scope_live.decide(&HttpExchange::new(
+                HttpRequest::get("https://unified.test/"),
+                Source::Replay
+            )),
+            camio_core::ScopeDecision::InScope
+        );
+        let reloaded = camio_store::ScopeLive::load(
+            &Scope::new(),
+            std::sync::Arc::new(camio_store::DbScopeRuleStore::new(&db)),
+        )
+        .expect("reloading DB scope should succeed");
+        assert_eq!(reloaded.rules().len(), 1);
+        assert_eq!(reloaded.rules()[0].id, added.id);
+
+        app.enter_workbench(Surface::Projects);
+        app.enter_workbench(Surface::Integrations);
+        crate::testsupport::run_panel(|ui| {
+            app.scope_surface(ui);
+            app.oast_surface(ui);
+            app.backup_surface(ui);
+            app.projects_surface(ui);
+            app.integrations_ui(ui);
+            app.fingerprint_surface(ui);
+            app.matchreplace_surface(ui);
+            app.ai_surface(ui);
+            app.workflow_builder_surface(ui);
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

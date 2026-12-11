@@ -53,7 +53,8 @@ pub use nuclei::{
     NucleiOptions,
 };
 pub use subfinder::{
-    parse_subfinder_jsonl, run_subfinder, unique_hosts, Subdomain, SubfinderOptions,
+    parse_subfinder_jsonl, run_subfinder, run_subfinder_cancellable, unique_hosts, Subdomain,
+    SubfinderOptions,
 };
 
 use std::fmt;
@@ -116,4 +117,8 @@ pub(crate) fn strip_ansi(line: &str) -> String {
 
 /// Hard cap on captured tool stdout (16 MiB) so a runaway tool can't exhaust
 /// memory; output past this is dropped and parsing proceeds on what was kept.
-pub(crate) const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+///
+/// `pub` (not `pub(crate)`) because the front ends show an operator-facing
+/// warning when a tool's output is truncated at this bound, and the number they
+/// read about must be the same constant the reader actually enforced.
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;

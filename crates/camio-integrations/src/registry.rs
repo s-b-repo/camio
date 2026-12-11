@@ -127,6 +127,23 @@ fn run_version(binary: &str, args: &[&str], timeout: Duration) -> Result<String,
             }
         })?;
 
+    // Drain stdout & stderr concurrently with waiting so a noisy binary cannot
+    // fill the OS pipe buffer and deadlock before exit.
+    let out_reader = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            read_some(out, &mut s, "stdout");
+            s
+        })
+    });
+    let err_reader = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            read_some(err, &mut s, "stderr");
+            s
+        })
+    });
+
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -147,17 +164,16 @@ fn run_version(binary: &str, args: &[&str], timeout: Duration) -> Result<String,
     // Reap the probe: kill is a no-op once exited, wait clears the zombie.
     camio_core::sync::reap(&mut child);
 
-    // Version output is tiny; read both pipes after exit (no deadlock risk).
     let mut combined = String::new();
-    if let Some(out) = child.stdout.take() {
-        let mut s = String::new();
-        read_some(out, &mut s, "stdout");
-        combined.push_str(&s);
+    if let Some(h) = out_reader {
+        if let Ok(s) = h.join() {
+            combined.push_str(&s);
+        }
     }
-    if let Some(err) = child.stderr.take() {
-        let mut s = String::new();
-        read_some(err, &mut s, "stderr");
-        combined.push_str(&s);
+    if let Some(h) = err_reader {
+        if let Ok(s) = h.join() {
+            combined.push_str(&s);
+        }
     }
     let line = combined
         .lines()

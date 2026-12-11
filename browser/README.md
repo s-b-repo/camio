@@ -92,15 +92,11 @@ swap inside `omni.ja` and clears the startup cache.)
 The build's post-package step then turns the tarball into the Camio fork by
 editing loose config files:
 
-- `camio-userChrome.css` at the app root — the black/blue chrome.
-- `camio-user.js` at the app root — the per-profile stealth baseline.
-- `defaults/pref/camio-autoconfig.js` — disables the autoconfig *sandbox* so the
-  `.cfg` can do file I/O.
-- appended to LibreWolf's `librewolf.cfg`: `lockPref` enabling userChrome
-  stylesheets + hiding the automation tell, extra `defaultPref` hardening (RFP,
-  timer jitter, battery/netinfo/gamepad/beacon/DNS prefetch/predictor off), and
-  a guarded snippet that copies `camio-userChrome.css` **and** `camio-user.js`
-  into each profile on startup.
+- `camio-userChrome.css` and `camio-userContent.css` at the app root — the Sentinel Blue browser chrome + internal `about:*` page styling.
+- `camio-user.js` at the app root — the per-profile stealth baseline (including `browser.in-content.dark-mode` and `ui.systemUsesDarkTheme`).
+- `defaults/pref/camio-autoconfig.js` — disables the autoconfig *sandbox* so the `.cfg` can do file I/O.
+- `camio.cfg` / appended `librewolf.cfg`: locks `toolkit.legacyUserProfileCustomizations.stylesheets = true` and `marionette.enabled` / automation hiding, and copies `camio-userChrome.css`, `camio-userContent.css`, and `camio-user.js` into each profile on startup.
+- For prebuilt directory branding without rebuilding Firefox from source, `camio browser rebrand <dir>` (pure Rust via `camio_engine::rebrand`) or `./rebrand.sh <dir>` applies all branding, `omni.ja` locales, and Sentinel Blue stylesheets cleanly.
 
 So the fork is rebranded + themed + stealth-preconfigured out of the box. (If a
 profile-copy ever fails, Camio's launcher still applies the same theme +

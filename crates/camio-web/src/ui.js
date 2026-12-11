@@ -349,9 +349,9 @@ function hexEditor(host, options = {}) {
 const NAV = [
   ["Workspace", [
     ["status", "Overview", "grid"],
-    ["scope", "Scope", "shield"],
-    ["workflows", "Review workflows", "workflow"],
-    ["tasks", "Review tasks", "clock"],
+    ["projects", "Projects", "layers"],
+    ["tasks", "Passive scan runs", "clock"],
+    ["workflows", "Saved scan plans", "workflow"],
     ["library", "Library", "bookmark"],
     ["collection", "Collections", "layers"],
     ["baseline", "Baselines", "baseline"],
@@ -359,41 +359,49 @@ const NAV = [
     ["audit", "Audit log", "list"],
     ["team", "Team P2P Sync", "sync"]
   ]],
-  ["Traffic", [
-    ["history", "History", "list"],
-    ["query", "CamioQL", "search"],
+  ["Target", [
     ["sitemap", "Site map", "sitemap"],
     ["inventory", "Asset inventory", "box"],
-    ["replay", "Repeater", "send"],
     ["discover", "Discover inputs", "target"],
-    ["diff", "Diff", "diff"],
     ["crawl", "Crawl", "globe"],
+    ["scope", "Scope", "shield"]
+  ]],
+  ["Proxy & Capture", [
     ["proxy", "Proxy", "shield"],
+    ["history", "History", "list"],
+    ["query", "CamioQL", "search"],
+    ["matchreplace", "Match & Replace", "diff"],
+    ["browser", "Browser", "globe"],
+    ["profiles", "Profiles & personas", "shield"],
+    ["diff", "Diff", "diff"],
     ["oast", "OAST collector", "target"]
   ]],
-  ["Review", [
-    ["scan", "Passive review", "radar"],
-    ["surface", "Attack surface", "shield"],
-    ["findings", "Findings", "alert"],
+  ["Attack & Automation", [
+    ["replay", "Repeater", "send"],
+    ["fuzz", "Automate / Fuzz", "zap"],
+    ["macro", "Auth Macros", "key"],
+    ["sequencer", "Sequencer", "wave"],
     ["chains", "Attack chains", "chain"],
     ["retest", "Retest finding", "refresh"],
+    ["wfbuilder", "Workflow builder", "workflow"]
+  ]],
+  ["Scanner & Findings", [
+    ["assessment", "Full assessment", "sparkles"],
+    ["scan", "Passive scan", "radar"],
+    ["surface", "Recon & surface", "shield"],
+    ["activescan", "Active scan", "target"],
+    ["autopilot", "Quick check", "zap"],
+    ["dast", "CI scan", "cpu"],
+    ["findings", "Findings", "alert"],
     ["report", "Report export", "doc"],
     ["import", "Import traffic", "download"],
-    ["integrations", "Integration evidence", "plug"],
-    ["fuzz", "Automate / Fuzz", "zap"],
-    ["activescan", "Active scan", "target"],
-    ["dast", "Headless DAST", "cpu"],
-    ["wfbuilder", "Workflow builder", "workflow"],
-    ["macro", "Auth Macros", "key"],
-    ["autopilot", "Autopilot", "sparkles"],
-    ["copilot", "AI Copilot", "bot"]
+    ["integrations", "Integrations & Evidence", "plug"]
   ]],
   ["Utilities", [
     ["convert", "Convert", "sync"],
     ["hexeditor", "Hex editor", "hash"],
     ["comparer", "Comparer", "scale"],
     ["jwt", "JWT decode", "code"],
-    ["sequencer", "Sequencer", "wave"],
     ["analyze", "Analyze JS", "code"],
     ["payloads", "Payloads", "database"],
     ["combo", "Combo", "layers"],
@@ -402,27 +410,26 @@ const NAV = [
     ["faviconhash", "Favicon hash", "hash"],
     ["useragent", "User-Agent", "user"],
     ["captcha", "CAPTCHA detect", "lock"],
-    ["pow", "PoW detect", "cpu"]
-  ]],
-  ["Local APIs", [
-    ["browser", "Browser", "globe"],
-    ["plugins", "Plugins", "plug"],
-    ["recon", "Recon", "radar"],
-    ["teamapi", "Team", "sync"],
-    ["analyzejs", "Analyze JS", "code"],
-    ["macros", "Macros", "key"],
-    ["libraryapi", "Library", "bookmark"]
+    ["pow", "PoW detect", "cpu"],
+    ["copilot", "AI Copilot", "bot"]
   ]],
   ["Settings", [
-    ["profiles", "Profiles & personas", "shield"],
-    ["fingerprint", "Transport", "globe"],
-    ["policy", "Fingerprint policy", "shield"],
-    ["sbom", "SBOM", "package"],
+    ["fingerprint", "Transport & Policy", "globe"],
+    ["plugins", "Plugins", "plug"],
     ["backup", "Backup & verify", "package"],
-    ["settings", "Workspace settings", "sliders"],
-    ["projects", "Projects", "layers"]
+    ["sbom", "SBOM", "package"],
+    ["settings", "Workspace settings", "sliders"]
   ]]
 ];
+const ALIASES = {
+  teamapi: "team",
+  analyzejs: "analyze",
+  macros: "macro",
+  libraryapi: "library",
+  recon: "surface",
+  policy: "fingerprint"
+};
+const resolveSurface = id => ALIASES[id] || id;
 const TOOLS = NAV.flatMap(([group, items]) => items.map(([id, label, icon]) => [id, label, icon, group]));
 const LABELS = Object.fromEntries(TOOLS.map(([id, label]) => [id, label]));
 
@@ -547,7 +554,13 @@ S.replay = {
     + '<div class="tab-bar" id="replay-tabs"></div>'
     + '<div class="split-pane">'
     + '<div class="pane-box">'
-    + '<h2 class="sub"><span>Request</span><span class="inline"><button class="ghost small" data-action="replay.toActive">→ Active Scan</button><button class="ghost small" data-action="replay.toFuzz">→ Fuzz</button><button class="ghost small" data-action="replay.toCopilot">→ Copilot</button></span></h2>'
+    + '<h2 class="sub"><span>Request</span><span class="inline">'
+    + '<button class="ghost small" data-action="replay.toActive">→ Active Scan</button>'
+    + '<button class="ghost small" data-action="replay.toFuzz">→ Fuzz</button>'
+    + '<button class="ghost small" data-action="replay.toMatchReplace">→ M&amp;R</button>'
+    + '<button class="ghost small" data-action="replay.toComparerA">→ Comparer A</button>'
+    + '<button class="ghost small" data-action="replay.toCopilot">→ Copilot</button>'
+    + '</span></h2>'
     + '<div class="url-bar"><input id="r_m" class="url-method" value="GET" aria-label="HTTP Method"><input id="r_url" class="url-input" placeholder="https://example.org/" aria-label="Request URL"><button class="go" data-action="replay.run">Send</button></div>'
     + '<label for="r_h">Headers (Name: Value)</label><textarea id="r_h" rows="6" class="mono" spellcheck="false" placeholder="Accept: application/json"></textarea>'
     + '<label id="r_b_label" for="r_b">Body</label>'
@@ -561,12 +574,15 @@ S.replay = {
     + '<div class="chk-stack">'
     + '<label class="chk"><input type="checkbox" id="r_follow"> Follow redirects (each hop re-checked against scope)</label>'
     + '<div class="narrow"><label for="r_maxred">Max hops</label><input id="r_maxred" type="number" value="5" min="1" max="20"></div>'
+    + '<label class="chk"><input type="checkbox" id="r_sess"> Use Session Cookie Jar (inject matching cookies + capture Set-Cookie)</label>'
     + '<label class="chk"><input type="checkbox" id="r_c"> Confirm (actually send over transport)</label>'
     + '<label for="r_rewrites">Match & Replace rules</label>'
     + '<input id="r_rewrites" class="mono" placeholder="header=X-Test|1|2,method|GET|POST,url|/a|/b">'
     + '<p class="hint">Applied before the scope decision, so a rewrite cannot smuggle a destination change past the gate.</p>'
     + '</div>'
-    + '<div class="toolbar"><button class="ghost small" data-action="replay.newTab">+ New tab</button></div>'
+    + '<div class="toolbar"><button class="ghost small" data-action="replay.newTab">+ New tab</button>'
+    + '<button class="ghost small" data-action="replay.copyCurl">Copy cURL</button>'
+    + '<button class="ghost small" data-action="replay.copyPython">Copy Python</button></div>'
     + '</div>'
     + '<div class="pane-box">'
     + '<h2 class="sub"><span>Response</span><span id="replay-resp-actions"></span></h2>'
@@ -685,7 +701,7 @@ S.replay = {
   newTab(prefill) {
     this._saveActive();
     const n = this.tabs.length + 1;
-    this.tabs.push(Object.assign({ title: "Tab " + n, method: "GET", url: "", headers: "", body: "", follow: false, html: '<p class="hint">Ready.</p>', rawBody: "" }, prefill || {}));
+    this.tabs.push(Object.assign({ title: "Tab " + n, method: "GET", url: "", headers: "", body: "", follow: false, html: '<p class="hint">Ready.</p>', rawBody: "", bodyMode: "text", bodyHex: null }, prefill || {}));
     this.active = this.tabs.length - 1;
     if (current === "replay") this._loadActive();
   },
@@ -722,6 +738,34 @@ S.replay = {
     if ($("f_h")) $("f_h").value = v("r_h");
     if ($("f_b")) $("f_b").value = v("r_b");
   },
+  toMatchReplace() {
+    this._saveActive();
+    show("matchreplace");
+    if ($("mr_m")) $("mr_m").value = v("r_m");
+    if ($("mr_url")) $("mr_url").value = v("r_url");
+    if ($("mr_h")) $("mr_h").value = v("r_h");
+    if ($("mr_b")) $("mr_b").value = v("r_b");
+  },
+  toComparerA() {
+    this._saveActive();
+    const raw = this.tabs[this.active]?.rawBody || v("r_b") || "";
+    show("comparer");
+    if ($("cmp-a")) $("cmp-a").value = raw;
+  },
+  async copyCurl() {
+    this._saveActive();
+    const t = this.tabs[this.active];
+    const j = await api("/api/snippet", { method: v("r_m"), url: v("r_url"), headers: v("r_h"), body: t?.body || v("r_b"), format: "curl" });
+    await copyText(j.snippet || "", null);
+    announce("Copied cURL snippet");
+  },
+  async copyPython() {
+    this._saveActive();
+    const t = this.tabs[this.active];
+    const j = await api("/api/snippet", { method: v("r_m"), url: v("r_url"), headers: v("r_h"), body: t?.body || v("r_b"), format: "python" });
+    await copyText(j.snippet || "", null);
+    announce("Copied Python requests snippet");
+  },
   toCopilot() {
     this._saveActive();
     show("copilot");
@@ -732,9 +776,20 @@ S.replay = {
     // Read the body from the tab, not the textarea: in hex mode the widget
     // holds the bytes and the textarea is only a rendered copy of them.
     const t = this.tabs[this.active];
-    const j=await api("/api/send",{url:v("r_url"),method:v("r_m"),headers:v("r_h"),body:t.body,confirm:ck("r_c"),follow_redirects:ck("r_follow"),max_redirects:Math.min(20,Math.max(1,Number(v("r_maxred"))||5)),rewrites:v("r_rewrites").trim()||undefined});
+    const j=await api("/api/send",{url:v("r_url"),method:v("r_m"),headers:v("r_h"),body:t.body,confirm:ck("r_c"),use_session:ck("r_sess"),follow_redirects:ck("r_follow"),max_redirects:Math.min(20,Math.max(1,Number(v("r_maxred"))||5)),rewrites:v("r_rewrites").trim()||undefined});
     if(j.status==="confirmation_required"){ out("o_replay",'<div class="err">'+esc(j.reason)+'</div><pre class="out">'+esc(JSON.stringify(j.preview,null,2))+'</pre>'); this._saveActive(); return; }
     this.tabs[this.active].rawBody = j.response_body || "";
+    this.tabs[this.active].lastResp = j;
+    this.tabs[this.active].respView = this.tabs[this.active].respView || "pretty";
+    this._renderResponse();
+    this._saveActive();
+    S.history.result = null; S.query.result = null;
+  }catch(e){err("o_replay",e);} },
+  _renderResponse() {
+    const t = this.tabs[this.active];
+    const j = t?.lastResp;
+    if (!j) return;
+    const mode = t.respView || "pretty";
     out("replay-resp-actions", button("Copy body", 'data-copy-replay="body"', "ghost small"));
     let h='<div class="response-meta">'
       + '<span class="method" data-method="'+esc(j.method)+'">'+esc(j.method)+'</span>'
@@ -743,26 +798,66 @@ S.replay = {
       + '<span class="badge">'+esc(j.roundtrip_ms)+' ms</span>'
       + '<span class="badge">#'+esc(j.stored_id)+'</span>'
       + (j.redirects_followed?'<span class="badge">'+esc(j.redirects_followed)+' redirect(s)</span>':'')
+      + (j.captured_cookies?'<span class="badge ok">+'+esc(j.captured_cookies)+' cookie(s)</span>':'')
       + '</div>';
-    if(j.response_headers&&j.response_headers.length){
-      h+='<details open><summary>Response headers ('+j.response_headers.length+')</summary><pre class="out">'+j.response_headers.map(x=>esc(x[0]+": "+x[1])).join("\n")+'</pre></details>';
+    h += '<div class="segmented" role="group" aria-label="Response view">'
+      + ['pretty','raw','hex','headers'].map(m => '<button type="button" data-replay-resp-view="'+m+'" aria-pressed="'+String(mode===m)+'">'+esc(titleCase(m))+'</button>').join("")
+      + '</div>';
+    if (mode === "headers") {
+      const rows = j.response_headers || [];
+      h += rows.length
+        ? '<div class="tablewrap"><table><thead><tr><th>Header</th><th>Value</th></tr></thead><tbody>'
+          + rows.map(x => '<tr><td class="mono">'+esc(x[0])+'</td><td class="mono">'+esc(x[1])+'</td></tr>').join("") + '</tbody></table></div>'
+        : '<p class="hint">No response headers.</p>';
+    } else if (mode === "hex") {
+      h += '<pre class="out mono">' + esc(hexOf(utf8Of(j.response_body || ""))) + '</pre>';
+    } else if (mode === "pretty") {
+      let formatted = j.response_body || "(empty)";
+      try { formatted = JSON.stringify(JSON.parse(formatted), null, 2); } catch (_) {}
+      if (j.response_headers && j.response_headers.length) {
+        h += '<details><summary>Response headers ('+j.response_headers.length+')</summary><pre class="out">'+j.response_headers.map(x=>esc(x[0]+": "+x[1])).join("\n")+'</pre></details>';
+      }
+      h += '<pre class="out mono">' + esc(formatted) + '</pre>';
+    } else {
+      if (j.response_headers && j.response_headers.length) {
+        h += '<details open><summary>Response headers ('+j.response_headers.length+')</summary><pre class="out">'+j.response_headers.map(x=>esc(x[0]+": "+x[1])).join("\n")+'</pre></details>';
+      }
+      h += '<pre class="out mono">' + esc(j.response_body || "(empty)") + '</pre>';
     }
-    h+='<label>Response body</label><pre class="out">'+esc(j.response_body||"(empty)")+'</pre>';
-    out("o_replay",h); this._saveActive();
-  }catch(e){err("o_replay",e);} }
+    out("o_replay", h);
+  },
+  setRespView(mode) {
+    const t = this.tabs[this.active];
+    if (!t) return;
+    t.respView = mode;
+    this._renderResponse();
+    this._saveActive();
+  }
 };
 
 S.discover = {
-  html: pageHead("Discover inputs", "Enumerate injectable query, header, cookie, and body parameters of a request.")
-    + '<div class="card"><div class="row"><div class="narrow"><label for="d_m">Method</label><input id="d_m" value="GET"></div>'
+  html: pageHead("Discover inputs", "Enumerate injectable HTTP parameters (query/form/cookies/JSON/XML) and WebSocket frame inputs (JSON paths, embedded query params, token keys).")
+    + '<div class="split-pane">'
+    + '<div class="pane-box"><h2 class="sub">HTTP Request Discovery</h2>'
+    + '<div class="row"><div class="narrow"><label for="d_m">Method</label><input id="d_m" value="GET"></div>'
     + '<div class="wide"><label for="d_url">URL</label><input id="d_url" class="mono" placeholder="https://x.test/s?q=1&id=2"></div></div>'
     + '<label for="d_h">Headers</label><textarea id="d_h" placeholder="Cookie: sid=abc"></textarea>'
     + '<label for="d_b">Body</label><textarea id="d_b"></textarea>'
-    + '<div class="toolbar"><button class="go" data-action="discover.run">Discover inputs</button></div></div><div class="out" id="o_discover"></div>',
+    + '<div class="toolbar"><button class="go" data-action="discover.run">Discover HTTP inputs</button></div><div class="out" id="o_discover"></div></div>'
+    + '<div class="pane-box"><h2 class="sub">WebSocket Frame Discovery (F10)</h2>'
+    + '<label for="d_ws">WebSocket message payload</label>'
+    + '<textarea id="d_ws" rows="6" class="mono" placeholder=\'{"action":"join","token":"abc","meta":{"path":"/v1?id=4"}}\'></textarea>'
+    + '<label class="chk"><input type="checkbox" id="d_ws_srv"> Server-to-client frame</label>'
+    + '<div class="toolbar"><button class="go" data-action="discover.runWs">Discover WS inputs</button></div><div class="out" id="o_discover_ws"></div></div>'
+    + '</div>',
   async run(){ try{const j=await api("/api/discover",{url:v("d_url"),method:v("d_m"),headers:v("d_h"),body:v("d_b")});
     let h='<p class="hint">'+j.count+' input(s) found</p><div class="tablewrap"><table><thead><tr><th>Kind</th><th>Name</th><th>Value</th></tr></thead><tbody>';
     for(const i of j.inputs){ h+='<tr><td><span class="badge">'+esc(i.kind)+'</span></td><td class="mono">'+esc(i.name)+'</td><td class="mono">'+esc(i.value)+'</td></tr>'; }
-    out("o_discover",h+'</tbody></table></div>'); }catch(e){err("o_discover",e);} }
+    out("o_discover",h+'</tbody></table></div>'); }catch(e){err("o_discover",e);} },
+  async runWs(){ try{const j=await api("/api/ws_discover",{payload:v("d_ws"),from_server:ck("d_ws_srv")});
+    let h='<p class="hint">'+j.count+' WS input(s) found</p><div class="tablewrap"><table><thead><tr><th>Kind</th><th>Path</th><th>Context</th><th>Value</th></tr></thead><tbody>';
+    for(const i of (j.inputs||[])){ h+='<tr><td><span class="badge">'+esc(i.kind)+'</span></td><td class="mono">'+esc(i.path||"(raw)")+'</td><td class="mono">'+esc(i.context)+'</td><td class="mono">'+esc(i.sample)+'</td></tr>'; }
+    out("o_discover_ws",h+'</tbody></table></div>'); }catch(e){err("o_discover_ws",e);} }
 };
 
 /* ---- F12: the drag-and-drop workflow canvas --------------------------------
@@ -878,7 +973,9 @@ S.wfbuilder = {
     + '<div class="card">'
     + '<label for="wf_doc">Workflow document (JSON) — the live mirror</label>'
     + '<textarea id="wf_doc" rows="16" class="mono" spellcheck="false" placeholder=\'{ "name": "my-workflow", "steps": [] }\'></textarea>'
+    + '<label class="chk"><input type="checkbox" id="wf_c"> Confirm (execute network steps against authorized targets)</label>'
     + '<div class="toolbar"><button class="go" data-action="wfbuilder.validate">Validate workflow</button>'
+    + '<button class="ghost" data-action="wfbuilder.run">Run workflow</button>'
     + '<button class="ghost" data-action="wfbuilder.starter">Load starter</button></div></div>'
     + '<div class="out" id="o_wfbuilder" role="status" aria-live="polite"></div>',
   doc: null,
@@ -1163,6 +1260,27 @@ S.wfbuilder = {
       ? "Valid workflow: " + (j.steps || []).length + " step(s)."
       : "Validation found " + (j.errors || []).length + " problem(s) — see the list.");
   },
+  async run(){
+    const doc = this.doc || this._parse();
+    if (!doc) { err("o_wfbuilder", new Error("document is not valid JSON")); return; }
+    try {
+      const j = await api("/api/workflow_run", { doc, confirm: ck("wf_c"), save: true });
+      if (j.status === "confirmation_required") {
+        out("o_wfbuilder", '<p class="notice">' + esc(j.reason) + " — tick <b>Confirm</b> and press <b>Run workflow</b>.</p>");
+        return;
+      }
+      S.history.result = null; S.query.result = null;
+      let h = '<div class="card"><p class="ok">Workflow <b>' + esc(j.name || "") + "</b> completed · "
+        + esc(j.steps_run) + " step(s) · " + esc(j.finding_count) + " finding(s) (" + esc(j.saved_findings) + " saved)</p>";
+      if ((j.steps || []).length) {
+        h += '<div class="tablewrap"><table><thead><tr><th>Step</th><th>Action</th><th>Result</th></tr></thead><tbody>'
+          + j.steps.map(s => '<tr><td class="mono">' + esc(s.id) + '</td><td><span class="badge">' + esc(s.action) + "</span></td><td>" + esc(s.detail || "") + "</td></tr>").join("")
+          + "</tbody></table></div>";
+      }
+      h += "</div>";
+      out("o_wfbuilder", h);
+    } catch (e) { err("o_wfbuilder", e); }
+  },
   _validateSoon: null,
   /// The debounced re-validation, created on first use rather than only in
   /// `enter()` — a canvas edit can arrive before that hook has ever run (the
@@ -1313,13 +1431,14 @@ S.fuzz = {
     + '<div class="row">'
     + '<div><label for="f_a">Attack mode</label><select id="f_a"><option>sniper</option><option>battering_ram</option><option>pitchfork</option><option>cluster_bomb</option></select></div>'
     + '<div><label for="f_p">Payload packs (comma)</label><input id="f_p" class="mono" placeholder="sqli,xss"></div>'
+    + '<div><label for="f_grep">Grep-Extract (regex, optional)</label><input id="f_grep" class="mono" placeholder="token=([a-z0-9_]+)"></div>'
     + '<div><label for="f_budget">Budget</label><input id="f_budget" type="number" value="200"></div>'
     + '</div>'
     + '<label class="chk"><input type="checkbox" id="f_c"> Confirm (run the active test)</label>'
     + '<div class="toolbar"><button class="go" data-action="fuzz.plan">Plan</button><button class="ghost" data-action="fuzz.run">Run fuzz</button></div></div><div class="out" id="o_fuzz"></div>',
   approval: null,
   packs(){ return v("f_p").split(",").map(s=>s.trim()).filter(Boolean); },
-  body(){ return {url:v("f_url"),method:v("f_m"),headers:v("f_h"),body:v("f_b"),attack:v("f_a"),payloads:this.packs(),budget:num("f_budget",200,1)}; },
+  body(){ const b = {url:v("f_url"),method:v("f_m"),headers:v("f_h"),body:v("f_b"),attack:v("f_a"),payloads:this.packs(),budget:num("f_budget",200,1)}; const gp=v("f_grep").trim(); if(gp) b.grep=gp; return b; },
   async plan(){ try{const j=await api("/api/fuzz_plan",this.body());
     this.approval = j.plan_hash || null;
     out("o_fuzz",'<pre class="out">'+esc(JSON.stringify(j,null,2))+'</pre>'); }catch(e){err("o_fuzz",e);} },
@@ -1327,9 +1446,19 @@ S.fuzz = {
     const j=await api("/api/fuzz_run",b);
     if(j.status==="confirmation_required"){ this.approval=j.plan_hash||null; out("o_fuzz",'<div class="err">'+esc(j.reason)+'</div><pre class="out">'+esc(JSON.stringify(j.plan,null,2))+'</pre>'); return; }
     if(j.status==="approval_required"){ this.approval=j.plan_hash||null; out("o_fuzz",'<div class="notice">Plan approval hash ready: <code>'+esc(j.plan_hash)+'</code>. Click <b>Run fuzz</b> again (with confirm checked) to execute.</div><pre class="out">'+esc(JSON.stringify(j.plan,null,2))+'</pre>'); return; }
-    let h='<p class="hint">Sent '+j.sent+' request(s)</p><div class="tablewrap"><table><thead><tr><th>Code</th><th>Len</th><th>Flags</th><th>Payload</th></tr></thead><tbody>';
-    for(const r of j.results){ h+='<tr><td><span class="code" data-status="'+esc(r.status)+'">'+esc(r.status??"-")+'</span></td><td class="mono">'+esc(r.body_len??"-")+'</td><td>'+(r.flags||[]).map(f=>'<span class="pill">'+esc(f)+'</span>').join("")+'</td><td class="mono">'+esc((r.payloads||[]).join(" | "))+'</td></tr>'; }
-    out("o_fuzz",h+'</tbody></table></div>'); }catch(e){err("o_fuzz",e);} }
+    let h='<p class="hint">Sent '+j.sent+' request(s)</p>';
+    const clusters = j.clusters || [];
+    if (clusters.length) {
+      h += '<div class="card"><h2 class="sub">Anomaly clusters (rarest first)</h2><div class="pack-samples">';
+      for (const c of clusters.slice(0, 12)) {
+        h += '<span class="pill mono">count=' + esc(c.count) + ' · ' + esc(c.status ?? "-") + ' · ~' + esc(c.len_bucket) + 'B' + (c.flags && c.flags.length ? ' · ' + esc(c.flags.join(",")) : '') + '</span>';
+      }
+      h += '</div></div>';
+    }
+    const greps = Array.isArray(j.grep) ? j.grep : null;
+    h+='<div class="tablewrap"><table><thead><tr><th>Code</th><th>Len</th><th>Flags</th>' + (greps ? '<th>Grep</th>' : '') + '<th>Payload</th></tr></thead><tbody>';
+    (j.results||[]).forEach((r, idx) => { h+='<tr><td><span class="code" data-status="'+esc(r.status)+'">'+esc(r.status??"-")+'</span></td><td class="mono">'+esc(r.body_len??"-")+'</td><td>'+(r.flags||[]).map(f=>'<span class="pill">'+esc(f)+'</span>').join("")+'</td>' + (greps ? '<td class="mono">'+esc(greps[idx] || "—")+'</td>' : '') + '<td class="mono">'+esc((r.payloads||[]).join(" | "))+'</td></tr>'; });
+    out("o_fuzz",h+'</tbody></table></div>'); S.history.result=null; S.query.result=null; }catch(e){err("o_fuzz",e);} }
 };
 
 S.convert = {
@@ -1473,58 +1602,178 @@ S.sequencer = {
   }catch(e){ $("o_sequencer").hidden = false; err("o_sequencer",e); } }
 };
 
+/// The host a stored rule expression names, so a rule row can offer "test now".
+///
+/// The normalizer emits more shapes than one: `req.host.eq:"h"`, a subdomain
+/// pair `(req.host.eq:"h" OR req.host.like:"%.h")`, and a port-qualified
+/// `(req.host.eq:"127.0.0.1" AND req.port.eq:8080)`. Matching only the bare
+/// shape would silently hide the button on exactly the rules the Scope surface
+/// just created — the ones the operator most wants to act on. Anything that is
+/// not a single host (a CIDR, a path predicate) yields "" and no button, rather
+/// than guessing a host the rule was not about.
+function hostFromRule(expression) {
+  const found = /req\.host\.(?:eq|cont|like)\s*:\s*"([^"\\]+)"/.exec(String(expression || ""));
+  return found ? found[1].replace(/^%\./, "").replace(/^\./, "") : "";
+}
+
+/// A browsable URL for a target or rule expression, so a sweep has something to
+/// send that is the site the operator meant. The rule's host is what matters:
+/// `req.host.cont:"golecloud.co.za"` and `golecloud.co.za/app` are the same
+/// target to a person.
+function urlOfTarget(expression) {
+  const host = hostFromRule(expression);
+  if (host) return "https://" + host + "/";
+  const text = String(expression || "").trim().replace(/^\/\//, "https://");
+  if (/^https?:\/\//i.test(text)) return text;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return "";
+  return text ? "https://" + text + "/" : "";
+}
+
+/// The URL a target an operator *typed* should be assessed at. A pasted URL
+/// keeps its scheme — `http://127.0.0.1:7781/` must not be silently upgraded to
+/// https, which would answer nothing and read as "the sweep found nothing" —
+/// while a bare host is left to the seed URLs the normalizer derived.
+function urlOfTypedTarget(typed) {
+  const text = String(typed || "").trim().replace(/^\/\//, "https://");
+  return /^https?:\/\//i.test(text) ? text : "";
+}
+
 S.scope = {
-  html: pageHead("Scope", "The one shared scope path. Rules set here are in force for the very next request — no restart — and every active action checks the same live scope. The SSRF/safety guard runs first and always wins.")
-    + '<div class="notice"><b>Scope is live.</b> A rule added here takes effect immediately for Repeater, Fuzz, Autopilot, DAST, Active scan, Crawl, Retest and the proxy. Lab posture is carried per rule: an include may open private/link-local hosts for that rule only, and <code>169.254.169.254</code> / <code>fe80::/10</code> stay blocked unless a rule explicitly asks for metadata.</div>'
-    + '<div class="card"><label for="sp_expr">Rule (CamioQL)</label>'
-    + '<div class="row"><div class="grow"><input id="sp_expr" class="mono" placeholder=\'req.host.cont:"example.com"\'></div>'
-    + '<div class="btn-row-end"><button class="go" data-action="scope.run">Check scope</button></div></div></div>'
-    + '<div class="out" id="o_check"></div>'
-    + '<div class="card"><label>Add a rule</label>'
+  html: pageHead("Scope", "The one shared scope path. Rules set here are persisted in the workspace database and in force for the very next request — no restart — and every active action checks the same live scope. The SSRF/safety guard runs first and always wins.")
+    + '<div class="notice"><b>Scope is live and persisted.</b> Rules added here take effect immediately for Repeater, Fuzz, Full assessment, Quick check, CI scan, Active scan, Crawl, Retest, Integrations, and the proxy. Lab posture is carried per rule: an include may open private/link-local hosts for that rule only, and <code>169.254.169.254</code> / <code>fe80::/10</code> stay blocked unless a rule explicitly asks for metadata.</div>'
+    + '<div class="card"><h2 class="sub">Add a target</h2>'
+    + '<label for="sp_target">Target host or URL (paste it as you have it)</label>'
+    + '<input id="sp_target" class="mono" placeholder="golecloud.co.za  or  https://golecloud.co.za/app" autocomplete="off" spellcheck="false">'
+    + '<div class="row"><div class="grow"><label class="chk"><input type="checkbox" id="sp_subs" checked> Match subdomains too (<code>golecloud.co.za</code> also covers <code>app.golecloud.co.za</code>)</label></div>'
+    + '<div class="narrow"><label for="sp_mode">Kind</label><select id="sp_mode" aria-label="Rule mode"><option value="include">include</option><option value="exclude">exclude</option></select></div></div>'
+    + '<div class="chk-stack">'
+    + '<label class="chk"><input type="checkbox" id="sp_lab"> Allow private/loopback targets for this rule (lab mode)</label>'
+    + '<label class="chk"><input type="checkbox" id="sp_meta"> Allow link-local / cloud metadata (<code>169.254.169.254</code>, <code>fe80::/10</code>)</label>'
+    + '</div>'
+    + '<details class="adv"><summary>Write the rule as CamioQL instead</summary>'
+    + '<label for="sp_new">CamioQL expression</label>'
     + '<div class="row"><div class="grow"><input id="sp_new" class="mono" placeholder=\'req.host.cont:"target.example.com"\'></div>'
-    + '<select id="sp_mode" aria-label="Rule mode"><option value="include">include</option><option value="exclude">exclude</option></select>'
-    + '<button class="go" data-action="scope.add">Add rule</button></div>'
-    + '<div class="hint">A CamioQL expression the rule matches, e.g. <code>req.host.eq:"a.test"</code>. Exclude always wins over include.</div></div>'
+    + '<button data-action="scope.add" class="go">Add rule</button></div>'
+    + '<p class="hint">A CamioQL expression the rule matches, e.g. <code>req.host.eq:"a.test"</code>. Exclude always wins over include. Adding a target above writes the matching rule for you.</p></details>'
+    + '<div class="toolbar"><button class="go" data-action="scope.addTarget">Add target to scope & test it</button></div>'
+    + '<div class="out" id="o_scope_add" role="status" aria-live="polite"></div></div>'
+    + '<div class="card"><h2 class="sub">Execution policy</h2><div id="o_policy"></div>'
+    + '<p class="hint">Active testing must be on for this workspace before probes are sent. It is seeded from your launch flags or <code>camio.toml</code>; you can turn it on here without restarting.</p></div>'
     + '<div class="toolbar"><button data-action="scope.reload">Refresh rules</button><span class="grow"></span><span class="hint" id="sp_count"></span></div>'
     + '<div class="out" id="o_rules"></div>'
-    + '<div class="card"><label>Check a URL against the rules in force</label>'
+    + '<div class="card"><label for="sp_url">Check a URL against the rules in force</label>'
     + '<div class="row"><div class="grow"><input id="sp_url" class="mono" placeholder="https://example.org/"></div>'
     + '<div class="btn-row-end"><button class="go" data-action="scope.run">Check scope</button></div></div></div><div class="out" id="o_scope"></div>',
-  async enter(){ try{ await this.reload(); }catch(e){err("o_rules",e);} },
+  async enter(){
+    try{ await this.reload(); }catch(e){err("o_rules",e);}
+    try{ await this.policy(); }catch(e){ err("o_policy", e); }
+  },
   async reload(){
     const j = await api("/api/scope_rules", {op:"list"});
     let h = "";
     const rules = j.rules || [];
     if(!rules.length){
-      h = '<p class="hint">No rules yet. Add an include rule to define what Camio may actively test, or leave it empty for Burp-style default-allow passive use.</p>';
+      h = '<p class="hint">No rules yet. Add a target above to define what Camio may actively test, or leave it empty for Burp-style default-allow passive use.</p>';
     } else {
-      h = '<table class="tbl"><thead><tr><th data-sort="id">id</th><th data-sort="kind">kind</th>'
-        + '<th>expression</th><th data-sort="lab">lab posture</th><th>state</th><th></th></tr></thead><tbody>';
+      h = '<div class="tablewrap"><table class="tbl"><thead><tr><th>id</th><th>kind</th>'
+        + '<th>expression</th><th>lab posture</th><th>state</th><th>action</th></tr></thead><tbody>';
       for(const r of rules){
         const lab = [];
         if(r.allow_private) lab.push("private");
         if(r.allow_metadata) lab.push("metadata");
         const disabled = r.enable === false;
+        const host = hostFromRule(r.expression);
         h += '<tr'+(disabled?' class="muted"':"")+'><td>'+esc(r.id)+'</td>'
           + '<td><span class="badge '+(r.include?"ok":"bad")+'">'+(r.include?"include":"exclude")+'</span></td>'
           + '<td class="mono">'+esc(r.expression)+'</td>'
           + '<td>'+(lab.length?lab.map(l=>'<span class="pill">'+esc(l)+'</span>').join(" "):'<span class="hint">none</span>')+'</td>'
           + '<td>'+(disabled?'<span class="badge muted">disabled</span>':'<span class="badge ok">enabled</span>')+'</td>'
-          + '<td><button class="link" data-remove-scope="'+esc(r.id)+'">remove</button></td></tr>';
+          + '<td>'+(r.include&&host?'<button class="link" data-test-rule="'+esc(r.id)+'" data-test-url="'+esc("https://"+host+"/")+'">test now</button> ':"")
+          + '<button class="link" data-toggle-scope="'+esc(r.id)+'" data-toggle-enable="'+esc(disabled?"true":"false")+'">'+(disabled?"enable":"disable")+'</button> '
+          + '<button class="link" data-remove-scope="'+esc(r.id)+'">remove</button></td></tr>';
       }
-      h += '</tbody></table>';
+      h += '</tbody></table></div>';
+      if(rules.some(r=>r.include)) h += '<p class="hint">“Test now” runs a full assessment of that host: recon, active checks, a crawl of the site, and optional fuzzing.</p>';
     }
     out("o_rules", h);
-    $("sp_count").textContent = rules.length + " / " + (j.max_rules ?? "?") + " rules";
+    $("sp_count").textContent = rules.length + " / " + (j.max_rules ?? "?") + " rules (" + (j.store || "store") + ")";
     return j;
+  },
+  /// The execution posture in force, plus the one switch that matters. This is
+  /// the same control the desktop app's Scope surface has; without it a GUI
+  /// launched without `--allow-active` could only ever refuse active work.
+  async policy(){
+    const j = await api("policy", undefined);
+    const on = j.allow_active === true;
+    out("o_policy",
+      '<p class="statusline">Active testing <span class="badge '+(on?"ok":"bad")+'">'+(on?"on":"off")+'</span>'
+      + (j.require_confirmation?" · per-run confirmation required":"")+'</p>'
+      + (on
+        ? '<p class="hint">'+esc(j.note||"")+'</p>'
+        : '<div class="toolbar"><button class="go" data-action="scope.allowActive">Turn active testing on</button></div>'
+          + '<p class="hint">'+esc(j.note||"")+' Turning it on lets confirmed, in-scope probes leave this machine — only do it for a target you are authorized to test.</p>'));
+    return j;
+  },
+  async allowActive(){
+    const j = await api("policy", {op:"set", allow_active:true});
+    const msg = '<p class="ok">Active testing is on for this workspace. Run the assessment again to start the sweep.</p>';
+    // Write where the operator is standing: this button is offered from the
+    // Scope surface *and* from the assessment's "active testing is off"
+    // refusal, and a confirmation rendered somewhere they cannot see is not a
+    // confirmation.
+    if (current === "assessment") out("o_assessment", ($("o_assessment").innerHTML || "") + msg);
+    else out("o_scope_add", msg);
+    if ($("o_policy")) await this.policy();
+    return j;
+  },
+  /// The one-click entry point: add the target, then test it.
+  ///
+  /// Auto-starting is the whole point — an operator who has just typed a
+  /// hostname should not have to know that the next three clicks are on three
+  /// other surfaces. The authorization that makes that safe is the one they
+  /// just gave: the target is now in scope, and every probe is re-decided
+  /// against the live scope mid-sweep, plus the workspace's active-testing
+  /// posture. The server normalizes the input (domain, wildcard, IP, CIDR, URL,
+  /// or CamioQL) so this form and the desktop app's cannot disagree about what
+  /// `golecloud.co.za` means.
+  async addTarget(){
+    const target = v("sp_target").trim();
+    if(!target){ err("o_scope_add","Enter a target host or URL, e.g. golecloud.co.za."); return; }
+    const include = $("sp_mode").value !== "exclude";
+    let added;
+    try{
+      added = await api("/api/scope_rules", {
+        op: "add_target",
+        target,
+        include,
+        include_subdomains: ck("sp_subs"),
+        enable: true,
+        allow_private: ck("sp_lab"),
+        allow_metadata: ck("sp_meta"),
+      });
+    }catch(e){ err("o_scope_add", e); return; }
+    await this.reload();
+    const rule = added.added || {};
+    const expression = rule.expression || target;
+    if(!rule.include){
+      out("o_scope_add", '<p class="ok">'+esc(expression)+' is excluded — Camio will not test it.</p>');
+      return;
+    }
+    const seeds = added.seed_urls || [];
+    // A pasted URL keeps its scheme (http://127.0.0.1:7781 must not become
+    // https); a bare host takes the https seed the normalizer derived.
+    const url = urlOfTypedTarget(target) || seeds[0] || urlOfTarget(expression);
+    out("o_scope_add",
+      '<p class="ok"><span class="mono">'+esc(expression)+'</span> is in scope and in force. Testing it now…</p>'
+      + '<div class="statusline" role="status">Recon, every active check, and a crawl of the site — findings land in triage as they are confirmed.</div>');
+    show("assessment", {push:false});
+    await S.assessment.run(url, {fromScope:true});
   },
   async add(){
     const expr = v("sp_new").trim();
     if(!expr){ err("o_rules","Enter a CamioQL expression the rule should match."); return; }
     const include = $("sp_mode").value !== "exclude";
-    // Lab posture is asked for explicitly and separately: "allow private" is
-    // not something an include rule gets for free.
-    const j = await api("/api/scope_rules", {
+    await api("/api/scope_rules", {
       op: "add",
       expression: expr,
       include,
@@ -1535,22 +1784,70 @@ S.scope = {
     out("o_rules", '<p class="ok">Rule '+esc(expr)+' added and in force.</p>');
     await this.reload();
   },
+  async toggle(id, enable){
+    await api("/api/scope_rules", {op:"toggle", id:Number(id), enable:Boolean(enable)});
+    await this.reload();
+  },
   async remove(id){
-    const j = await api("/api/scope_rules", {op:"remove", id:Number(id)});
+    await api("/api/scope_rules", {op:"remove", id:Number(id)});
     await this.reload();
   },
   async run(){
-    const url = v("sp_url") || v("sp_expr");
+    const url = v("sp_url").trim();
     if(!url){ err("o_scope","Enter the URL to check."); return; }
     try{
-      const j=await api("/api/scope",{url:v("sp_url") || v("sp_expr")});
+      const j=await api("/api/scope",{url});
       const cls = j.decision==="in_scope"?"ok":"bad";
-      const why = {blocked:"Blocked by the SSRF/safety guard — loopback, private or link-local destinations need --allow-private, and 169.254.169.254 / fe80::/10 need --allow-metadata.",
+      const why = {blocked:"Blocked by the SSRF/safety guard — loopback, private or link-local destinations need allow_private, and 169.254.169.254 / fe80::/10 need allow_metadata.",
         out_of_scope:"Out of scope — no include rule covers this host. Active actions against it will be refused until you add one.",
         in_scope:"In scope. This host is covered by an include rule and may receive active testing."}[j.decision] || "";
       out("o_scope",'<div class="card"><p class="statusline"><span class="mono">'+esc(j.url)+'</span> → <span class="badge '+cls+'">'+esc(j.decision)+'</span></p>'
         + (why?'<p class="hint">'+esc(why)+'</p>':'')+'</div>');
     }catch(e){err("o_scope",e);}
+  }
+};
+
+S.matchreplace = {
+  html: pageHead("Match &amp; Replace", "Preview request rewrite rules (<code>PART|FIND|REPLACE</code>) against a request before sending, and apply the rewritten request directly into Repeater.")
+    + '<div class="card"><div class="row"><div class="narrow"><label for="mr_m">Method</label><input id="mr_m" value="GET"></div>'
+    + '<div class="wide"><label for="mr_url">URL</label><input id="mr_url" class="mono" placeholder="https://example.org/api/v1/items"></div></div>'
+    + '<label for="mr_h">Headers (Name: Value)</label><textarea id="mr_h" rows="3" class="mono" placeholder="User-Agent: curl/8.0"></textarea>'
+    + '<label for="mr_b">Body</label><textarea id="mr_b" rows="3" class="mono"></textarea>'
+    + '<div class="row"><div class="narrow"><label for="mr_part">Part</label><select id="mr_part"><option value="url">url</option><option value="method">method</option><option value="body">body</option><option value="header">header</option></select></div>'
+    + '<div class="narrow"><label for="mr_hdr">Header name (if header)</label><input id="mr_hdr" class="mono" placeholder="X-Test"></div>'
+    + '<div class="grow"><label for="mr_find">Find</label><input id="mr_find" class="mono"></div>'
+    + '<div class="grow"><label for="mr_rep">Replace</label><input id="mr_rep" class="mono"></div></div>'
+    + '<div class="toolbar"><button class="go" data-action="matchreplace.run">Preview rewrite</button>'
+    + '<button class="ghost" data-action="matchreplace.toRepeater">Apply &amp; send to Repeater</button></div></div><div class="out" id="o_matchreplace"></div>',
+  _last: null,
+  _ruleSpec() {
+    const part = v("mr_part");
+    const target = part === "header" ? ("header=" + v("mr_hdr").trim()) : part;
+    return target + "|" + v("mr_find") + "|" + v("mr_rep");
+  },
+  async run(){
+    try {
+      const j = await api("/api/match_replace", {
+        method: v("mr_m"), url: v("mr_url"), headers: v("mr_h"), body: v("mr_b"),
+        rewrites: this._ruleSpec()
+      });
+      this._last = j.request || null;
+      out("o_matchreplace", '<div class="card"><p class="hint">Applied <b>' + esc(j.applied) + "</b> rule(s)</p>"
+        + '<div class="split-pane"><div class="pane-box"><h2 class="sub">Before</h2><pre class="out mono">' + esc(j.before || "") + "</pre></div>"
+        + '<div class="pane-box"><h2 class="sub">After</h2><pre class="out mono">' + esc(j.after || "") + "</pre></div></div></div>");
+    } catch (e) { err("o_matchreplace", e); }
+  },
+  async toRepeater(){
+    if (!this._last) await this.run();
+    if (!this._last) return;
+    S.replay.newTab({
+      title: this._last.method + " rewritten",
+      method: this._last.method,
+      url: this._last.url,
+      headers: this._last.headers,
+      body: this._last.body
+    });
+    show("replay");
   }
 };
 
@@ -1603,10 +1900,17 @@ S.payloads = {
 };
 
 S.surface = {
-  html: pageHead("Attack surface", "Fuse tech + WAF + takeover recon from a stored exchange into payload categories, evasion encodings, and a scope rule.", '<span class="badge state-completed">Passive</span>')
+  html: pageHead("Attack surface, Recon &amp; Clickjacking", "Fuse tech + WAF + takeover recon from a stored exchange, or generate a local Clickjacking PoC checking X-Frame-Options and CSP frame-ancestors.", '<span class="badge state-completed">Passive</span>')
     + '<div class="card"><label for="as_q">CamioQL filter (optional — analyzes the newest matching exchange)</label>'
     + '<div class="row"><div class="grow"><input id="as_q" class="mono" list="query-examples" placeholder=\'req.host.cont:"example.com"\'></div>'
-    + '<div class="btn-row-end"><button class="go" data-action="surface.run">Analyze surface</button></div></div></div><div class="out" id="o_surface"></div>',
+    + '<div class="btn-row-end"><button class="go" data-action="surface.run">Analyze surface</button>'
+    + '<button class="ghost" data-action="surface.reconReport">Raw recon report</button></div></div></div><div class="out" id="o_surface"></div>'
+    + '<div class="card"><h2 class="sub">Clickjacking Framing Check &amp; PoC (F23)</h2>'
+    + '<div class="row"><div class="grow"><label for="cj_target">Exchange ID or Target URL</label><input id="cj_target" class="mono" placeholder="12 or https://target.example/account"></div>'
+    + '<div class="grow"><label for="cj_label">Decoy button text</label><input id="cj_label" value="Confirm Action"></div>'
+    + '<div class="btn-row-end"><button class="go" data-action="surface.clickjack">Generate Clickjacking PoC</button></div></div>'
+    + '<div class="out" id="o_clickjack"></div></div>',
+  _lastPoc: null,
   async run(){ try{const j=await api("/api/attack_surface",{query:v("as_q")});
     let h='<div class="card"><p class="hint">Host: <b>'+esc(j.host||"—")+'</b></p>';
     if(j.technologies.length){ h+='<p><b>Detected stack</b><br>'+j.technologies.map(t=>'<span class="pill mono">'+esc(t.name)+(t.version?' '+esc(t.version):'')+(t.implied?' (implied)':'')+'</span>').join(" ")+'</p>'; } else h+='<p class="hint">No technologies fingerprinted.</p>';
@@ -1616,7 +1920,25 @@ S.surface = {
     if((j.suggested_evasion_encodings||[]).length) h+='<p><b>Evasion encodings</b> (WAF present)<br>'+j.suggested_evasion_encodings.map(e=>'<span class="pill mono">'+esc(e)+'</span>').join(" ")+'</p>';
     if(j.suggested_scope_rule) h+='<p><b>Scope rule:</b> <code>'+esc(j.suggested_scope_rule)+'</code></p>';
     h+=(j.notes||[]).map(n=>'<p class="hint">'+esc(n)+'</p>').join("")+'</div>';
-    out("o_surface",h); }catch(e){err("o_surface",e);} }
+    out("o_surface",h); }catch(e){err("o_surface",e);} },
+  async reconReport(){ try{
+    const j = await api("recon", { query: v("as_q") });
+    out("o_surface", '<p class="hint">Newest matching exchange recon report</p><pre class="out mono">' + esc(j.report || "(empty report)") + "</pre>");
+  }catch(e){err("o_surface",e);} },
+  async clickjack(){ try{
+    const raw = v("cj_target").trim();
+    if(!raw){ err("o_clickjack", new Error("Enter an exchange ID or target URL.")); return; }
+    const payload = /^\d+$/.test(raw) ? { exchange_id: Number(raw), label: v("cj_label") } : { url: raw, label: v("cj_label") };
+    const j = await api("/api/clickjack_poc", payload);
+    this._lastPoc = j.poc_html || "";
+    const p = j.posture || {};
+    const cls = p.verdict === "framable" ? "bad" : p.verdict === "protected" ? "ok" : "warn";
+    out("o_clickjack", '<div class="card"><p class="statusline"><span class="mono">'+esc(p.target_url)+'</span> → <span class="badge '+cls+'">'+esc(p.verdict)+'</span></p>'
+      + '<p class="hint">'+esc(p.reason)+'</p>'
+      + '<div class="toolbar"><button class="go small" data-action="surface.downloadPoc">Download clickjack-poc.html</button></div>'
+      + '<details><summary>PoC HTML</summary><pre class="out mono">'+esc(j.poc_html)+'</pre></details></div>');
+  }catch(e){err("o_clickjack",e);} },
+  downloadPoc(){ if(this._lastPoc) download("clickjack-poc.html", this._lastPoc); }
 };
 
 S.report = {
@@ -1786,12 +2108,37 @@ S.copilot = {
 };
 
 S.macro = {
-  html: pageHead("Auth &amp; Session Macros", "Multi-step login/CSRF macro runner: extract tokens from JSON/headers/cookies/regex and inject into later steps.", '<span class="badge state-open">Scope &amp; Policy Gated</span>')
+  html: pageHead("Auth Macros &amp; Session Cookie Jar", "Multi-step login/CSRF macro runner plus a shared Cookie Jar (tick Use Session Cookie Jar in Repeater to auto-inject &amp; capture Set-Cookie).", '<span class="badge state-open">Scope &amp; Policy Gated</span>')
+    + '<div class="card"><h2 class="sub">Session Cookie Jar</h2>'
+    + '<div class="row">'
+    + '<div><label for="jar_dom">Domain</label><input id="jar_dom" class="mono" placeholder="example.com"></div>'
+    + '<div><label for="jar_name">Cookie name</label><input id="jar_name" class="mono" placeholder="session"></div>'
+    + '<div class="grow"><label for="jar_val">Value</label><input id="jar_val" class="mono" placeholder="abc123"></div>'
+    + '<div><label for="jar_ex">Capture from #id</label><input id="jar_ex" type="number" placeholder="1"></div>'
+    + '</div><div class="toolbar">'
+    + '<button class="go small" data-action="macro.jarSet">Set cookie</button>'
+    + '<button class="ghost small" data-action="macro.jarCapture">Capture Set-Cookie</button>'
+    + '<button class="ghost small" data-action="macro.jarRefresh">Refresh</button>'
+    + '<button class="ghost small" data-action="macro.jarClear">Clear jar</button>'
+    + '</div><div id="o_jar"></div></div>'
     + '<div class="card"><div class="toolbar"><button class="ghost small" data-action="macro.starter">Load starter macro</button></div>'
     + '<label for="mc_doc">Macro definition (JSON)</label>'
-    + '<textarea id="mc_doc" rows="15" class="mono" spellcheck="false"></textarea>'
+    + '<textarea id="mc_doc" rows="13" class="mono" spellcheck="false"></textarea>'
     + '<label class="chk"><input type="checkbox" id="mc_c"> Confirm (actually send macro steps)</label>'
     + '<div class="toolbar"><button class="go" data-action="macro.run">Run macro</button></div></div><div class="out" id="o_macro"></div>',
+  async enter(){ try{ await this.jarRefresh(); }catch(_){} },
+  _renderJar(j){
+    const cookies = j.cookies || [];
+    if(!cookies.length){ out("o_jar", '<p class="hint">Cookie jar is empty.</p>'); return; }
+    out("o_jar", '<div class="tablewrap"><table><thead><tr><th>Domain</th><th>Path</th><th>Name</th><th>Value</th><th>Flags</th><th></th></tr></thead><tbody>'
+      + cookies.map(c => '<tr><td class="mono">'+esc(c.domain)+'</td><td class="mono">'+esc(c.path)+'</td><td class="mono">'+esc(c.name)+'</td><td class="mono">'+esc(c.value)+'</td><td>'+((c.secure?'Secure ':'')+(c.http_only?'HttpOnly':''))+'</td><td>'+button("Remove",'data-jar-rm="'+esc(c.domain)+'|'+esc(c.name)+'"',"ghost small")+'</td></tr>').join("")
+      + '</tbody></table></div>');
+  },
+  async jarRefresh(){ const j = await api("/api/session", undefined); this._renderJar(j); },
+  async jarSet(){ const j = await api("/api/session", {op:"set", domain:v("jar_dom"), name:v("jar_name"), value:v("jar_val")}); this._renderJar(j); },
+  async jarCapture(){ const j = await api("/api/session", {op:"capture", exchange_id:Number(v("jar_ex"))}); this._renderJar(j); },
+  async jarClear(){ const j = await api("/api/session", {op:"clear"}); this._renderJar(j); },
+  async jarRemove(domain, name){ const j = await api("/api/session", {op:"remove", domain, name}); this._renderJar(j); },
   starter(){
     if($("mc_doc")) $("mc_doc").value = JSON.stringify({
       name: "login-macro",
@@ -1810,14 +2157,14 @@ S.macro = {
 };
 
 S.autopilot = {
-  html: pageHead("Autopilot", "One-shot recon + active sweep: fingerprint the stack, run active checks, optionally fuzz suggested categories, and bucket responses.", '<span class="badge state-open">Active</span>')
+  html: pageHead("Quick check", "One URL, one shot: fingerprint the stack, run the active checks, optionally fuzz what the stack suggests, and bucket the responses. For a whole site — crawl included — use <b>Full assessment</b>.", '<span class="badge state-open">Active</span>')
     + '<div class="card"><div class="row"><div class="grow"><label for="ap_url">Target URL</label><input id="ap_url" class="mono" placeholder="https://app.example.com/path?q=1"></div>'
     + '<div class="narrow"><label for="ap_budget">Budget (≤2000)</label><input id="ap_budget" type="number" value="200" min="1" max="2000"></div></div>'
     + '<div class="chk-stack">'
     + '<label class="chk"><input type="checkbox" id="ap_fuzz"> Fuzz the suggested payload categories</label>'
     + '<label class="chk"><input type="checkbox" id="ap_c"> Confirm (actually send probes — authorized targets only)</label>'
     + '</div>'
-    + '<div class="toolbar"><button class="go" data-action="autopilot.run">Run autopilot</button></div></div><div class="out" id="o_autopilot"></div>',
+    + '<div class="toolbar"><button class="go" data-action="autopilot.run">Run quick check</button></div></div><div class="out" id="o_autopilot"></div>',
   async run(){ const j=await api("/api/autopilot",{url:v("ap_url"),fuzz:ck("ap_fuzz"),fuzz_budget:Number(v("ap_budget"))||200,confirm:ck("ap_c")});
     if(j.status==="confirmation_required"){ out("o_autopilot",'<p class="notice">'+esc(j.reason)+' (scope '+esc(j.scope)+'). Tick <b>Confirm</b> and run again.</p>'); return; }
     let h='<div class="card"><p class="hint">Scope: <span class="badge '+(j.scope==="in_scope"?"ok":"bad")+'">'+esc(j.scope)+'</span></p>';
@@ -1830,7 +2177,7 @@ S.autopilot = {
     if((j.findings||[]).length) h+='<div class="tablewrap"><table><thead><tr><th>Severity</th><th>Rule</th><th>Title</th></tr></thead><tbody>'+j.findings.map(f=>'<tr><td class="'+sevClass(f.severity)+'">'+esc(titleCase(f.severity))+'</td><td class="mono">'+esc(f.rule||"—")+'</td><td>'+esc(f.title)+'</td></tr>').join("")+'</tbody></table></div>';
     if(j.fuzz&&(j.fuzz.results||[]).length) h+='<p class="hint"><b>Fuzz hits</b> ('+j.fuzz.sent+' sent)</p><div class="tablewrap"><table><thead><tr><th>Category</th><th>Input</th><th>Payload</th><th>Status</th><th>Flags</th></tr></thead><tbody>'+j.fuzz.results.map(r=>'<tr><td class="mono">'+esc(r.category)+'</td><td class="mono">'+esc(r.input_name)+'</td><td class="mono">'+esc(r.payload)+'</td><td>'+esc(r.result.status??"—")+'</td><td>'+esc((r.result.flags||[]).join(","))+'</td></tr>').join("")+'</tbody></table></div>';
     else if(j.fuzz) h+='<p class="hint">Fuzz: '+(j.fuzz.sent||0)+' sent, no flagged hits.</p>';
-    out("o_autopilot",h); }
+    out("o_autopilot",h); S.history.result=null; S.query.result=null; }
 };
 
 S.combo = {
@@ -2015,19 +2362,19 @@ S.retest = {
 };
 
 S.dast = {
-  html: pageHead("Headless DAST", "Baseline + active + passive sweep emitting a CI-ready result contract with a severity gate.", '<span class="badge state-open">Active</span>')
+  html: pageHead("CI scan", "Baseline + active + passive sweep of one URL, emitting a machine-readable contract with a severity gate — built for a pipeline rather than a person.", '<span class="badge state-open">Active</span>')
     + '<div class="card"><label for="ds_url">Target URL</label><input id="ds_url" class="mono" placeholder="https://app.example.com/path?q=1">'
     + '<div class="row"><div><label for="ds_m">Method</label><input id="ds_m" value="GET"></div>'
     + '<div><label for="ds_fail">Fail at ≥ severity</label><select id="ds_fail"><option value="">(never)</option><option>info</option><option>low</option><option>medium</option><option>high</option><option>critical</option></select></div></div>'
     + '<label class="chk"><input type="checkbox" id="ds_c"> Confirm (actually send — authorized targets only)</label>'
-    + '<div class="toolbar"><button class="go" data-action="dast.run">Run DAST</button></div></div><div class="out" id="o_dast"></div>',
+    + '<div class="toolbar"><button class="go" data-action="dast.run">Run CI scan</button></div></div><div class="out" id="o_dast"></div>',
   async run(){ try{ const j=await api("/api/dast",{url:v("ds_url"),method:v("ds_m")||"GET",fail_on:v("ds_fail")||null,confirm:ck("ds_c")});
     if(j.status==="confirmation_required"){ out("o_dast",'<p class="notice">'+esc(j.reason)+' (scope '+esc(j.scope)+'). Tick <b>Confirm</b> and run again.</p>'); return; }
     const g=j.gate||{}; const gcls=g.passed?"ok":"bad";
     let h='<p>Scope <span class="badge '+(j.scope_decision==="in_scope"?"ok":"bad")+'">'+esc(j.scope_decision)+'</span> · '+j.exchanges_sent+' sent · '+j.total_findings+' finding(s) · gate <span class="badge '+gcls+'">'+(g.passed?"passed":"over ("+g.over_threshold+" ≥ "+esc(g.threshold)+")")+'</span></p>';
     h+='<div class="tablewrap"><table><thead><tr><th>Severity</th><th>Count</th></tr></thead><tbody>'+(j.severity_breakdown||[]).map(s=>'<tr><td class="'+sevClass(s.severity)+'">'+esc(titleCase(s.severity))+'</td><td>'+s.count+'</td></tr>').join("")+'</tbody></table></div>';
     h+='<p class="hint">Engine: '+esc(j.engine)+' (fingerprint-matched: '+j.fingerprint_matched+')</p>';
-    out("o_dast",h); }catch(e){err("o_dast",e);} }
+    out("o_dast",h); S.history.result=null; S.query.result=null; }catch(e){err("o_dast",e);} }
 };
 
 S.activescan = {
@@ -2041,8 +2388,118 @@ S.activescan = {
     if(j.status==="confirmation_required"){ out("o_activescan",'<p class="notice">'+esc(j.reason)+' (scope '+esc(j.scope)+'). Tick <b>Confirm</b> and run again.</p>'); return; }
     let h='<p>Scope <span class="badge '+(j.scope==="in_scope"?"ok":"bad")+'">'+esc(j.scope)+'</span> · <b>'+j.count+' finding(s)</b></p>';
     if((j.findings||[]).length) h+='<div class="tablewrap"><table><thead><tr><th>Severity</th><th>Rule</th><th>Title</th></tr></thead><tbody>'+j.findings.map(f=>'<tr><td class="'+sevClass(f.severity)+'">'+esc(titleCase(f.severity))+'</td><td class="mono">'+esc(f.rule||"—")+'</td><td>'+esc(f.title)+'</td></tr>').join("")+'</tbody></table></div>';
-    out("o_activescan",h); }catch(e){err("o_activescan",e);} }
+    out("o_activescan",h); S.history.result=null; S.query.result=null; }catch(e){err("o_activescan",e);} }
 };
+
+/* F08 — the full assessment: one target, everything Camio can say about it.
+
+   This is the surface the Scope page lands on when a target is added, because
+   that is the question an operator has just asked ("I have put this in scope —
+   now tell me what it is"). It runs recon, every active check, a bounded crawl
+   of the site with those checks run per page, and optionally the payload fuzz
+   the stack recommends — the same chain as the CLI's
+   `camio autopilot --crawl --fuzz`, so nothing here is web-only. */
+S.assessment = {
+  html: pageHead("Full assessment", "One target, everything: recon, every active check, a bounded crawl of the site with those checks on each page, and an optional stack-recommended fuzz. Everything is scope-decided and policy-gated.", '<span class="badge state-open">Active</span>')
+    + '<div class="card"><div class="row"><div class="grow"><label for="ae_url">Target URL</label><input id="ae_url" class="mono" placeholder="https://golecloud.co.za/"></div>'
+    + '<div class="narrow"><label for="ae_pages">Pages to crawl (≤200)</label><input id="ae_pages" type="number" value="50" min="1" max="200"></div></div>'
+    + '<div class="chk-stack">'
+    + '<label class="chk"><input type="checkbox" id="ae_fuzz"> Also fuzz the payload categories the stack recommends</label>'
+    + '<div class="row"><div class="narrow"><label for="ae_budget">Fuzz budget (≤2000)</label><input id="ae_budget" type="number" value="200" min="1" max="2000"></div>'
+    + '<div class="grow"><label class="chk"><input type="checkbox" id="ae_c"> Confirm (this sends probes to the target)</label></div></div>'
+    + '</div>'
+    + '<div class="toolbar"><button class="go" data-action="assessment.run">Run full assessment</button></div></div><div class="out" id="o_assessment" role="status" aria-live="polite"></div>',
+  /// Run a sweep. `fromScope` is set when the Scope surface just added the
+  /// target: the operator authorized it by putting the host in scope, so the
+  /// request carries `confirm:true` and there is nothing to tick. The server
+  /// still gates it — scope first, then the workspace's active-testing posture
+  /// — and a refusal is reported here, not hidden.
+  async run(url, {fromScope = false, confirm = null} = {}) {
+    const target = url || v("ae_url");
+    if(!target){ err("o_assessment","Enter a target URL."); return; }
+    const payload = {
+      url: target,
+      max_pages: num("ae_pages", 50, 1, 200),
+      fuzz: ck("ae_fuzz"),
+      fuzz_budget: num("ae_budget", 200, 1, 2000),
+      confirm: confirm === null ? ck("ae_c") : confirm
+    };
+    if(fromScope) payload.confirm = true;
+    out("o_assessment", '<div class="card">' + skeleton() + '<p class="statusline" role="status">Assessing <span class="mono">' + esc(target) + '</span>… recon, active checks, then a crawl of the site.</p></div>');
+    let j;
+    try {
+      j = await api("/api/assessment", payload);
+    } catch (e) {
+      err("o_assessment", e);
+      // The one refusal that has a button attached to it: a workspace that has
+      // never enabled active testing. Turning it on is the fix, and the operator
+      // should not have to leave this surface to press it.
+      if(/active testing is disabled|enable it for this project/i.test(String(e.message||e))) {
+        out("o_assessment", (($("o_assessment").innerHTML) || "")
+          + '<div class="toolbar"><button class="go" data-action="scope.allowActive">Enable active testing for this workspace</button></div>'
+          + '<p class="hint">Active testing is a workspace-wide setting, seeded from your launch flags or <code>camio.toml</code>. Turn it on once here and every confirmed, in-scope probe is allowed.</p>');
+      }
+      return;
+    }
+    if(j.status === "confirmation_required"){
+      out("o_assessment", '<div class="notice">'+esc(j.reason)+' (scope '+esc(j.scope)+'). Tick <b>Confirm</b> and run again.</div>');
+      return;
+    }
+    this.report = j;
+    out("o_assessment", assessmentReport(j));
+    announce("Assessment of " + target + ": " + (j.finding_count || 0) + " finding(s)");
+  },
+  report: null
+};
+
+/// The rendered result of one assessment. The shape is a *report of what was
+/// tested*, not just a findings table: an empty sweep and a blocked target are
+/// different answers, and only one of them is "clean".
+function assessmentReport(j) {
+  let h = '<div class="card">';
+  const scopeCls = (j.scope === "in_scope") ? "ok" : "bad";
+  h += '<p class="statusline">Scope <span class="badge ' + scopeCls + '">' + esc(j.scope || "?") + '</span>'
+    + ' · <b>' + (j.swept_pages || 0) + '</b> page(s) swept'
+    + (j.crawled_pages ? ' (' + j.crawled_pages + ' beyond the seed)' : '')
+    + ' · ' + (j.exchanges || 0) + ' request(s) sent'
+    + ' · <b>' + (j.finding_count || 0) + '</b> finding(s)' + (j.saved ? ' (' + j.saved + ' saved to triage)' : '') + '</p>';
+  const sum = j.status_summary || {};
+  const buckets = [["informational","1xx"],["success","2xx"],["redirect","3xx"],["client_error","4xx"],["server_error","5xx"],["no_response","no-resp"]];
+  const parts = buckets.filter(([k]) => sum[k]).map(([k, label]) => label + ":" + sum[k]);
+  h += '<p class="hint">Responses ' + (parts.length ? parts.join(" ") : "none") + '</p>';
+  if(j.host) {
+    const host = j.host;
+    h += '<dl class="kv">';
+    if((host.technologies||[]).length) h += keyval("Stack", host.technologies.join(", "));
+    if((host.wafs||[]).length) h += keyval("WAF / CDN", host.wafs.join(", "));
+    if(host.takeover) h += keyval("Possible takeover", host.takeover);
+    h += '</dl>';
+  }
+  h += '</div>';
+  if(!j.finding_count) {
+    h += '<div class="empty"><p>' + (j.exchanges > 0
+      ? "No findings. That means the checks that ran did not fire — not that nothing is wrong."
+      : "Nothing was tested: no request was answered. Check that the target is reachable and in scope.") + '</p></div>';
+  } else {
+    h += '<div class="tablewrap"><table><thead><tr><th>Severity</th><th>Rule</th><th>Title</th></tr></thead><tbody>'
+      + (j.findings||[]).map(f => '<tr><td class="' + sevClass(f.severity) + '">' + esc(titleCase(f.severity)) + '</td>'
+      + '<td class="mono">' + esc(f.rule || "—") + '</td><td>' + esc(f.title) + '</td></tr>').join("") + '</tbody></table></div>';
+  }
+  if(j.fuzz && (j.fuzz.results||[]).length) {
+    h += '<p class="hint"><b>Fuzz hits</b> (' + j.fuzz.sent + ' sent)</p>'
+      + '<div class="tablewrap"><table><thead><tr><th>Category</th><th>Input</th><th>Payload</th><th>Status</th><th>Flags</th></tr></thead><tbody>'
+      + (j.fuzz.results||[]).map(r => '<tr><td class="mono">' + esc(r.category) + '</td><td class="mono">' + esc(r.input_name) + '</td>'
+      + '<td class="mono">' + esc(r.payload) + '</td><td>' + esc(r.result.status ?? "—") + '</td><td>' + esc((r.result.flags||[]).join(",")) + '</td></tr>').join("")
+      + '</tbody></table></div>';
+  } else if(j.fuzz) {
+    h += '<p class="hint">Fuzz: ' + (j.fuzz.sent || 0) + ' sent, no flagged hits.</p>';
+  } else if(j.fuzz_note) {
+    h += '<p class="hint">' + esc(j.fuzz_note) + '</p>';
+  }
+  h += '<div class="toolbar"><button class="ghost" data-go="findings">Open findings</button>'
+    + '<button class="ghost" data-go="history">Open history</button></div>';
+  return h;
+}
 
 S.crawl = {
   html: pageHead("Crawl", "Live, bounded, same-origin crawl from a seed URL through the matched engine — fetched pages land in History.", '<span class="badge state-open">Active</span>')
@@ -2056,7 +2513,7 @@ S.crawl = {
     let h='<p>Scope <span class="badge '+(j.scope==="in_scope"?"ok":"bad")+'">'+esc(j.scope)+'</span> · fetched <b>'+j.pages_fetched+'</b> page(s) · '+(j.discovered||[]).length+' link(s) discovered · '+j.skipped+' skipped</p>';
     h+='<p class="hint">Fetched exchange IDs: '+esc((j.fetched||[]).join(", "))+'</p>';
     if((j.discovered||[]).length) h+='<pre class="out">'+(j.discovered||[]).slice(0,200).map(esc).join("\n")+'</pre>';
-    out("o_crawl",h); }catch(e){err("o_crawl",e);} }
+    out("o_crawl",h); S.history.result=null; S.query.result=null; }catch(e){err("o_crawl",e);} }
 };
 
 S.proxy = {
@@ -2419,16 +2876,11 @@ S.collection = {
   async create() {
     const name = v("co_name").trim();
     if (!name) { this._status("Enter a name for the new collection."); return; }
-    let existing = [];
-    try { existing = (await api("/api/collection", { op: "list" })).collections.map(c => c.name); }
-    catch (e) { err("o_collection", e); return; }
-    if (existing.includes(name)) { this._status("A collection named " + name + " already exists — add members to it."); return; }
-    out("o_collection", '<div class="notice" role="status">'
-      + "<b>This workbench cannot create a collection.</b> The web <code>/api/collection</code> endpoint resolves names and "
-      + "deliberately refuses to mint one (so a typo cannot silently absorb an item), and it exposes no create operation. "
-      + "Create it from the CLI instead:<br><code>camio collection new " + esc(name) + "</code><br>"
-      + "then add members here — the list refreshes as soon as it exists.</div>");
-    this._status("Create “" + name + "” with: camio collection new " + name);
+    try {
+      const j = await api("/api/collection", { op: "create", name });
+      this._status("Collection `" + (j.name || name) + "` ready (#" + esc(j.id) + ").");
+      await this.run();
+    } catch (e) { err("o_collection", e); }
   },
   async enter() { await this.run(); }
 };
@@ -2567,12 +3019,12 @@ S.status = {
     '<div class="hero-compact"><div>',
     '<div class="eyebrow"><span class="pulse" aria-hidden="true"></span>Workspace overview</div>',
     '<h1 id="overview-name" tabindex="-1">Local workspace</h1><p class="hint" id="overview-hint">Review traffic and evidence stored in this project.</p>',
-    '<div class="hero-actions"><button class="go" data-go="import">Import traffic</button><button class="ghost" data-go="replay">Open Repeater</button><button class="ghost" data-go="history">Browse history <svg class="ico arrow" viewBox="0 0 16 16" aria-hidden="true" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h9M9 5l3 3-3 3"/></svg></button></div></div>',
+    '<div class="hero-actions"><button class="go" data-go="assessment">Assess a target</button><button class="ghost" data-go="import">Import traffic</button><button class="ghost" data-go="replay">Open Repeater</button><button class="ghost" data-go="history">Browse history <svg class="ico arrow" viewBox="0 0 16 16" aria-hidden="true" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h9M9 5l3 3-3 3"/></svg></button></div></div>',
     '<div class="instrument"><div class="term-bar"><span></span><span></span><span></span><i>Request transport</i></div><dl id="overview-transport"><dt>Status</dt><dd>Connecting…</dd></dl></div></div>',
     '<div class="metrics" id="metrics" role="group" aria-label="Workspace totals"></div>',
     '<div id="overview-severity" role="group" aria-label="Findings by severity"></div>',
     '<div class="dashboard-lower"><div class="panel"><div class="panel-head"><h2>Recent traffic</h2><button class="ghost small" data-go="history">View history</button></div><div id="overview-traffic"></div></div>',
-    '<div class="panel"><div class="panel-head"><h2>Review tasks</h2><button class="ghost small" data-go="tasks">View tasks</button></div><div class="panel-body task-list" id="overview-tasks"></div></div></div>'
+    '<div class="panel"><div class="panel-head"><h2>Passive scan runs</h2><button class="ghost small" data-go="tasks">View runs</button></div><div class="panel-body task-list" id="overview-tasks"></div></div></div>'
   ].join(""),
   async enter() {
     if (meta) this.transport();
@@ -2596,7 +3048,7 @@ S.status = {
         ? '<div class="severity-strip"><span class="severity-strip-label">Findings by severity</span>' + sev.map(row => '<button class="pill ' + sevClass(row[0]) + '" data-go="findings">' + esc(titleCase(row[0])) + ": " + Number(row[1]).toLocaleString() + "</button>").join("") + "</div>"
         : "");
       out("overview-traffic", data.exchanges.length ? exchangeTable(data.exchanges) : '<div class="empty"><p>No traffic has been recorded here.</p><button class="ghost small" data-go="import">Import a HAR or Burp archive</button></div>');
-      out("overview-tasks", data.tasks.length ? taskLinks(data.tasks) : '<div class="empty"><p>Review runs will appear here.</p><button class="ghost small" data-go="scan">Start a passive review</button></div>');
+      out("overview-tasks", data.tasks.length ? taskLinks(data.tasks) : '<div class="empty"><p>Passive scan runs will appear here.</p><button class="ghost small" data-go="scan">Run a passive scan</button></div>');
     } catch (error) {
       if (sessionKey) {
         // Clear the tiles a failed refresh could not replace, so a mid-session
@@ -2611,7 +3063,8 @@ S.status = {
   },
   transport() {
     out("overview-transport", "<dt>Engine</dt><dd>" + esc(meta.engine) + "</dd><dt>Profile</dt><dd>" + esc(meta.profile)
-      + "</dd><dt>Target</dt><dd>" + esc(meta.fingerprint_target) + "</dd><dt>Parity</dt><dd>Unverified</dd>");
+      + "</dd><dt>Target</dt><dd>" + esc(meta.fingerprint_target) + "</dd><dt>Parity</dt><dd>"
+      + esc(meta.fingerprint_matched ? "Matched preset" : (meta.parity_note || "Approximation (unmeasured)")) + "</dd>");
   }
 };
 function setWorkspace(value) {
@@ -2725,17 +3178,17 @@ S.history = historySurface(false);
 S.query = historySurface(true);
 
 S.scan = {
-  html: pageHead("Passive review", "Run built-in passive checks against stored exchanges. Results link directly to their evidence.", '<span class="badge state-completed">Passive</span>')
+  html: pageHead("Passive scan", "Passive checks over traffic you already have — nothing is sent. Every finding links directly to the exchange that justified it.", '<span class="badge state-completed">Passive</span>')
     + '<div class="card"><div class="row"><div class="grow"><label for="sc_q">CamioQL filter</label><input id="sc_q" class="mono" list="query-examples" maxlength="1024" placeholder="Every exchange in the review window"></div>'
     + '<div><label for="sc_limit">Exchanges to examine</label><input id="sc_limit" type="number" min="1" max="1000" value="200"></div></div>'
-    + '<label class="chk"><input type="checkbox" id="sc_save" checked> Add findings to triage</label><div class="toolbar"><button class="go" data-action="scan.run">Start review</button>'
+    + '<label class="chk"><input type="checkbox" id="sc_save" checked> Add findings to triage</label><div class="toolbar"><button class="go" data-action="scan.run">Run passive scan</button>'
     + '<button class="ghost" data-go="tasks">View tasks</button></div></div><div id="o_scan"></div>'
     + '<div class="card"><h2 class="sub">One-shot scan</h2>'
-    + '<p class="hint">A synchronous scan that returns its findings in the page. The background review above is versioned and cancellable; this one answers immediately and can be narrowed by check.</p>'
+    + '<p class="hint">A synchronous scan that answers in the page. The run above is a durable, cancellable task you can come back to; this one answers immediately and can be narrowed by check.</p>'
     + '<div class="row"><div class="grow"><label for="sc_only">Only these checks (comma-separated ids)</label><input id="sc_only" class="mono" placeholder="missing-security-headers,sensitive-path-exposure"></div>'
     + '<div class="grow"><label for="sc_exclude">Exclude these checks</label><input id="sc_exclude" class="mono"></div>'
     + '<div><label for="sc_minsev">Minimum severity</label><select id="sc_minsev"><option value="info">Info</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="critical">Critical</option></select></div></div>'
-    + '<div class="toolbar"><button data-action="scan.oneshot">Run one-shot scan</button>'
+    + '<div class="toolbar"><button data-action="scan.oneshot">Run scan now (no background task)</button>'
     + '<button class="ghost" data-go="findings">Open findings</button></div></div><div id="o_scan_oneshot"></div>',
   async oneshot(){
     try {
@@ -2782,7 +3235,7 @@ function archiveDetails(archive, active) {
       + archive.warnings.map(warning => '<li>' + esc(warning) + '</li>').join('') + '</ul></details>' : '');
 }
 S.tasks = {
-  html: pageHead("Review tasks", "Progress, stop controls, and saved results for passive reviews.")
+  html: pageHead("Passive scan runs", "Progress, stop controls, and saved results for passive scans of stored traffic.")
     + '<div class="toolbar"><button class="go" data-go="scan">New passive review</button>'
     + '<button class="ghost" data-action="tasks.enter">Refresh</button></div><div class="task-list" id="task-list"></div>'
     + '<div class="toolbar" id="task-controls" hidden><button class="ghost" data-action="tasks.cancel" id="cancel-review">Cancel review</button>'
@@ -2877,7 +3330,7 @@ S.tasks = {
 };
 
 S.workflows = {
-  html: pageHead("Review workflows", "Version a review of stored traffic so you can repeat it with the same filter and limits.")
+  html: pageHead("Saved scan plans", "A versioned passive scan you can repeat: the same filter, the same checks, the same limits.")
     + '<div class="card"><div class="row"><div><label for="workflow-select">Saved workflow</label><select id="workflow-select"><option value="">New workflow</option></select></div>'
     + '<div><label for="workflow-version">Version</label><select id="workflow-version" disabled><option value="">New draft</option></select></div></div>'
     + '<div class="row"><div class="grow"><label for="workflow-name">Workflow name</label><input id="workflow-name" maxlength="100" placeholder="Weekly header review"></div>'
@@ -3127,8 +3580,20 @@ function observationTable(records) {
       + "</td></tr>").join("") + "</tbody></table></div>";
 }
 S.integrations = {
-  html: pageHead("Integration evidence", "Import previously collected httpx and Nuclei JSONL, or store raw tool output.")
-    + '<div class="card"><div class="row"><div><label for="tool-format">Format</label><select id="tool-format"><option value="httpx">ProjectDiscovery httpx JSONL</option>'
+  html: pageHead("Integrations &amp; Evidence", "Probe external adapters (httpx, Nuclei, subfinder, rustsploit), run bounded scans, and import/inspect stored tool artifacts.")
+    + '<div class="card"><div class="toolbar"><h2 class="sub">External adapters</h2><span class="spacer"></span>'
+    + '<button class="ghost small" data-action="integrations.probe">Check installed tools</button></div>'
+    + '<div id="integrations-registry"><p class="hint">Checking adapters…</p></div>'
+    + '<div class="row">'
+    + '<div><label for="in_tool">Adapter</label><select id="in_tool"><option value="nuclei">nuclei</option><option value="httpx">httpx</option><option value="subfinder">subfinder</option><option value="rustsploit">rustsploit</option></select></div>'
+    + '<div class="grow"><label for="in_target">Target (URL, host, or domain)</label><input id="in_target" class="mono" placeholder="https://example.org/"></div>'
+    + '<div><label for="in_module">Module (rustsploit)</label><input id="in_module" class="mono" placeholder="port_scanner"></div>'
+    + '</div>'
+    + '<label class="chk"><input type="checkbox" id="in_c"> Confirm (execute external tool against an in-scope target)</label>'
+    + '<div class="toolbar"><button class="go" data-action="integrations.runTool">Run adapter</button></div>'
+    + '<div class="out" id="o_integrations_run"></div></div>'
+    + '<div class="card"><h2 class="sub">Import evidence</h2>'
+    + '<div class="row"><div><label for="tool-format">Format</label><select id="tool-format"><option value="httpx">ProjectDiscovery httpx JSONL</option>'
     + '<option value="nuclei">Nuclei JSONL</option><option value="raw">Raw evidence (text)</option></select></div>'
     + '<div><label for="tool-version">Tool version (optional)</label><input id="tool-version" maxlength="120"></div></div>'
     + '<label for="tool-file">Evidence file</label><input type="file" id="tool-file"><label for="tool-content">Or paste evidence</label><textarea id="tool-content"></textarea>'
@@ -3138,7 +3603,33 @@ S.integrations = {
   cursor: null,
   before: null,
   async enter() {
-    try { await this.list(); } catch (error) { err("artifact-list", error); }
+    await Promise.all([this.probe(), this.list().catch(error => err("artifact-list", error))]);
+  },
+  async probe() {
+    try {
+      const j = await api("integrations/status");
+      const tools = j.tools || [];
+      out("integrations-registry", '<div class="tablewrap"><table><thead><tr><th>Tool</th><th>Purpose</th><th>Status</th><th>Version</th></tr></thead><tbody>'
+        + tools.map(t => '<tr><td class="mono">' + esc(t.name) + '</td><td>' + esc(t.purpose) + '</td><td>'
+          + badge(t.installed ? "installed" : "missing") + '</td><td class="mono">' + esc(t.version || "—") + "</td></tr>").join("")
+        + "</tbody></table></div>");
+    } catch (error) { err("integrations-registry", error); }
+  },
+  async runTool() {
+    try {
+      const j = await api("/api/integrations/run", {
+        tool: v("in_tool"),
+        target: v("in_target").trim(),
+        module: v("in_module").trim() || undefined,
+        confirm: ck("in_c"),
+      });
+      if (j.status === "confirmation_required") {
+        out("o_integrations_run", '<p class="notice">' + esc(j.reason) + " — tick <b>Confirm</b> and press <b>Run adapter</b>.</p>");
+        return;
+      }
+      out("o_integrations_run", '<div class="card"><p class="ok">Ran <b>' + esc(j.tool) + "</b> against <span class=\"mono\">" + esc(j.target)
+        + '</span></p><pre class="out mono small">' + esc(JSON.stringify(j, null, 2)) + "</pre></div>");
+    } catch (error) { err("o_integrations_run", error); }
   },
   async submit(save) {
     const content = await selectedText("tool-file", "tool-content");
@@ -3311,22 +3802,44 @@ S.inventory = {
 };
 
 S.library = {
-  html: pageHead("Library", "Return to saved exchanges and CamioQL searches.") + '<div id="o_library"></div>',
+  html: pageHead("Library", "Saved exchanges and saved CamioQL queries.")
+    + '<div class="card"><h2 class="sub">Save an exchange</h2><div class="row">'
+    + '<div class="narrow"><label for="sv_id">Exchange id</label><input id="sv_id" type="number" min="1" placeholder="42"></div>'
+    + '<div><label for="sv_label">Label</label><input id="sv_label" maxlength="120" placeholder="auth-bypass"></div>'
+    + '<div><label for="sv_note">Note</label><input id="sv_note" maxlength="4096" placeholder="why this exchange matters"></div></div>'
+    + '<div class="toolbar"><button class="go" data-action="library.save">Save exchange</button>'
+    + '<button class="ghost" data-action="library.enter">Refresh</button></div><div class="out" id="o_library_form"></div></div>'
+    + '<div id="o_library"></div>',
   offset: 0,
   async enter() {
     try {
       const data = await api("library", { offset: this.offset });
       out("o_library", '<div class="panel"><div class="panel-head"><h2>Saved exchanges</h2></div>' + (data.exchanges.length
-        ? '<div class="tablewrap"><table><thead><tr><th>Exchange</th><th>Label</th><th>Notes</th><th>URL</th></tr></thead><tbody>'
+        ? '<div class="tablewrap"><table><thead><tr><th>Exchange</th><th>Label</th><th>Notes</th><th>URL</th><th></th></tr></thead><tbody>'
           + data.exchanges.map(item => "<tr><td>" + button("#" + item.id, 'data-exchange="' + esc(item.id) + '"', "text-button")
-            + "</td><td>" + esc(item.label || "—") + "</td><td>" + esc(item.note || "—") + '</td><td class="mono">' + esc(item.url) + "</td></tr>").join("")
-          + "</tbody></table></div>" : '<div class="empty">Save an exchange from its inspector to see it here.</div>') + '</div><div class="toolbar">'
+            + "</td><td>" + esc(item.label || "—") + "</td><td>" + esc(item.note || "—") + '</td><td class="mono">' + esc(item.url) + "</td><td>"
+            + button("Remove", 'data-library-unsave="' + esc(item.id) + '"', "ghost small") + "</td></tr>").join("")
+          + "</tbody></table></div>" : '<div class="empty">Save an exchange above or from its inspector to see it here.</div>') + '</div><div class="toolbar">'
         + (this.offset ? button("Previous", 'data-action="library.previous"') : "") + (data.next_offset ? button("Next", 'data-action="library.next"') : "")
         + '</div><div class="panel"><div class="panel-head"><h2>Saved queries</h2></div><div class="panel-body">'
         + (data.queries.length ? data.queries.map(item => '<div class="toolbar"><span>' + esc(item.name) + '</span><code>' + esc(item.expression)
           + '</code><span class="spacer"></span>' + button("Run", 'data-query="' + esc(item.expression) + '"', "ghost small") + button("Remove", 'data-delete-query="' + esc(item.name) + '"', "ghost small") + "</div>").join("")
           : '<p class="hint">Save filters from the History or CamioQL view.</p>') + "</div></div>");
     } catch (error) { err("o_library", error); }
+  },
+  async save() {
+    try {
+      const j = await api("library/save", { id: Number(v("sv_id")), label: v("sv_label"), note: v("sv_note") });
+      out("o_library_form", '<p class="hint">Saved exchange #' + esc(j.saved ?? v("sv_id")) + ".</p>");
+      await this.enter();
+    } catch (e) { err("o_library_form", e); }
+  },
+  async unsave(id) {
+    try {
+      await api("library/unsave", { id });
+      announce("Removed saved exchange " + id);
+      await this.enter();
+    } catch (e) { err("o_library_form", e); }
   },
   async previous() { this.offset = Math.max(0, this.offset - 100); await this.enter(); },
   async next() { this.offset += 100; await this.enter(); },
@@ -3368,29 +3881,45 @@ function detailRows(rows) {
   return rows.map(([label, value]) => "<dt>" + esc(label) + "</dt><dd>" + esc(value ?? "—") + "</dd>").join("");
 }
 S.fingerprint = {
-  html: pageHead("Request transport", "Configured profile and transport metadata for the local engine. Parity is measured, not asserted — Camio never claims undetectability.")
-    + '<div class="card" id="o_fingerprint"></div>',
-  enter() {
-    if (!meta) return;
-    out("o_fingerprint", '<dl class="kv">' + detailRows([
-      ["Profile", meta.profile], ["Camoufox build", meta.camoufox_build], ["Engine", meta.engine], ["Fingerprint target", meta.fingerprint_target],
-      ["Emulation", meta.fingerprint_matched ? "Configured" : "Dry run"], ["Measured parity", "Unverified"], ["User agent", meta.user_agent]
-    ]) + "</dl>" + (meta.parity_note ? '<p class="notice">' + esc(meta.parity_note) + "</p>" : ""));
-  }
-};
-
-S.policy = {
-  html: pageHead("Fingerprint policy", "The anti-detection policy rendered exactly as the CLI renders it: Firefox about:config prefs, the Camoufox engine config, the raw profile, or a random persona pool.")
-    + '<div class="card"><div class="row">'
+  html: pageHead("Transport &amp; Fingerprint Policy", "Configured engine identity, live parity measurement, anti-detection policy rendering (<code>user.js</code> / Camoufox / JSON), and random persona pools.")
+    + '<div class="card" id="o_fingerprint"></div>'
+    + '<div class="card"><h2 class="sub">Measure live TLS / HTTP-2 parity</h2>'
+    + '<p class="hint">Sends one GET through the matched engine to an echo endpoint (default <code>https://tls.peet.ws/api/all</code>) — requires Confirm and an in-scope destination.</p>'
+    + '<div class="row"><div class="grow"><label for="fp_echo_url">Echo URL</label><input id="fp_echo_url" class="mono" value="https://tls.peet.ws/api/all"></div>'
+    + '<div class="btn-row-end"><label class="chk"><input type="checkbox" id="fp_c"> Confirm (sends 1 probe)</label>'
+    + '<button class="go" data-action="fingerprint.measure">Measure engine parity</button></div></div>'
+    + '<div class="out" id="o_fp_measure"></div></div>'
+    + '<div class="card"><h2 class="sub">Render fingerprint policy</h2><div class="row">'
     + '<div><label for="fp_preset">Preset</label><select id="fp_preset"><option value="balanced" selected>balanced</option><option value="stealth">stealth</option><option value="hardened">hardened</option><option value="off">off</option></select></div>'
     + '<div><label for="fp_format">Render as</label><select id="fp_format"><option value="user-js" selected>Firefox prefs (user.js)</option><option value="camoufox">Camoufox engine config</option><option value="json">Full profile (JSON)</option></select></div>'
     + '<div><label for="fp_os">OS persona</label><select id="fp_os"><option value="">default (windows)</option><option value="windows">windows</option><option value="macos">macos</option><option value="linux">linux</option></select></div>'
-    + '<div class="btn-row-end"><button class="go" data-action="policy.run">Render policy</button></div></div></div><div class="out" id="o_policy"></div>'
+    + '<div class="btn-row-end"><button class="go" data-action="fingerprint.run">Render policy</button></div></div></div><div class="out" id="o_policy"></div>'
     + '<div class="card"><h2 class="sub">Random persona pool</h2>'
     + '<p class="hint">A coherent OS, GPU, hardware and screen drawn from real-world distributions. A fixed seed reproduces the same identities; without one each run is a fresh, unpredictable set.</p>'
     + '<div class="row"><div><label for="fp_count">Count (≤50)</label><input id="fp_count" type="number" value="3" min="1" max="50"></div>'
     + '<div><label for="fp_seed">Seed (optional)</label><input id="fp_seed" class="mono"></div>'
-    + '<div class="btn-row-end"><button data-action="policy.personas">Generate personas</button></div></div></div><div class="out" id="o_policy_personas"></div>',
+    + '<div class="btn-row-end"><button data-action="fingerprint.personas">Generate personas</button></div></div></div><div class="out" id="o_policy_personas"></div>',
+  enter() {
+    if (!meta) return;
+    out("o_fingerprint", '<dl class="kv">' + detailRows([
+      ["Profile", meta.profile], ["Camoufox build", meta.camoufox_build], ["Engine", meta.engine], ["Fingerprint target", meta.fingerprint_target],
+      ["Emulation", meta.fingerprint_matched ? "Matched preset" : "Approximation / Dry run"], ["User agent", meta.user_agent]
+    ]) + "</dl>" + (meta.parity_note ? '<p class="notice">' + esc(meta.parity_note) + "</p>" : ""));
+  },
+  async measure() {
+    try {
+      const j = await api("/api/fingerprint", { op: "measure", url: v("fp_echo_url").trim(), confirm: ck("fp_c") });
+      if (j.status === "confirmation_required") {
+        out("o_fp_measure", '<p class="notice">' + esc(j.reason) + " — tick <b>Confirm</b> and press <b>Measure engine parity</b>.</p>");
+        return;
+      }
+      const r = j.reading || {};
+      out("o_fp_measure", '<dl class="kv">' + detailRows([
+        ["HTTP version", r.http_version], ["JA3", r.ja3], ["JA3N", r.ja3n], ["JA4", r.ja4],
+        ["Akamai HTTP/2", r.akamai_fp], ["ALPN", r.alpn], ["Cipher", r.cipher], ["User-Agent", r.user_agent]
+      ]) + "</dl>" + (j.parity_note ? '<p class="hint">' + esc(j.parity_note) + "</p>" : ""));
+    } catch (e) { err("o_fp_measure", e); }
+  },
   async run(){
     try {
       const j = await api("/api/fingerprint", {
@@ -3653,11 +4182,21 @@ async function inspect(id) {
     out("inspector-badge", statusHtml);
     out("inspector-content", '<div class="quick-bar">'
       + button("→ Send to Repeater", 'data-send-repeater="' + esc(id) + '"', "go small")
+      + button("→ Fuzz", 'data-send-fuzz="' + esc(id) + '"', "ghost small")
+      + button("→ Match & Replace", 'data-send-mr="' + esc(id) + '"', "ghost small")
+      + button("→ Comparer A", 'data-send-comparer="' + esc(id) + '"', "ghost small")
       + button("→ Active Scan", 'data-send-activescan="' + esc(exchange.request.url) + '"', "ghost small")
       + button("→ Ask Copilot", 'data-send-copilot="' + esc(id) + '"', "ghost small")
+      + button("Copy cURL", 'data-copy-inspector="curl"', "ghost small")
+      + button("Copy Python", 'data-copy-inspector="python"', "ghost small")
       + button("Copy URL", 'data-copy-inspector="url"', "ghost small")
       + button("Copy raw", 'data-copy-inspector="raw"', "ghost small")
       + '</div><p class="mono inspector-subtitle">' + esc(exchange.request.url) + '</p>'
+      + '<details><summary>Quick decode (Base64 / URL / Hex / JWT)</summary>'
+      + '<div class="row"><div class="grow"><input id="insp_dec_in" class="mono" placeholder="Paste token or encoded string"></div>'
+      + '<div><select id="insp_dec_step"><option value="base64-decode">base64-decode</option><option value="url-decode">url-decode</option><option value="hex-decode">hex-decode</option><option value="base64url-decode">base64url-decode</option><option value="sha256">sha256</option></select></div>'
+      + '<div class="btn-row-end"><button type="button" class="ghost small" data-insp-decode="1">Decode</button></div></div>'
+      + '<pre class="out mono" id="insp_dec_out" hidden></pre></details>'
       + '<div class="inspector-toolbar"><div class="inline">'
       + '<div class="segmented" role="group" aria-label="Message side">'
       + '<button type="button" data-msg-side="request" aria-pressed="true">Request</button>'
@@ -3726,12 +4265,15 @@ const CONFIRM_BOXES = [
   ["r_c", "replay"],
   ["f_c", "fuzz"],
   ["ap_c", "autopilot"],
+  ["ae_c", "assessment"],
   ["rt_c", "retest"],
   ["ds_c", "dast"],
   ["as_c", "activescan"],
   ["cr_c", "crawl"],
   ["mc_c", "macro"],
-  ["mx_run_c", "macros"],
+  ["wf_c", "wfbuilder"],
+  ["in_c", "integrations"],
+  ["fp_c", "fingerprint"],
   // Both open a listening socket, so the tick is the operator agreeing to a
   // new port on their machine, exactly as the server requires.
   ["px_c", "proxy"],
@@ -3739,6 +4281,7 @@ const CONFIRM_BOXES = [
 ];
 
 function show(id, { push = true, focus = true, enter = true } = {}) {
+  id = resolveSurface(id);
   if (!Object.hasOwn(S, id)) return;
   const switched = current !== id;
   current = id;
@@ -3752,7 +4295,7 @@ function show(id, { push = true, focus = true, enter = true } = {}) {
   let section = $("sec_" + id);
   if (!section) {
     section = document.createElement("section");
-    section.className = "surface section-shell" + (["status", "history", "query", "tasks", "findings", "inventory", "replay", "report", "copilot", "team", "macro", "recon", "analyzejs", "macros", "libraryapi", "proxy", "oast", "scope", "backup", "projects", "policy"].includes(id) ? " wide-view" : "");
+    section.className = "surface section-shell" + (["status", "history", "query", "tasks", "findings", "inventory", "replay", "report", "copilot", "team", "macro", "surface", "integrations", "library", "proxy", "oast", "scope", "backup", "projects", "fingerprint", "matchreplace", "assessment"].includes(id) ? " wide-view" : "");
     section.id = "sec_" + id;
     section.innerHTML = S[id].html;
     $("panels").appendChild(section);
@@ -3870,10 +4413,27 @@ document.addEventListener("click", event => {
     const ex = inspector?.preview?.exchange;
     if (!ex) return;
     if (data.copyInspector === "url") copyText(ex.request.url || "", target);
-    else {
+    else if (data.copyInspector === "curl" || data.copyInspector === "python") {
+      act(target, async () => {
+        const j = await api("/api/snippet", { exchange_id: Number(inspector.id), format: data.copyInspector });
+        await copyText(j.snippet || "", target);
+        announce("Copied " + data.copyInspector + " snippet");
+      }, "inspector-badge");
+    } else {
       const isReq = inspectorSide === "request" || !ex.response;
       copyText(buildRawMessage(isReq, isReq ? ex.request : ex.response), target);
     }
+  } else if (data.inspDecode) {
+    act(target, async () => {
+      const j = await api("/api/convert", { input: v("insp_dec_in"), steps: v("insp_dec_step") });
+      const el = $("insp_dec_out");
+      if (el) { el.hidden = false; el.textContent = j.output_text || j.output_hex || ""; }
+    }, "insp_dec_out");
+  } else if (data.replayRespView) {
+    S.replay.setRespView(data.replayRespView);
+  } else if (data.jarRm) {
+    const [domain, name] = data.jarRm.split("|");
+    act(target, () => S.macro.jarRemove(domain, name), "o_jar");
   } else if (data.copyReplay === "body") {
     const t = S.replay.tabs[S.replay.active];
     if (t) copyText(t.rawBody || "", target);
@@ -3934,21 +4494,65 @@ document.addEventListener("click", event => {
     else { show("payloads"); S.payloads.category(); }
   } else if (data.oastToken !== undefined) {
     act(target, () => S.oast.check(data.oastToken), "o_oast");
+  } else if (data.toggleScope !== undefined) {
+    const row = data.toggleScope;
+    const enable = data.toggleEnable === "true";
+    const toggle = () => S.scope.toggle(row, enable);
+    if (current === "scope") act(target, toggle, "o_rules");
+    else { show("scope"); toggle(); }
   } else if (data.removeScope !== undefined) {
     const row = data.removeScope;
     const remove = () => S.scope.remove(row);
     if (current === "scope") act(target, remove, "o_rules");
     else { show("scope"); remove(); }
+    // "Test now" on a rule row: the host is already in scope, so this is the
+    // same sweep the Scope page starts when a target is added — reached from
+    // the rule rather than from the add form.
+  } else if (data.testRule !== undefined) {
+    const url = data.testUrl || "";
+    const test = () => S.assessment.run(url, {fromScope: true});
+    if (current === "assessment") act(target, test, "o_assessment");
+    else { show("assessment", {push: false}); act(target, test, "o_assessment"); }
   } else if (data.pluginPick) {
     if ($("pg_name")) $("pg_name").value = data.pluginPick;
     announce("Selected plugin " + data.pluginPick);
   } else if (data.libraryUnsave) {
-    act(target, () => S.libraryapi.unsave(Number(data.libraryUnsave)), "o_libraryapi");
+    act(target, () => S.library.unsave(Number(data.libraryUnsave)), "o_library");
   } else if (data.libraryDelquery) {
-    act(target, () => S.libraryapi.delQuery(data.libraryDelquery), "o_libraryapi");
+    act(target, () => S.library.remove(data.libraryDelquery), "o_library");
   } else if (data.sendRepeater) {
     const ex = inspector?.preview?.exchange;
     if (ex) { $("inspector").close(); S.replay.sendFromExchange(ex); }
+  } else if (data.sendFuzz) {
+    const ex = inspector?.preview?.exchange;
+    if (ex) {
+      $("inspector").close(); show("fuzz");
+      const hdrs = (ex.request.headers || []).map(h => h.name + ": " + h.value).join("\n");
+      let bodyText = "";
+      try { bodyText = new TextDecoder().decode(Uint8Array.from(atob(ex.request.body || ""), c => c.charCodeAt(0))); } catch (_) {}
+      if ($("f_m")) $("f_m").value = ex.request.method || "GET";
+      if ($("f_url")) $("f_url").value = ex.request.url || "";
+      if ($("f_h")) $("f_h").value = hdrs;
+      if ($("f_b")) $("f_b").value = bodyText;
+    }
+  } else if (data.sendMr) {
+    const ex = inspector?.preview?.exchange;
+    if (ex) {
+      $("inspector").close(); show("matchreplace");
+      const hdrs = (ex.request.headers || []).map(h => h.name + ": " + h.value).join("\n");
+      let bodyText = "";
+      try { bodyText = new TextDecoder().decode(Uint8Array.from(atob(ex.request.body || ""), c => c.charCodeAt(0))); } catch (_) {}
+      if ($("mr_m")) $("mr_m").value = ex.request.method || "GET";
+      if ($("mr_url")) $("mr_url").value = ex.request.url || "";
+      if ($("mr_h")) $("mr_h").value = hdrs;
+      if ($("mr_b")) $("mr_b").value = bodyText;
+    }
+  } else if (data.sendComparer) {
+    const ex = inspector?.preview?.exchange;
+    if (ex) {
+      $("inspector").close(); show("comparer");
+      if ($("cmp-a")) $("cmp-a").value = buildRawMessage(!ex.response, ex.response || ex.request);
+    }
   } else if (data.sendActivescan) {
     $("inspector").close(); show("activescan"); if ($("as_url")) $("as_url").value = data.sendActivescan;
   } else if (data.sendCopilot) {
@@ -3984,6 +4588,7 @@ document.addEventListener("click", event => {
 });
 
 document.addEventListener("change", event => {
+  if (event.target.id === "wf_edge_from" && S.wfbuilder.doc) S.wfbuilder._renderEdges(S.wfbuilder.doc);
   if (event.target.id === "workflow-select") S.workflows.select(v("workflow-select"));
   if (event.target.id === "workflow-version") S.workflows.select(v("workflow-select"), v("workflow-version"));
   if (event.target.id === "workflow-archive") S.workflows.sync();
@@ -4056,7 +4661,7 @@ window.addEventListener("popstate", () => {
   // A hash naming a surface that no longer exists must still land somewhere:
   // matching neither branch left the URL disagreeing with the view and made
   // Back look dead because nothing had been pushed in the first place.
-  const id = location.hash.slice(1);
+  const id = resolveSurface(location.hash.slice(1));
   if (Object.hasOwn(S, id)) show(id, {push:false});
   else { history.replaceState(null, "", "#status"); show("status", {push:false}); }
 });
@@ -4228,135 +4833,6 @@ S.plugins = {
   }
 };
 
-S.teamapi = {
-  html: pageHead("Team", "camio-pro LAN team status and peer discovery — announcements stay on the local network.", '<span class="badge pro">Pro</span>')
-    + '<div class="card"><div class="statusline" id="teamapi-status">Checking camio-pro status…</div>'
-    + '<div class="row"><div class="grow"><label for="tp_addr">Peer address (host:port, optional)</label><input id="tp_addr" class="mono" placeholder="192.168.1.42:47892"></div>'
-    + '<div class="narrow"><label for="tp_timeout">Timeout (ms)</label><input id="tp_timeout" type="number" value="1500" min="100" max="10000"></div>'
-    + '<div class="btn-row-end"><button class="ghost" data-action="teamapi.status">Check license</button><button class="go" data-action="teamapi.discover">Discover peers</button></div></div></div>'
-    + '<div class="out" id="o_teamapi"></div>',
-  async enter() { await this.status(); },
-  async status() {
-    try {
-      const j = await api("team");
-      out("teamapi-status", '<p class="statusline">' + badge(j.licensed ? "licensed" : j.available ? "available" : "unavailable")
-        + " · " + (j.licensed ? "licensed to <b>" + esc(j.licensee || "Pro") + "</b> · entitlements " + esc((j.entitlements || []).join(", ") || "none")
-          + (j.expires_at_ms ? " · expires " + esc(new Date(j.expires_at_ms).toLocaleString()) : "") : esc(j.note || "camio-pro is not licensed"))
-        + (j.binary_path ? ' · <code>' + esc(j.binary_path) + "</code>" : "") + "</p>");
-    } catch (e) { err("teamapi-status", e); }
-  },
-  async discover() {
-    out("o_teamapi", loading);
-    try {
-      const timeout = Number(v("tp_timeout")) || 1500;
-      const peers = (await api("team/discover", { timeout_ms: timeout })).peers || [];
-      out("o_teamapi", peers.length
-        ? '<p class="hint">' + peers.length + " peer(s) announced within " + timeout + " ms</p>"
-          + '<div class="tablewrap"><table><thead><tr><th>Peer</th><th>Project</th><th>Address</th><th>Seen</th><th></th></tr></thead><tbody>'
-          + peers.map(p => '<tr><td class="mono">' + esc(p.peer_id) + "</td><td>" + esc(p.project_name) + '</td><td class="mono">' + esc(p.addr) + "</td><td>"
-            + esc(p.updated_at_ms ? new Date(p.updated_at_ms).toLocaleTimeString() : "—") + "</td><td>"
-            + button("Use address", 'data-team-addr="' + esc(p.addr) + '"', "ghost small") + "</td></tr>").join("") + "</tbody></table></div>"
-        : '<p class="hint">No peers announced. Ask a teammate to run <code>camio-pro host</code>, or paste their address above.</p>');
-    } catch (e) { err("o_teamapi", e); }
-  }
-};
-
-S.recon = {
-  html: pageHead("Recon", "One-shot recon report over stored traffic for a CamioQL filter — a pure read of the local store, nothing is sent.", '<span class="badge state-completed">Passive</span>')
-    + '<div class="card"><label for="rc_q">CamioQL filter (optional)</label>'
-    + '<div class="row"><div class="grow"><input id="rc_q" class="mono" list="query-examples" maxlength="1024" placeholder=\'req.host.cont:"example.com"\'></div>'
-    + '<div class="btn-row-end"><button class="go" data-action="recon.run">Analyze</button></div></div></div><div class="out" id="o_recon"></div>',
-  async run() {
-    out("o_recon", loading);
-    try {
-      const j = await api("recon", { query: v("rc_q") });
-      out("o_recon", '<p class="hint">Newest matching exchange</p><pre class="out mono">' + esc(j.report || "(empty report)") + "</pre>");
-    } catch (e) { err("o_recon", e); }
-  }
-};
-
-S.analyzejs = {
-  html: pageHead("Analyze JavaScript", "Passive scan of a pasted script for secret categories and referenced endpoint paths — nothing is sent.", '<span class="badge state-completed">Passive</span>')
-    + '<div class="card"><label for="aj_body">JavaScript source</label>'
-    + '<textarea id="aj_body" class="tall" spellcheck="false" placeholder="// paste a bundle, inline script, or chunk here"></textarea>'
-    + '<div class="toolbar"><button class="go" data-action="analyzejs.run">Analyze</button></div></div><div class="out" id="o_analyzejs"></div>',
-  async run() {
-    out("o_analyzejs", loading);
-    try {
-      const j = await api("analyzejs", { body: v("aj_body") });
-      out("o_analyzejs", '<div class="split-pane"><div class="pane-box"><h2 class="sub">Secret categories</h2>' + ulList(j.secrets || [])
-        + '</div><div class="pane-box"><h2 class="sub">Referenced endpoints</h2>' + ulList(j.endpoints || []) + "</div></div>");
-    } catch (e) { err("o_analyzejs", e); }
-  }
-};
-
-S.macros = {
-  html: pageHead("Auth & Session Macros", "Run a multi-step login / CSRF macro through the shared scope + policy gate. Confirming is an explicit act — Run stays disabled until you tick it.", '<span class="badge state-open">Scope & Policy Gated</span>')
-    + '<div class="card"><label for="mx_doc">Macro definition (JSON)</label>'
-    + '<textarea id="mx_doc" rows="15" class="mono" spellcheck="false" placeholder=\'{ "name": "login", "steps": [], "inject": [] }\'></textarea>'
-    + '<div class="chk-stack"><label class="chk"><input type="checkbox" id="mx_run_c"> Confirm — actually send the macro steps (authorized targets only)</label></div>'
-    + '<div class="toolbar"><button class="go" id="mx_run" data-action="macros.run" disabled>Run macro</button></div></div><div class="out" id="o_macros"></div>',
-  enter() { if ($("mx_run")) $("mx_run").disabled = !ck("mx_run_c"); },
-  async run() {
-    out("o_macros", loading);
-    try {
-      const j = await api("macros", { macro: v("mx_doc"), confirm: ck("mx_run_c") });
-      out("o_macros", '<p class="hint">Macro session</p><pre class="out">' + esc(JSON.stringify(j, null, 2)) + "</pre>");
-    } catch (e) { err("o_macros", e); }
-  }
-};
-
-S.libraryapi = {
-  html: pageHead("Library", "Saved exchanges and saved CamioQL queries — the REST surface behind the inspector bookmarks.")
-    + '<div class="card"><div class="toolbar"><button class="go" data-action="libraryapi.list">Refresh library</button></div><div id="o_libraryapi"></div></div>'
-    + '<div class="card"><h2 class="sub">Save an exchange</h2><div class="row">'
-    + '<div class="narrow"><label for="sv_id">Exchange id</label><input id="sv_id" type="number" min="1" placeholder="42"></div>'
-    + '<div><label for="sv_label">Label</label><input id="sv_label" maxlength="120" placeholder="auth-bypass"></div>'
-    + '<div><label for="sv_note">Note</label><input id="sv_note" maxlength="4096" placeholder="why this exchange matters"></div></div>'
-    + '<div class="toolbar"><button class="go" data-action="libraryapi.save">Save exchange</button></div><div class="out" id="o_library_form"></div></div>',
-  async enter() { await this.list(); },
-  async list() {
-    out("o_libraryapi", loading);
-    try {
-      const [saved, queries] = await Promise.all([api("library/saved", { offset: 0 }), api("library/queries")]);
-      const rows = saved || [];
-      let h = '<div class="panel"><div class="panel-head"><h2>Saved exchanges</h2></div>' + (rows.length
-        ? '<div class="tablewrap"><table><thead><tr><th>Exchange</th><th>Label</th><th>Note</th><th>URL</th><th></th></tr></thead><tbody>'
-          + rows.map(item => "<tr><td>" + button("#" + item.id, 'data-exchange="' + esc(item.id) + '"', "text-button") + "</td><td>" + esc(item.label || "—")
-            + "</td><td>" + esc(item.note || "—") + '</td><td class="mono">' + esc(item.url) + "</td><td>"
-            + button("Remove", 'data-library-unsave="' + esc(item.id) + '"', "ghost small") + "</td></tr>").join("") + "</tbody></table></div>"
-        : '<div class="empty"><p>No saved exchanges — save one from its inspector.</p></div>') + "</div>";
-      const list = queries || [];
-      h += '<div class="panel"><div class="panel-head"><h2>Saved queries</h2></div><div class="panel-body">' + (list.length
-        ? list.map(item => '<div class="toolbar"><span>' + esc(item.name) + "</span><code>" + esc(item.expression) + '</code><span class="spacer"></span>'
-          + button("Run", 'data-query="' + esc(item.expression) + '"', "ghost small") + button("Delete", 'data-library-delquery="' + esc(item.name) + '"', "ghost small") + "</div>").join("")
-        : '<p class="hint">No saved queries yet.</p>') + "</div></div>";
-      out("o_libraryapi", h);
-    } catch (e) { err("o_libraryapi", e); }
-  },
-  async save() {
-    try {
-      const j = await api("library/save", { id: Number(v("sv_id")), label: v("sv_label"), note: v("sv_note") });
-      out("o_library_form", '<p class="hint">Saved exchange #' + esc(j.saved ?? v("sv_id")) + ".</p>");
-    } catch (e) { err("o_library_form", e); }
-    await this.list();
-  },
-  async unsave(id) {
-    try {
-      await api("library/unsave", { id });
-      announce("Removed saved exchange " + id);
-    } catch (e) { err("o_library_form", e); }
-    await this.list();
-  },
-  async delQuery(name) {
-    try {
-      await api("library/query/delete", { name });
-      announce("Removed saved query " + name);
-    } catch (e) { err("o_library_form", e); }
-    await this.list();
-  }
-};
-
 async function boot() {
   const match = /^#session=([a-f0-9]{64})$/.exec(location.hash);
   if (match) {
@@ -4376,7 +4852,7 @@ async function boot() {
   examples.id = "query-examples";
   examples.innerHTML = ['resp.code.gte:400','req.method.eq:GET','req.host.cont:"example"','resp.len.gt:1024','source.eq:import'].map(value => '<option value="' + esc(value) + '"></option>').join("");
   document.body.appendChild(examples);
-  const initial = location.hash.slice(1);
+  const initial = resolveSurface(location.hash.slice(1));
   // Rewrite a hash that names no surface, so the first history entry is one
   // Back can act on — otherwise the URL keeps a value nothing matches.
   if (initial && !Object.hasOwn(S, initial)) history.replaceState(null, "", "#status");

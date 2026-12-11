@@ -38,6 +38,7 @@ use tiny_http::{Header, Method, Response, Server};
 
 mod access;
 mod oast_api;
+mod policy_api;
 mod projects_api;
 mod proxy_api;
 mod scope_api;
@@ -45,8 +46,20 @@ mod workbench;
 
 use access::LocalAccess;
 use oast_api::OastLive;
+use policy_api::PolicyLive;
 use proxy_api::ProxyLive;
 use scope_api::{api_scope_rules, parse_op, scope_rules_status, ScopeLive, ScopeRulesOp};
+
+pub use policy_api::PolicyLive as WebPolicyLive;
+
+/// Build the live posture the handlers decide with, seeded from `seed`.
+///
+/// Exported so a caller that only has the launch flags (the CLI, the desktop
+/// app's browser window, a test) can build a config without knowing how the
+/// policy is stored.
+pub fn policy_live(seed: Policy) -> PolicyLive {
+    PolicyLive::new(seed)
+}
 pub(crate) type WebResponse = Response<std::io::Cursor<Vec<u8>>>;
 const MAX_BODY: u64 = 8 * 1024 * 1024;
 
@@ -65,13 +78,22 @@ pub struct WebConfig {
     pub db: PathBuf,
     pub profile: FingerprintProfile,
     pub scope: Scope,
+    /// The *seed* posture — the launch flags and `camio.toml`. Handlers gate
+    /// against [`WebConfig::policy_live`], which this seeds and which the Scope
+    /// surface toggles while the server runs. Same split, and the same reason,
+    /// as `scope`.
     pub policy: Policy,
+    /// Root of the managed Camoufox install (the Browser surface).
+    pub install_root: PathBuf,
     /// Directory holding named browser profiles (the Browser surface).
     pub profiles_root: PathBuf,
     /// Directory holding plugin manifests (the Plugins surface).
     pub plugins_dir: PathBuf,
-    /// Root of the managed Camoufox install (the Browser surface).
-    pub install_root: PathBuf,
+    /// The posture in force right now, seeded from `policy`. Not part of the
+    /// "what this workspace is authorized to do" contract because it *is* that
+    /// contract, shared by reference: every handler decides against the same
+    /// lock, so a toggle is visible to the next request with no restart.
+    pub policy_live: std::sync::Arc<PolicyLive>,
 }
 
 /// Serve the UI until the process is stopped. Requests are handled sequentially
@@ -90,7 +112,23 @@ pub fn serve(cfg: WebConfig) -> Result<()> {
 /// needs this hook rather than stdout.
 pub fn serve_with_url(cfg: WebConfig, on_url: impl FnOnce(&str)) -> Result<()> {
     let bind = access::loopback(&cfg.addr)?;
-    let server = Server::http(bind).map_err(|e| anyhow!("binding {bind}: {e}"))?;
+    let server = Server::http(bind).map_err(|e| {
+        let msg = e.to_string();
+        if bind.port() < 1024
+            && (msg.to_ascii_lowercase().contains("permission denied")
+                || msg.contains("os error 13"))
+        {
+            anyhow!(
+                "binding {bind}: {msg} — port {} is privileged on Linux (< 1024). \
+                 Grant capability (`sudo setcap cap_net_bind_service=+ep $(which camio)`), \
+                 lower unprivileged port floor (`sudo sysctl -w net.ipv4.ip_unprivileged_port_start=777`), \
+                 or pass `--addr 127.0.0.1:8787`.",
+                bind.port()
+            )
+        } else {
+            anyhow!("binding {bind}: {e}")
+        }
+    })?;
     let socket = server
         .server_addr()
         .to_ip()
@@ -105,7 +143,7 @@ pub fn serve_with_url(cfg: WebConfig, on_url: impl FnOnce(&str)) -> Result<()> {
     // for.
     let scope = ScopeLive::load(
         &cfg.scope,
-        std::sync::Arc::new(scope_api::JsonFileStore::beside_db(&cfg.db)),
+        std::sync::Arc::new(scope_api::DbScopeRuleStore::new(&cfg.db)),
     )
     .map_err(|error| anyhow!("loading scope rules: {error}"))?;
     // The intercepting proxy this workbench owns: the same `ProxyServer` the
@@ -115,6 +153,7 @@ pub fn serve_with_url(cfg: WebConfig, on_url: impl FnOnce(&str)) -> Result<()> {
     // The self-hosted OAST collector: the same one `camio oast` runs, spawned
     // on a background thread so a GUI can plant a callback and read the hit.
     let oast = oast_api::OastLive::new(&cfg, &socket.to_string(), &scope);
+    let session = camio_request::session::SessionJar::new();
     let spec = FingerprintSpec::from_profile(&cfg.profile);
     // The matched engine is the only transport that preserves the browser
     // fingerprint. If it cannot be built (no backend, bad upstream proxy), fall
@@ -152,7 +191,7 @@ pub fn serve_with_url(cfg: WebConfig, on_url: impl FnOnce(&str)) -> Result<()> {
     let cfg = std::sync::Arc::new(cfg);
     let mut handles = Vec::with_capacity(workers);
     for id in 0..workers {
-        let (server, engine, access, cfg, scope, proxy, oast) = (
+        let (server, engine, access, cfg, scope, proxy, oast, session) = (
             server.clone(),
             engine.clone(),
             access.clone(),
@@ -160,6 +199,7 @@ pub fn serve_with_url(cfg: WebConfig, on_url: impl FnOnce(&str)) -> Result<()> {
             scope.clone(),
             proxy.clone(),
             oast.clone(),
+            session.clone(),
         );
         // Thread-spawn failure is not something a retry fixes on a loaded host:
         // report how many workers came up and serve on those. A panic here used
@@ -176,6 +216,7 @@ pub fn serve_with_url(cfg: WebConfig, on_url: impl FnOnce(&str)) -> Result<()> {
                             scope: &scope,
                             proxy: &proxy,
                             oast: &oast,
+                            session: &session,
                             engine: engine.as_ref(),
                         };
                         let response =
@@ -230,6 +271,7 @@ struct Services<'a> {
     scope: &'a ScopeLive,
     proxy: &'a ProxyLive,
     oast: &'a OastLive,
+    session: &'a camio_request::session::SessionJar,
     engine: &'a dyn RequestEngine,
 }
 
@@ -245,6 +287,7 @@ fn route(
         scope,
         proxy,
         oast,
+        session,
         engine,
     } = *services;
     if !access.same_origin(request.headers()) {
@@ -284,6 +327,9 @@ fn route(
     // exist in a running server at all.
     if path == "/api/projects" {
         return projects_api::projects(cfg, request, method);
+    }
+    if method == &Method::Get && path == "/api/integrations/status" {
+        return json_response(&api_integrations_status());
     }
     if method == &Method::Get && path == "/api/meta" {
         return json_response(&meta(cfg, engine));
@@ -334,6 +380,30 @@ fn route(
                 eprintln!("api error on /api/scope_rules: {e}");
                 error_response(scope_rules_status(&e), sanitized_error(&e))
             }
+        };
+    }
+    // The execution posture: read it, or turn active testing on/off for this
+    // workspace. GET because reading a posture changes nothing; POST because a
+    // toggle changes what the next request may send. The same handle every
+    // handler gates against, so the Scope surface's checkbox and
+    // `--allow-active` cannot disagree.
+    if method == &Method::Get && path == "/api/policy" {
+        return json_response(&cfg.policy_live.state());
+    }
+    if method == &Method::Post && path == "/api/policy" {
+        let args = match read_json(request) {
+            Ok(args) => args,
+            Err(e) => return error_response(e.0, e.1),
+        };
+        let op = match PolicyLive::op_from_args(&args) {
+            Ok(op) => op,
+            Err(e) => return error_response(400, e),
+        };
+        // `PolicyLive` is re-exported from this crate, so `op_from_args` is a
+        // method on the same type `cfg.policy_live` holds.
+        return match policy_api::api_policy(&cfg.policy_live, &cfg.db, &op) {
+            Ok(v) => json_response(&v),
+            Err(e) => error_response(500, sanitized_error(&e)),
         };
     }
 
@@ -654,6 +724,11 @@ fn route(
         };
     }
 
+    if method == &Method::Get && path == "/api/session" {
+        let cookies = session.entries();
+        return json_response(&json!({ "count": cookies.len(), "cookies": cookies }));
+    }
+
     if method != &Method::Post {
         return error_response(404, "not found");
     }
@@ -672,19 +747,27 @@ fn route(
         "/api/jwt" => api_jwt(&args),
         "/api/sequencer" => api_sequencer(&args),
         "/api/discover" => api_discover(&args),
+        "/api/ws_discover" => api_ws_discover(&args),
+        "/api/snippet" => api_snippet(cfg, &args),
+        "/api/clickjack_poc" => api_clickjack_poc(cfg, &args),
+        "/api/session" => api_session(cfg, session, &args),
         "/api/workflow_validate" => api_workflow_validate(&args),
+        "/api/workflow_run" => api_workflow_run(cfg, scope, engine, &args),
+        "/api/match_replace" => api_match_replace(&args),
+        "/api/integrations/run" => api_integrations_run(cfg, scope, &args),
         "/api/scope" => api_scope(scope, &args),
         "/api/payloads" => Ok(api_payloads(&args)),
         "/api/fuzz_plan" => api_fuzz_plan(cfg, &args),
         "/api/import" => api_import(cfg, &args),
-        "/api/send" => api_send(cfg, scope, engine, &args),
+        "/api/send" => api_send_with_session(cfg, scope, engine, Some(session), &args),
         "/api/fuzz_run" => api_fuzz_run(cfg, scope, engine, &args),
         "/api/autopilot" => api_autopilot(cfg, scope, engine, &args),
+        "/api/assessment" => api_assessment(cfg, scope, engine, &args),
         "/api/combo" => api_combo(&args),
         "/api/encode" => api_encode(&args),
         "/api/faviconhash" => api_faviconhash(&args),
         "/api/useragent" => api_useragent(&args),
-        "/api/fingerprint" => api_fingerprint(&args),
+        "/api/fingerprint" => api_fingerprint(cfg, scope, engine, &args),
         "/api/captcha" => api_captcha(&args),
         "/api/pow" => api_pow(&args),
         "/api/diff" => api_diff(cfg, &args),
@@ -1200,7 +1283,7 @@ fn api_fuzz_plan(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
     )?;
     let sets = resolve_payload_sets(args.get("payloads"))?;
     let budget = args.get("budget").and_then(|b| b.as_u64());
-    let summary = fuzz_plan_summary(&req.url, budget.unwrap_or(200), &cfg.policy);
+    let summary = fuzz_plan_summary(&req.url, budget.unwrap_or(200), &cfg.policy_live.get());
     let plan_hash = summary.plan_hash();
     let campaign = Campaign {
         base: req,
@@ -1253,16 +1336,31 @@ fn api_import(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
     )
 }
 
+#[cfg(test)]
 fn api_send(
     cfg: &WebConfig,
     scope: &ScopeLive,
     engine: &dyn RequestEngine,
     args: &Value,
 ) -> Result<Value, String> {
+    api_send_with_session(cfg, scope, engine, None, args)
+}
+
+fn api_send_with_session(
+    cfg: &WebConfig,
+    scope: &ScopeLive,
+    engine: &dyn RequestEngine,
+    session_jar: Option<&camio_request::session::SessionJar>,
+    args: &Value,
+) -> Result<Value, String> {
     let req = request_from_args(args)?;
     let confirm = args
         .get("confirm")
         .and_then(|c| c.as_bool())
+        .unwrap_or(false);
+    let use_session = args
+        .get("use_session")
+        .and_then(Value::as_bool)
         .unwrap_or(false);
     // Match & Replace (plan §7.2): the same `PART|FIND|REPLACE` grammar the
     // CLI's `--rewrite` and the proxy use, so a rewrite proven in one place
@@ -1271,11 +1369,20 @@ fn api_send(
     let rules = parse_rewrite_specs(&rewrites)?;
     let mut outgoing = req.clone();
     let rewritten = rules.apply_to_request(&mut outgoing);
+    if use_session {
+        if let Some(jar) = session_jar {
+            jar.apply_to_request(&mut outgoing);
+        }
+    }
     // The rewritten request is what scope decides and what the engine sends:
     // a rewrite cannot smuggle a destination change past the gate, and it
     // cannot rewrite a request that was refused in the first place either.
     let decision = scope.decide(&HttpExchange::new(outgoing.clone(), Source::Replay));
-    match cfg.policy.gate(ActionClass::Mutating, decision, confirm) {
+    match cfg
+        .policy_live
+        .get()
+        .gate(ActionClass::Mutating, decision, confirm)
+    {
         PolicyOutcome::Deny(reason) => Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => Ok(json!({
             "status": "confirmation_required",
@@ -1289,6 +1396,12 @@ fn api_send(
             let mut ex = engine
                 .send(outgoing.clone(), Source::Replay)
                 .map_err(|e| format!("send failed: {e}"))?;
+            let mut captured_cookies = 0usize;
+            if use_session {
+                if let Some(jar) = session_jar {
+                    captured_cookies += jar.capture_from_exchange(&ex);
+                }
+            }
             let mut store = open(cfg)?;
             let mut id = store
                 .insert(&ex)
@@ -1327,6 +1440,11 @@ fn api_send(
                         next.method = ex.request.method.clone();
                         next.body = ex.request.body.clone();
                     }
+                    if use_session {
+                        if let Some(jar) = session_jar {
+                            jar.apply_to_request(&mut next);
+                        }
+                    }
                     if !scope
                         .decide(&HttpExchange::new(next.clone(), Source::Replay))
                         .is_sendable()
@@ -1337,6 +1455,11 @@ fn api_send(
                     ex = engine
                         .send(next, Source::Replay)
                         .map_err(|e| format!("redirect send failed: {e}"))?;
+                    if use_session {
+                        if let Some(jar) = session_jar {
+                            captured_cookies += jar.capture_from_exchange(&ex);
+                        }
+                    }
                     id = store
                         .insert(&ex)
                         .map(|i| i.0)
@@ -1346,6 +1469,7 @@ fn api_send(
             let mut s = summary(&ex);
             s["redirects_followed"] = json!(hops);
             s["rewrites_applied"] = json!(rewrites_applied);
+            s["captured_cookies"] = json!(captured_cookies);
             s["stored_id"] = json!(id);
             s["engine"] = json!(engine.label());
             s["fingerprint_matched"] = json!(engine.is_fingerprint_matched());
@@ -1433,11 +1557,12 @@ fn api_fuzz_run(
 
     // The plan hash an operator must approve (plan §4.3), identical in meaning
     // to the CLI's preview hash.
-    let summary = fuzz_plan_summary(&base.url, budget, &cfg.policy);
+    let summary = fuzz_plan_summary(&base.url, budget, &cfg.policy_live.get());
     let plan_hash = summary.plan_hash();
 
     match scope.with_scope(|live| {
-        cfg.policy
+        cfg.policy_live
+            .get()
             .gate_action_with(ActionClass::Active, live, decision, confirm)
     }) {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
@@ -1523,6 +1648,16 @@ fn api_fuzz_run(
         }
     }
     let classified = camio_automate::classify(&results, baseline_error.as_ref(), None);
+    let clusters = camio_automate::cluster_results(&classified);
+    let grep_extracts = match args
+        .get("grep")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pat) => Some(camio_automate::grep_extract(&results, pat)?),
+        None => None,
+    };
     let mut out = json!({
         "status": "done",
         "sent": sent,
@@ -1532,6 +1667,8 @@ fn api_fuzz_run(
         "engine": engine.label(),
         "fingerprint_matched": engine.is_fingerprint_matched(),
         "results": serde_json::to_value(&classified).unwrap_or(json!([])),
+        "clusters": serde_json::to_value(&clusters).unwrap_or(json!([])),
+        "grep": grep_extracts,
     });
     // A sweep that never left the machine is not a clean sweep. The honest
     // answer names the transport rather than reporting zero findings.
@@ -1570,7 +1707,7 @@ fn api_autopilot(
     // have added this host in the Scope surface seconds ago (or excluded it),
     // and a launch-flag snapshot is not what they are looking at.
     let decision = scope.decide(&HttpExchange::new(base.clone(), Source::Scanner));
-    match scope.gate(&cfg.policy, decision, confirm) {
+    match scope.gate(&cfg.policy_live.get(), decision, confirm) {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => {
             return Ok(json!({
@@ -1695,6 +1832,141 @@ fn api_autopilot(
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
+
+/// The one-click "test this whole target" sweep (plan §8 "Scan & crawl",
+/// §7.1 "progressive disclosure"): recon, the active checks, a bounded crawl
+/// with those checks run per page, and an optional stack-recommended fuzz —
+/// the same chain `camio autopilot --crawl --fuzz` runs, over HTTP.
+///
+/// It is a *different* endpoint from `/api/autopilot` rather than a new mode of
+/// it, because the contract differs: autopilot is one URL's one-shot sweep, this
+/// is a target's full assessment, and the two answers are shaped differently for
+/// the UI (see the `report` block). Sharing a handler behind a flag would make
+/// "which am I looking at?" unanswerable from the response.
+///
+/// Gated exactly like every other active handler: live scope decides the gate
+/// *and* every send, the policy's `allow_active` must be on, and the request must
+/// carry `confirm: true`. A caller that omits it gets the preview + the reason
+/// back, not a refusal — the surface this endpoint exists for is a *first look*
+/// at a target the operator just put in scope, so "what will this send?" is part
+/// of the answer.
+fn api_assessment(
+    cfg: &WebConfig,
+    scope: &ScopeLive,
+    engine: &dyn RequestEngine,
+    args: &Value,
+) -> Result<Value, String> {
+    let base = request_from_args(args)?;
+    let confirm = args
+        .get("confirm")
+        .and_then(|c| c.as_bool())
+        .unwrap_or(false);
+    let opts = camio_active::SweepOptions {
+        max_pages: args
+            .get("max_pages")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize,
+        fuzz: args.get("fuzz").and_then(Value::as_bool).unwrap_or(false),
+        fuzz_budget: args
+            .get("fuzz_budget")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .clamp(1, 2_000) as usize,
+        rate_per_second: args.get("rate").and_then(Value::as_f64),
+    };
+
+    let decision = scope.decide(&HttpExchange::new(base.clone(), Source::Scanner));
+    match scope.gate(&cfg.policy_live.get(), decision, confirm) {
+        PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
+        PolicyOutcome::NeedsConfirmation(reason) => {
+            // The preview names the shape of the work before it runs: the page
+            // budget and whether the stack-recommended fuzz is included, so an
+            // operator approving one sweep knows what they approved.
+            return Ok(json!({
+                "status": "confirmation_required",
+                "reason": reason,
+                "scope": decision.as_str(),
+                "preview": {
+                    "url": base.url,
+                    "method": base.method,
+                    "max_pages": opts.max_pages,
+                    "fuzz": opts.fuzz,
+                    "fuzz_budget": opts.fuzz_budget,
+                    "engine": engine.label(),
+                    "fingerprint_matched": engine.is_fingerprint_matched(),
+                },
+                "note": "re-call assessment with confirm:true to run the sweep",
+            }));
+        }
+        PolicyOutcome::Allow => {}
+    }
+
+    let store = std::cell::RefCell::new(open(cfg)?);
+    let send = |req: HttpRequest| -> Option<HttpExchange> {
+        // The live scope again, per probe: a rule removed while the sweep is in
+        // flight has to be able to stop it mid-run, exactly as for autopilot.
+        if !scope
+            .decide(&HttpExchange::new(req.clone(), Source::Scanner))
+            .is_sendable()
+        {
+            return None;
+        }
+        match engine.send(req, Source::Scanner) {
+            Ok(mut ex) => {
+                if let Ok(id) = store.borrow_mut().insert(&ex) {
+                    ex.id = id;
+                }
+                Some(ex)
+            }
+            Err(e) => {
+                eprintln!("assessment probe failed: {e}");
+                None
+            }
+        }
+    };
+
+    let report = camio_active::run_sweep(&base, &send, &opts);
+    // Findings are stored so they land in triage with their evidence, the same
+    // way the autopilot handler's caller does for its own run.
+    let mut saved = 0usize;
+    {
+        let mut store = store.borrow_mut();
+        for finding in &report.findings {
+            if store.insert_finding(finding).is_ok() {
+                saved += 1;
+            }
+        }
+    }
+    let severity: Vec<Value> = report
+        .findings
+        .iter()
+        .map(|f| json!({ "severity": f.severity.as_str(), "rule": f.rule, "title": f.title }))
+        .collect();
+    Ok(json!({
+        "status": "done",
+        "scope": decision.as_str(),
+        "engine": engine.label(),
+        "fingerprint_matched": engine.is_fingerprint_matched(),
+        "exchanges": report.exchanges,
+        "crawled_pages": report.crawled_pages,
+        "swept_pages": report.swept_pages,
+        "finding_count": report.findings.len(),
+        "saved": saved,
+        "findings": severity,
+        "findings_full": serde_json::to_value(&report.findings).unwrap_or(json!([])),
+        "status_summary": serde_json::to_value(&report.statuses).unwrap_or(json!({})),
+        "host": report.surface.as_ref().map(|h| json!({
+            "technologies": h.technologies,
+            "wafs": h.wafs,
+            "takeover": h.takeover,
+            "payload_categories": h.payload_categories,
+            "suggested_scope_rule": h.suggested_scope_rule,
+        })).unwrap_or(json!(null)),
+        "fuzz": serde_json::to_value(&report.fuzz).unwrap_or(json!(null)),
+        "fuzz_note": report.fuzz_note,
+    }))
+}
 
 fn request_from_args(args: &Value) -> Result<HttpRequest, String> {
     let url = args
@@ -1936,7 +2208,52 @@ fn api_browser_status(cfg: &WebConfig) -> Value {
 /// The anti-detection fingerprint policy, rendered the way the CLI renders it:
 /// Firefox `about:config` prefs, the Camoufox engine config, the raw profile,
 /// or a random persona pool. Parity is *rendered*, never asserted.
-fn api_fingerprint(args: &Value) -> Result<Value, String> {
+fn api_fingerprint(
+    cfg: &WebConfig,
+    scope: &ScopeLive,
+    engine: &dyn RequestEngine,
+    args: &Value,
+) -> Result<Value, String> {
+    let op = args.get("op").and_then(Value::as_str).unwrap_or("show");
+    if op == "measure" {
+        let confirm = args
+            .get("confirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(camio_request::measure::DEFAULT_ECHO_URL);
+        let probe = HttpExchange::new(HttpRequest::get(url), Source::Replay);
+        let decision = scope.decide(&probe);
+        match scope.gate(&cfg.policy_live.get(), decision, confirm) {
+            PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
+            PolicyOutcome::NeedsConfirmation(r) => {
+                return Ok(json!({
+                    "op": "measure",
+                    "status": "confirmation_required",
+                    "reason": r,
+                    "url": url,
+                }));
+            }
+            PolicyOutcome::Allow => {}
+        }
+        let reading = camio_request::measure::measure_engine(engine, url)?;
+        return Ok(json!({
+            "op": "measure",
+            "status": "ok",
+            "url": url,
+            "fingerprint_matched": engine.is_fingerprint_matched(),
+            "parity_note": engine.parity_note(),
+            "reading": reading,
+        }));
+    }
+    api_fingerprint_pure(args)
+}
+
+fn api_fingerprint_pure(args: &Value) -> Result<Value, String> {
     let preset_name = args
         .get("preset")
         .and_then(Value::as_str)
@@ -2024,7 +2341,11 @@ fn api_fingerprint(args: &Value) -> Result<Value, String> {
 /// Passive JS/secrets analysis of a pasted blob — no traffic is sent, so this
 /// is pure and safe to call from anywhere.
 fn api_analyzejs(args: &Value) -> Value {
-    let body = args.get("body").and_then(Value::as_str).unwrap_or("");
+    let body = args
+        .get("body")
+        .or_else(|| args.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let analysis = camio_scan::analyze_js(body);
     json!({
         "secrets": analysis.secrets,
@@ -2163,7 +2484,7 @@ fn run_auth_macro(
             camio_core::HttpRequest::get(&step.url),
             camio_core::Source::Automate,
         ));
-        match scope.gate(&cfg.policy, decision, confirm) {
+        match scope.gate(&cfg.policy_live.get(), decision, confirm) {
             camio_core::PolicyOutcome::Deny(r) => {
                 return Err(format!("step `{}` refused: {r}", step.name))
             }
@@ -2822,7 +3143,7 @@ fn api_retest(
         .ok_or_else(|| format!("evidence exchange #{} is no longer stored", origin_id.0))?;
     let base = origin.request.clone();
     let decision = scope.decide(&HttpExchange::new(base.clone(), Source::Scanner));
-    match scope.gate(&cfg.policy, decision, confirm) {
+    match scope.gate(&cfg.policy_live.get(), decision, confirm) {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => {
             return Ok(json!({
@@ -2934,7 +3255,7 @@ fn api_dast(
         .unwrap_or(false);
     let fail_on = parse_severity_opt(args.get("fail_on").and_then(Value::as_str));
     let decision = scope.decide(&HttpExchange::new(base.clone(), Source::Scanner));
-    match scope.gate(&cfg.policy, decision, confirm) {
+    match scope.gate(&cfg.policy_live.get(), decision, confirm) {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => {
             return Ok(
@@ -2997,7 +3318,7 @@ fn api_activescan(
     let only = csv_list(args.get("only").and_then(Value::as_str));
     let exclude = csv_list(args.get("exclude").and_then(Value::as_str));
     let decision = scope.decide(&HttpExchange::new(base.clone(), Source::Scanner));
-    match scope.gate(&cfg.policy, decision, confirm) {
+    match scope.gate(&cfg.policy_live.get(), decision, confirm) {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => {
             return Ok(
@@ -3076,7 +3397,7 @@ fn api_crawl(
         .clamp(1, 500) as usize;
     let probe = HttpRequest::get(&seed);
     let decision = scope.decide(&HttpExchange::new(probe, Source::Scanner));
-    match scope.gate(&cfg.policy, decision, confirm) {
+    match scope.gate(&cfg.policy_live.get(), decision, confirm) {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => {
             return Ok(
@@ -3187,6 +3508,17 @@ fn api_collection(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
             .ok_or_else(|| format!("no collection `{n}`"))
     };
     match op {
+        "create" => {
+            let n = name();
+            let trimmed = n.trim();
+            if trimmed.is_empty() {
+                return Err("enter a collection name".to_string());
+            }
+            let id = store
+                .collection_create(trimmed)
+                .map_err(|e| camio_core::error_text(&*e))?;
+            Ok(json!({ "ok": true, "id": id, "name": trimmed }))
+        }
         "list" => {
             let cols: Vec<Value> = store
                 .collections()
@@ -3518,7 +3850,7 @@ fn api_chain_run(
             "note": "re-call chain_run with confirm:true to execute; every step is scope re-checked"
         }));
     }
-    match scope.gate(&cfg.policy, decision, true) {
+    match scope.gate(&cfg.policy_live.get(), decision, true) {
         PolicyOutcome::Deny(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::NeedsConfirmation(reason) => return Err(format!("refused: {reason}")),
         PolicyOutcome::Allow => {}
@@ -4238,8 +4570,14 @@ fn api_macro_run(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let doc_val = args.get("macro").ok_or("missing `macro` object")?;
-    let mac: camio_automate::AuthMacro =
-        serde_json::from_value(doc_val.clone()).map_err(|e| format!("invalid macro JSON: {e}"))?;
+    let mac: camio_automate::AuthMacro = match doc_val {
+        Value::String(text) => {
+            serde_json::from_str(text).map_err(|e| format!("invalid macro JSON: {e}"))?
+        }
+        other => {
+            serde_json::from_value(other.clone()).map_err(|e| format!("invalid macro JSON: {e}"))?
+        }
+    };
     if mac.steps.is_empty() {
         return Err("auth macro has no steps".into());
     }
@@ -4248,7 +4586,7 @@ fn api_macro_run(
             HttpRequest::get(&step.url),
             Source::Automate,
         ));
-        match scope.gate(&cfg.policy, decision, confirm) {
+        match scope.gate(&cfg.policy_live.get(), decision, confirm) {
             PolicyOutcome::Deny(reason) => {
                 return Err(format!("step `{}` refused: {reason}", step.name));
             }
@@ -4279,6 +4617,523 @@ fn api_macro_run(
         "extracted_vars": session.vars.keys().cloned().collect::<Vec<_>>(),
         "session": session,
     }))
+}
+
+/// Preview Match & Replace rules against a request (no network traffic).
+fn api_match_replace(args: &Value) -> Result<Value, String> {
+    let mut req = request_from_args(args)?;
+    let specs: Vec<String> = if let Some(arr) = args.get("rules").and_then(Value::as_array) {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if let Some(raw) = rewrite_arg(args) {
+        raw.split([',', '\n'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        return Err("provide `rewrites` (comma/newline-separated `PART|FIND|REPLACE`)".into());
+    };
+    if specs.is_empty() {
+        return Err("provide at least one Match & Replace rule (`PART|FIND|REPLACE`)".into());
+    }
+    let set = parse_rewrite_specs(&specs)?;
+    let before = req.raw();
+    let applied = set.apply_to_request(&mut req);
+    let after = req.raw();
+    let headers: String = req
+        .headers
+        .iter()
+        .map(|h| format!("{}: {}", h.name, h.value))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(json!({
+        "applied": applied,
+        "before": before,
+        "after": after,
+        "request": {
+            "method": req.method,
+            "url": req.url,
+            "headers": headers,
+            "body": req.body.as_text().into_owned(),
+        }
+    }))
+}
+
+/// Execute a validated F12 workflow document through the scope/policy gate.
+fn api_workflow_run(
+    cfg: &WebConfig,
+    scope: &ScopeLive,
+    engine: &dyn RequestEngine,
+    args: &Value,
+) -> Result<Value, String> {
+    use camio_automate::{WorkflowAction, WorkflowDoc};
+
+    let confirm = args
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let save = args.get("save").and_then(Value::as_bool).unwrap_or(true);
+    let doc: WorkflowDoc = match args.get("doc") {
+        Some(Value::String(s)) => {
+            serde_json::from_str(s).map_err(|e| format!("invalid workflow JSON: {e}"))?
+        }
+        Some(other) => serde_json::from_value(other.clone())
+            .map_err(|e| format!("invalid workflow document: {e}"))?,
+        None => return Err("missing `doc` workflow document".into()),
+    };
+    if let Err(errs) = doc.validate() {
+        return Err(format!("workflow invalid: {}", errs.join("; ")));
+    }
+
+    let has_active = doc
+        .steps
+        .iter()
+        .any(|s| matches!(s.action, WorkflowAction::ActiveScan { .. }));
+    let first_url = doc.steps.iter().find_map(|s| match &s.action {
+        WorkflowAction::Request { url, .. } | WorkflowAction::ActiveScan { url } => {
+            Some(url.clone())
+        }
+        _ => None,
+    });
+    if let Some(url) = &first_url {
+        let decision = scope.decide(&HttpExchange::new(
+            HttpRequest::get(url),
+            if has_active {
+                Source::Scanner
+            } else {
+                Source::Automate
+            },
+        ));
+        let class = if has_active {
+            ActionClass::Active
+        } else {
+            ActionClass::Mutating
+        };
+        let outcome = scope.with_scope(|s| {
+            cfg.policy_live
+                .get()
+                .gate_action_with(class, s, decision, confirm)
+        });
+        match outcome {
+            PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
+            PolicyOutcome::NeedsConfirmation(r) => {
+                return Ok(json!({
+                    "status": "confirmation_required",
+                    "reason": r,
+                    "steps": doc.steps.len(),
+                }));
+            }
+            PolicyOutcome::Allow => {}
+        }
+    }
+
+    let store = std::cell::RefCell::new(open(cfg)?);
+    let send = |req: HttpRequest| -> Option<HttpExchange> {
+        if !scope
+            .decide(&HttpExchange::new(req.clone(), Source::Scanner))
+            .is_sendable()
+        {
+            return None;
+        }
+        match engine.send(req, Source::Scanner) {
+            Ok(mut ex) => {
+                if let Ok(id) = store.borrow_mut().insert(&ex) {
+                    ex.id = id;
+                }
+                Some(ex)
+            }
+            Err(_) => None,
+        }
+    };
+
+    let run = camio_automate::workflow::execute_doc(
+        &doc,
+        &send,
+        &|ex| camio_scan::scan_exchange(ex),
+        &|base, sender| camio_active::run_active(base, sender),
+        &|op, input| {
+            let t = Transform::from_name(op).ok_or_else(|| format!("unknown transform `{op}`"))?;
+            let out = t
+                .apply(input.as_bytes())
+                .map_err(|e| format!("transform `{op}` failed: {e}"))?;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        },
+    )?;
+
+    let saved_count = if save && !run.findings.is_empty() {
+        store
+            .borrow_mut()
+            .insert_findings(&run.findings)
+            .map_err(|e| camio_core::error_text(&*e))?
+    } else {
+        0
+    };
+    if let Some(url) = first_url {
+        let _ = store.borrow().record_audit(
+            &camio_store::NewAudit::new(
+                "web",
+                if has_active { "ACTIVE" } else { "MUTATING" },
+                "workflow",
+                "allowed",
+            )
+            .target(&url)
+            .detail(format!(
+                "{} step(s), {} finding(s)",
+                doc.steps.len(),
+                run.findings.len()
+            )),
+        );
+    }
+    Ok(json!({
+        "status": "ok",
+        "name": run.name,
+        "steps_run": run.steps.len(),
+        "steps": run.steps,
+        "finding_count": run.findings.len(),
+        "saved_findings": saved_count,
+        "findings": run.findings,
+    }))
+}
+
+fn api_integrations_status() -> Value {
+    let tools: Vec<Value> = camio_integrations::registry()
+        .into_iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "purpose": t.purpose,
+                "installed": t.installed,
+                "version": t.version,
+            })
+        })
+        .collect();
+    json!({ "tools": tools })
+}
+
+fn api_integrations_run(cfg: &WebConfig, scope: &ScopeLive, args: &Value) -> Result<Value, String> {
+    let tool = args
+        .get("tool")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let target = args
+        .get("target")
+        .or_else(|| args.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if target.is_empty() {
+        return Err("enter a target URL, host, or domain".into());
+    }
+    let confirm = args
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(120)
+        .clamp(5, 600);
+
+    // Normalize bare host/domain into a URL for scope checking when needed.
+    let scope_url = if target.contains("://") {
+        target.clone()
+    } else {
+        format!("https://{target}/")
+    };
+    let decision = scope.decide(&HttpExchange::new(
+        HttpRequest::get(&scope_url),
+        Source::Scanner,
+    ));
+    match scope.gate(&cfg.policy_live.get(), decision, confirm) {
+        PolicyOutcome::Deny(r) => return Err(format!("refused: {r}")),
+        PolicyOutcome::NeedsConfirmation(r) => {
+            return Ok(json!({
+                "status": "confirmation_required",
+                "reason": r,
+                "tool": tool,
+                "target": target,
+            }));
+        }
+        PolicyOutcome::Allow => {}
+    }
+
+    let mut store = open(cfg)?;
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+
+    match tool.as_str() {
+        "nuclei" => {
+            let opts = camio_integrations::NucleiOptions {
+                timeout,
+                ..Default::default()
+            };
+            let raw = camio_integrations::run_nuclei(std::slice::from_ref(&target), &opts)
+                .map_err(|e| e.to_string())?;
+            let findings = camio_integrations::nuclei_to_findings(&raw);
+            let saved = store
+                .insert_findings(&findings)
+                .map_err(|e| camio_core::error_text(&*e))?;
+            let _ = store.record_audit(
+                &camio_store::NewAudit::new("web", "ACTIVE", "nuclei", "allowed")
+                    .target(&target)
+                    .detail(format!("{} finding(s)", findings.len())),
+            );
+            Ok(json!({
+                "status": "ok",
+                "tool": "nuclei",
+                "target": target,
+                "count": findings.len(),
+                "saved": saved,
+                "findings": findings,
+            }))
+        }
+        "httpx" => {
+            let opts = camio_integrations::HttpxOptions {
+                timeout,
+                ..Default::default()
+            };
+            let raw =
+                camio_integrations::run_httpx_raw(std::slice::from_ref(&target), &opts, || false)
+                    .map_err(|e| e.to_string())?;
+            let probes = camio_integrations::parse_httpx_jsonl(&raw);
+            let _ = store.record_audit(
+                &camio_store::NewAudit::new("web", "ACTIVE", "httpx", "allowed")
+                    .target(&target)
+                    .detail(format!("{} probe(s)", probes.len())),
+            );
+            Ok(json!({
+                "status": "ok",
+                "tool": "httpx",
+                "target": target,
+                "count": probes.len(),
+                "probes": probes,
+            }))
+        }
+        "subfinder" => {
+            let host = HttpRequest::get(&scope_url)
+                .host()
+                .unwrap_or_else(|| target.clone());
+            let opts = camio_integrations::SubfinderOptions {
+                timeout,
+                ..Default::default()
+            };
+            let subs = camio_integrations::run_subfinder(std::slice::from_ref(&host), &opts)
+                .map_err(|e| e.to_string())?;
+            let hosts = camio_integrations::unique_hosts(&subs);
+            let _ = store.record_audit(
+                &camio_store::NewAudit::new("web", "ACTIVE", "subfinder", "allowed")
+                    .target(&host)
+                    .detail(format!("{} host(s)", hosts.len())),
+            );
+            Ok(json!({
+                "status": "ok",
+                "tool": "subfinder",
+                "target": host,
+                "count": hosts.len(),
+                "hosts": hosts,
+            }))
+        }
+        "rustsploit" => {
+            let module = args
+                .get("module")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if module.is_empty() {
+                return Err("enter a rustsploit module name (e.g. port_scanner)".into());
+            }
+            let opts = camio_integrations::RustploitOptions {
+                module: module.clone(),
+                target: target.clone(),
+                timeout,
+                ..Default::default()
+            };
+            let raw = camio_integrations::run_rustsploit(&opts).map_err(|e| e.to_string())?;
+            let hits = camio_integrations::parse_rustsploit_output(&raw, &module, &target);
+            let run = camio_integrations::RustploitRun {
+                module: module.clone(),
+                target: target.clone(),
+                hits,
+                raw,
+                truncated: false,
+            };
+            let findings = camio_integrations::rustsploit_to_findings(&run);
+            let saved = store
+                .insert_findings(&findings)
+                .map_err(|e| camio_core::error_text(&*e))?;
+            let _ = store.record_audit(
+                &camio_store::NewAudit::new("web", "ACTIVE", "rustsploit", "allowed")
+                    .target(&target)
+                    .detail(format!("{module}: {} hit(s)", run.hits.len())),
+            );
+            Ok(json!({
+                "status": "ok",
+                "tool": "rustsploit",
+                "module": module,
+                "target": target,
+                "summary": run.summary(),
+                "hits": run.hits,
+                "saved_findings": saved,
+                "raw": camio_integrations::redact_secrets(&run.raw),
+            }))
+        }
+        other => Err(format!(
+            "unknown integration `{other}` (expected nuclei|httpx|subfinder|rustsploit)"
+        )),
+    }
+}
+
+fn api_ws_discover(args: &Value) -> Result<Value, String> {
+    let payload = args
+        .get("payload")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if payload.trim().is_empty() {
+        return Err("paste a WebSocket frame payload to inspect".into());
+    }
+    let from_server = args
+        .get("from_server")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let msg = camio_automate::ws_inputs::WsMessage::text(payload, from_server);
+    let inputs = camio_automate::ws_inputs::collect_ws_inputs(&[msg]);
+    Ok(json!({ "count": inputs.len(), "inputs": inputs }))
+}
+
+fn api_snippet(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
+    let fmt_str = args.get("format").and_then(Value::as_str).unwrap_or("curl");
+    let fmt = camio_request::snippet::SnippetFormat::parse(fmt_str)
+        .ok_or_else(|| format!("unknown snippet format `{fmt_str}` (curl|python|raw)"))?;
+    let req = if let Some(id) = args.get("exchange_id").and_then(Value::as_i64) {
+        let store = open(cfg)?;
+        let ex = store
+            .get(camio_core::ExchangeId(id))
+            .map_err(|e| camio_core::error_text(&*e))?
+            .ok_or_else(|| format!("exchange #{id} was not found"))?;
+        ex.request
+    } else {
+        request_from_args(args)?
+    };
+    Ok(json!({
+        "format": fmt.as_str(),
+        "snippet": camio_request::snippet::render_snippet(&req, fmt),
+    }))
+}
+
+fn api_clickjack_poc(cfg: &WebConfig, args: &Value) -> Result<Value, String> {
+    let decoy = args
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("Continue");
+    let posture = if let Some(id) = args.get("exchange_id").and_then(Value::as_i64) {
+        let store = open(cfg)?;
+        let ex = store
+            .get(camio_core::ExchangeId(id))
+            .map_err(|e| camio_core::error_text(&*e))?
+            .ok_or_else(|| format!("exchange #{id} was not found"))?;
+        camio_scan::analyze_exchange_framing(&ex)
+    } else {
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("enter a target URL or stored exchange id")?;
+        camio_scan::analyze_framing(url, &camio_core::HeaderList::new())
+    };
+    let poc_html = camio_scan::build_clickjacking_poc(&posture, decoy);
+    Ok(json!({ "posture": posture, "poc_html": poc_html }))
+}
+
+fn api_session(
+    cfg: &WebConfig,
+    session: &camio_request::session::SessionJar,
+    args: &Value,
+) -> Result<Value, String> {
+    let op = args.get("op").and_then(Value::as_str).unwrap_or("list");
+    match op {
+        "list" => {}
+        "clear" => session.clear(),
+        "remove" => {
+            let domain = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if domain.is_empty() || name.is_empty() {
+                return Err("provide `domain` and `name`".into());
+            }
+            session.remove(domain, name);
+        }
+        "set" => {
+            let domain = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("enter cookie `domain`")?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("enter cookie `name`")?;
+            let value = args
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/")
+                .to_string();
+            let secure = args.get("secure").and_then(Value::as_bool).unwrap_or(false);
+            let http_only = args
+                .get("http_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            session.set(camio_request::session::CookieEntry {
+                domain: domain.to_string(),
+                path,
+                name: name.to_string(),
+                value,
+                secure,
+                http_only,
+            });
+        }
+        "capture" => {
+            let id = args
+                .get("exchange_id")
+                .and_then(Value::as_i64)
+                .ok_or("enter an `exchange_id` to capture Set-Cookie headers from")?;
+            let store = open(cfg)?;
+            let ex = store
+                .get(camio_core::ExchangeId(id))
+                .map_err(|e| camio_core::error_text(&*e))?
+                .ok_or_else(|| format!("exchange #{id} was not found"))?;
+            session.capture_from_exchange(&ex);
+        }
+        other => {
+            return Err(format!(
+                "unknown session op `{other}` (list|set|remove|clear|capture)"
+            ))
+        }
+    }
+    let cookies = session.entries();
+    Ok(json!({ "count": cookies.len(), "cookies": cookies }))
 }
 
 #[cfg(test)]
@@ -4565,6 +5420,7 @@ mod tests {
             profile: FingerprintProfile::new("test", "135.0"),
             scope: Scope::new(),
             policy: Policy::default(),
+            policy_live: std::sync::Arc::new(PolicyLive::new(Policy::default())),
             profiles_root: dir.join("profiles"),
             plugins_dir: dir.join("plugins"),
             install_root: dir.join("camoufox"),
@@ -4596,7 +5452,7 @@ mod tests {
     #[test]
     fn copilot_offline_guidance_and_macro_confirmation_gate() {
         let mut cfg = temp_cfg("copilot");
-        cfg.policy.allow_active = true;
+        cfg.policy_live.set_allow_active(true);
         if let Ok(rule) = camio_core::ScopeRule::include("req.host:app.example.com") {
             cfg.scope = cfg.scope.with_rule(rule);
         }
@@ -4789,6 +5645,170 @@ mod tests {
             None,
         );
         assert_eq!(status, 403, "a cross-site fetch is refused");
+    }
+
+    /// The two endpoints the "add a target → it tests itself" flow runs on.
+    ///
+    /// Both are exercised over real HTTP because both are new routes: the
+    /// posture toggle (a workspace that has never enabled active testing could
+    /// not, until now) and the full assessment (the sweep that starts on its
+    /// own). The Scope surface renders and drives them, so a regression here is
+    /// exactly the "I put my target in scope and nothing happened" the operator
+    /// reports.
+    #[test]
+    fn the_policy_and_assessment_endpoints_answer_over_the_wire() {
+        let url = live_server("assessment");
+        let (authority, token) = session(&url);
+        let (name, value) = bearer(&token);
+
+        // The posture starts off: a fresh workspace is not authorized to probe.
+        let (status, body) = http(&authority, "GET", "/api/policy", &[(&name, &value)], None);
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("\"allow_active\": false") || body.contains("\"allow_active\":false"),
+            "a fresh workspace refuses active testing: {body}"
+        );
+
+        // The Scope surface adds a rule before the sweep starts — automated testing
+        // refuses to run with no explicit target at all, which is the whole
+        // point of the posture. Adding it here is the same call the surface
+        // makes, so this exercises the real sequence.
+        let (status, body) = http(
+            &authority,
+            "POST",
+            "/api/scope_rules",
+            &[(&name, &value), JSON_CT],
+            Some(r#"{"op":"add","expression":"req.host.cont:\"assess.test\"","include":true}"#),
+        );
+        assert_eq!(status, 200, "{body}");
+
+        // ...and while it is off, an auto-started sweep is refused with a reason
+        // the Scope surface can act on. This is the case that made the old flow
+        // a dead end: a GUI launched without `--allow-active` had no way out.
+        let (status, body) = http(
+            &authority,
+            "POST",
+            "/api/assessment",
+            &[(&name, &value), JSON_CT],
+            Some(r#"{"url":"https://assess.test/","confirm":true}"#),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("active testing"),
+            "the refusal names what to enable: {body}"
+        );
+
+        // Turning it on is allowed from the GUI — that is the point of the
+        // endpoint — and is reported as having changed something.
+        let (status, body) = http(
+            &authority,
+            "POST",
+            "/api/policy",
+            &[(&name, &value), JSON_CT],
+            Some(r#"{"op":"set","allow_active":true}"#),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"changed\""), "{body}");
+        let (_, body) = http(&authority, "GET", "/api/policy", &[(&name, &value)], None);
+        assert!(
+            body.contains("\"allow_active\": true") || body.contains("\"allow_active\":true"),
+            "and the toggle is in force immediately: {body}"
+        );
+
+        // An unknown op is a client error, not a crash.
+        let (status, _) = http(
+            &authority,
+            "POST",
+            "/api/policy",
+            &[(&name, &value), JSON_CT],
+            Some(r#"{"op":"frobnicate"}"#),
+        );
+        assert_eq!(status, 400);
+
+        // The assessment without a confirm comes back as the preview, not a
+        // refusal — the answer to "what will this send?" is part of the flow.
+        let (status, body) = http(
+            &authority,
+            "POST",
+            "/api/assessment",
+            &[(&name, &value), JSON_CT],
+            Some(r#"{"url":"https://assess.test/","max_pages":2}"#),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("confirmation_required"),
+            "the preview is returned rather than a refusal: {body}"
+        );
+        assert!(
+            body.contains("\"max_pages\""),
+            "and the preview names the sweep's bounds: {body}"
+        );
+
+        // A confirmed sweep of an in-scope target runs and reports (the test
+        // workbench has no matched transport, so the sweep answers "nothing was
+        // reachable" rather than inventing a stack).
+        let (status, body) = http(
+            &authority,
+            "POST",
+            "/api/assessment",
+            &[(&name, &value), JSON_CT],
+            Some(r#"{"url":"https://assess.test/","confirm":true,"max_pages":2}"#),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"swept_pages\""), "{body}");
+
+        // A host no include rule covers is refused, and the refusal names the
+        // scope rather than a transport error.
+        let (status, body) = http(
+            &authority,
+            "POST",
+            "/api/assessment",
+            &[(&name, &value), JSON_CT],
+            Some(r#"{"url":"https://outside.test/","confirm":true}"#),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("scope") || body.contains("active testing"),
+            "the refusal names why: {body}"
+        );
+    }
+
+    /// The UI renders the surfaces this flow needs. A "const NAV" check only
+    /// proves the bundle is embedded whole; these prove the labels the operator
+    /// reads are the ones this change is about.
+    #[test]
+    fn the_ui_renders_the_target_entry_points_with_clear_names() {
+        let url = live_server("ui-labels");
+        let (authority, _) = session(&url);
+        let (status, body) = http(&authority, "GET", "/ui.js", &[], None);
+        assert_eq!(status, 200);
+        assert!(
+            body.contains("const NAV"),
+            "the embedded UI is served whole: {body}"
+        );
+        for needed in [
+            // The one-click entry point, named for the action rather than a
+            // brand: "Full assessment" says what it does.
+            "\"assessment\"",
+            "Full assessment",
+            // The Scope form takes a host as an operator has it, not CamioQL.
+            "Add target to scope",
+            "Match subdomains too",
+            // The posture toggle the assessment needs to be able to offer.
+            "scope.allowActive",
+            "Active testing",
+            // The rule rows decode the expressions the normalizer actually
+            // emits — including the subdomain pair and the port-qualified form
+            // — so "test now" is offered on the rules just created, not only on
+            // the bare one.
+            "req\\.host\\.(?:eq|cont|like)",
+            "urlOfTypedTarget",
+        ] {
+            assert!(
+                body.contains(needed),
+                "the UI must offer `{needed}`: {body}"
+            );
+        }
     }
 
     #[test]
@@ -5104,8 +6124,10 @@ mod tests {
     /// (an unreachable or fallback transport), so it is the right fixture.
     #[test]
     fn a_retest_with_no_answer_refuses_to_mark_a_finding_fixed() {
-        let mut cfg = temp_cfg("retest-no-answer");
-        cfg.policy.allow_active = true;
+        // `cfg` is no longer mutated after `set_allow_active` moved the posture
+        // behind the live handle: the seed field is written once at construction.
+        let cfg = temp_cfg("retest-no-answer");
+        cfg.policy_live.set_allow_active(true);
         let mut store = open(&cfg).expect("open the store");
         let mut ex = HttpExchange::new(HttpRequest::get("https://retest.test/"), Source::Browser);
         ex.response = Some(camio_core::HttpResponse {
@@ -5199,10 +6221,10 @@ mod tests {
     /// scope.
     #[test]
     fn active_handlers_answer_to_the_live_scope_not_the_launch_seed() {
-        let mut cfg = temp_cfg("scope-live");
+        let cfg = temp_cfg("scope-live");
         // The launch seed is *empty*: the operator will add the rule at
         // runtime, the way the Scope surface does it.
-        cfg.policy.allow_active = true;
+        cfg.policy_live.set_allow_active(true);
         let scope = live_scope_for(&cfg, "empty seed");
         let engine = dry_engine(&cfg);
         let url = "https://live-target.test/item?id=1";
@@ -5272,8 +6294,8 @@ mod tests {
     /// (which is empty here) would refuse it.
     #[test]
     fn every_active_handler_reads_the_same_live_scope() {
-        let mut cfg = temp_cfg("scope-live-parity");
-        cfg.policy.allow_active = true;
+        let cfg = temp_cfg("scope-live-parity");
+        cfg.policy_live.set_allow_active(true);
         let scope = live_scope_for(&cfg, "seed");
         scope
             .add(&scope_api::RuleSpec {
@@ -5296,12 +6318,16 @@ mod tests {
             ),
             ("autopilot", json!({ "url": url, "confirm": true })),
             ("activescan", json!({ "url": url, "confirm": true })),
+            // The full assessment is the sweep a target's whole site runs, and
+            // it must answer to the same live scope as the one-URL surfaces.
+            ("assessment", json!({ "url": url, "confirm": true })),
         ];
         for (name, args) in calls {
             let outcome = match name {
                 "dast" => api_dast(&cfg, &scope, engine.as_ref(), &args),
                 "crawl" => api_crawl(&cfg, &scope, engine.as_ref(), &args),
                 "autopilot" => api_autopilot(&cfg, &scope, engine.as_ref(), &args),
+                "assessment" => api_assessment(&cfg, &scope, engine.as_ref(), &args),
                 "activescan" => api_activescan(&cfg, &scope, engine.as_ref(), &args),
                 other => panic!("unknown handler {other}"),
             };
@@ -5321,8 +6347,8 @@ mod tests {
     /// the same treatment: the rule in force has to reach the runner.
     #[test]
     fn a_macro_run_sees_the_live_scope() {
-        let mut cfg = temp_cfg("scope-live-macro");
-        cfg.policy.allow_active = true;
+        let cfg = temp_cfg("scope-live-macro");
+        cfg.policy_live.set_allow_active(true);
         let scope = live_scope_for(&cfg, "seed");
         scope
             .add(&scope_api::RuleSpec {
@@ -5368,8 +6394,8 @@ mod tests {
     /// that only touches a header does not trip it.
     #[test]
     fn a_rewrite_shapes_the_replayed_request() {
-        let mut cfg = temp_cfg("rewrite-send");
-        cfg.policy.allow_active = true;
+        let cfg = temp_cfg("rewrite-send");
+        cfg.policy_live.set_allow_active(true);
         let scope = live_scope_for(&cfg, "rewrite");
         scope
             .add(&scope_api::RuleSpec {
@@ -5459,7 +6485,7 @@ mod tests {
     /// not ask for — parity is *rendered*, never asserted.
     #[test]
     fn a_fingerprint_policy_renders_and_refuses_an_unknown_preset() {
-        let js = api_fingerprint(&json!({ "op": "show", "format": "user-js" }))
+        let js = api_fingerprint_pure(&json!({ "op": "show", "format": "user-js" }))
             .expect("the user-js renders");
         assert_eq!(js["format"], json!("user-js"));
         assert!(
@@ -5467,41 +6493,41 @@ mod tests {
             "the rendering is Firefox about:config prefs"
         );
 
-        let camoufox = api_fingerprint(&json!({ "op": "show", "format": "camoufox" }))
+        let camoufox = api_fingerprint_pure(&json!({ "op": "show", "format": "camoufox" }))
             .expect("the engine config renders");
         assert!(camoufox["config"].is_object());
 
-        let raw = api_fingerprint(&json!({ "op": "show", "format": "json" }))
+        let raw = api_fingerprint_pure(&json!({ "op": "show", "format": "json" }))
             .expect("the profile renders");
         assert!(raw["profile"].is_object());
 
         // An OS persona is honoured and named.
-        let mac = api_fingerprint(&json!({ "op": "show", "format": "json", "os": "macos" }))
+        let mac = api_fingerprint_pure(&json!({ "op": "show", "format": "json", "os": "macos" }))
             .expect("the macos persona renders");
         assert_eq!(mac["os"], json!("macos"));
 
         // An unknown preset is refused with its reason.
-        assert!(api_fingerprint(&json!({ "preset": "nope" })).is_err());
+        assert!(api_fingerprint_pure(&json!({ "preset": "nope" })).is_err());
         // …and an unknown OS persona is refused too.
-        assert!(api_fingerprint(&json!({ "os": "beos" })).is_err());
+        assert!(api_fingerprint_pure(&json!({ "os": "beos" })).is_err());
         // …and an unknown format.
-        assert!(api_fingerprint(&json!({ "format": "yaml" })).is_err());
+        assert!(api_fingerprint_pure(&json!({ "format": "yaml" })).is_err());
     }
 
     /// A persona pool is reproducible from its seed and fresh without one — the
     /// same identity twice is a pattern, so a one-off must not be predictable.
     #[test]
     fn a_random_persona_pool_is_reproducible_from_its_seed() {
-        let first = api_fingerprint(&json!({ "op": "random", "seed": 42, "count": 3 }))
+        let first = api_fingerprint_pure(&json!({ "op": "random", "seed": 42, "count": 3 }))
             .expect("the pool is minted");
-        let second = api_fingerprint(&json!({ "op": "random", "seed": 42, "count": 3 }))
+        let second = api_fingerprint_pure(&json!({ "op": "random", "seed": 42, "count": 3 }))
             .expect("the same seed mints again");
         assert_eq!(first["seed"], json!(42));
         assert_eq!(first["personas"], second["personas"], "the seed reproduces");
         assert_eq!(first["personas"].as_array().unwrap().len(), 3);
 
-        let unseeded =
-            api_fingerprint(&json!({ "op": "random", "count": 1 })).expect("a one-off identity");
+        let unseeded = api_fingerprint_pure(&json!({ "op": "random", "count": 1 }))
+            .expect("a one-off identity");
         assert_ne!(unseeded["seed"], json!(42));
     }
 
@@ -5809,6 +6835,123 @@ mod tests {
         assert!(bad.is_err(), "an unknown severity is refused");
 
         assert!(everything > 0);
+        if let Some(dir) = cfg.db.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn parity_endpoints_cover_match_replace_workflow_run_and_integrations() {
+        let cfg = temp_cfg("parity-web");
+        cfg.policy_live.set_allow_active(true);
+        let scope = live_scope_for(&cfg, "seed");
+        scope
+            .add(&scope_api::RuleSpec {
+                expression: r#"req.host.cont:"wf.test""#.to_string(),
+                include: true,
+                enable: true,
+                allow_private: false,
+                allow_metadata: false,
+            })
+            .expect("rule compiles");
+        let engine = dry_engine(&cfg);
+
+        // Integrations registry lists all 4 known adapters.
+        let status = api_integrations_status();
+        let names: Vec<&str> = status["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"nuclei"));
+        assert!(names.contains(&"httpx"));
+        assert!(names.contains(&"subfinder"));
+        assert!(names.contains(&"rustsploit"));
+
+        // Match & replace rewrites the built request without sending.
+        let mr = api_match_replace(&json!({
+            "method": "GET",
+            "url": "https://wf.test/v1/users",
+            "rewrites": "url|/v1/|/v2/",
+        }))
+        .expect("match_replace succeeds");
+        assert_eq!(mr["applied"], json!(1));
+        assert_eq!(mr["request"]["url"], json!("https://wf.test/v2/users"));
+
+        // Collection create succeeds and is retrievable.
+        let created = api_collection(&cfg, &json!({ "op": "create", "name": "auth-endpoints" }))
+            .expect("collection create succeeds");
+        assert_eq!(created["ok"], json!(true));
+        assert_eq!(created["name"], json!("auth-endpoints"));
+
+        // Workflow run requires confirm first, then runs all steps cleanly.
+        let doc = json!({
+            "name": "smoke-wf",
+            "version": 1,
+            "steps": [
+                { "id": "seed", "action": "request", "url": "https://wf.test/" },
+                { "id": "enc", "action": "transform", "input": "$seed.url", "op": "base64-encode" }
+            ]
+        });
+        let gated = api_workflow_run(&cfg, &scope, engine.as_ref(), &json!({ "doc": doc }))
+            .expect("returns confirmation gate response");
+        assert_eq!(gated["status"], json!("confirmation_required"));
+
+        let ran = api_workflow_run(
+            &cfg,
+            &scope,
+            engine.as_ref(),
+            &json!({ "doc": doc, "confirm": true }),
+        )
+        .expect("confirmed workflow executes");
+        assert_eq!(ran["status"], json!("ok"));
+        assert_eq!(ran["steps_run"], json!(2));
+
+        // Snippet export (curl + python), WS input discovery, Clickjack PoC, and Session CookieJar.
+        let snip = api_snippet(
+            &cfg,
+            &json!({ "method": "POST", "url": "https://wf.test/api", "body": "a=1", "format": "python" }),
+        )
+        .expect("snippet succeeds");
+        assert!(snip["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("import requests"));
+
+        let ws = api_ws_discover(&json!({ "payload": "{\"token\":\"abc\",\"action\":\"go\"}" }))
+            .expect("ws discover succeeds");
+        assert!(ws["count"].as_u64().unwrap() >= 2);
+
+        let cj = api_clickjack_poc(&cfg, &json!({ "url": "https://wf.test/frame" }))
+            .expect("clickjack poc succeeds");
+        assert_eq!(cj["posture"]["verdict"], json!("framable"));
+        assert!(cj["poc_html"].as_str().unwrap().contains("<iframe"));
+
+        let jar = camio_request::session::SessionJar::new();
+        let set = api_session(
+            &cfg,
+            &jar,
+            &json!({ "op": "set", "domain": "wf.test", "name": "sid", "value": "v1" }),
+        )
+        .expect("session set succeeds");
+        assert_eq!(set["count"], json!(1));
+        let sent_sess = api_send_with_session(
+            &cfg,
+            &scope,
+            engine.as_ref(),
+            Some(&jar),
+            &json!({ "url": "https://wf.test/me", "confirm": true, "use_session": true }),
+        )
+        .expect("session send succeeds");
+        let sent_id = sent_sess["stored_id"].as_i64().expect("stored_id");
+        let stored_sess = open(&cfg)
+            .unwrap()
+            .get(camio_core::ExchangeId(sent_id))
+            .expect("query succeeds")
+            .expect("exchange exists");
+        assert_eq!(stored_sess.request.headers.get("Cookie"), Some("sid=v1"));
+
         if let Some(dir) = cfg.db.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }

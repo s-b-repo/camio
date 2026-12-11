@@ -22,31 +22,53 @@ maintained, and reasonably packageable. Camio's fit:
 | **Security relevance** | A web-security testing workbench (Repeater/Intruder/Scanner/Decoder/Comparer/Sequencer-class tools, Burp/HAR import, MCP) — core offensive-web tooling. |
 | **Not a duplicate / adds value** | Unique differentiator: fingerprint-transparent tool traffic (matched BoringSSL engine pinned to the browser), plus a native UI, a web UI, and a built-in MCP server. |
 | **Maintained** | Active repo, CI (build/test/clippy) and a weekly security audit (`cargo-deny`); pinned, audited dependencies. |
-| **Packageable** | Rust workspace producing a single `camio` binary; ships a man page, a `.desktop` entry, and a `debian/` skeleton. |
+| **Packageable** | Rust workspace producing two binaries (`camio` CLI, `camio-app` desktop); ships man pages for both, a `.desktop` entry, an icon, `debian/watch`, and a `debian/` tree that builds and passes `lintian` with no errors. |
 | **Lawful / honest** | Authorized-use framing throughout; measures fingerprint parity, never claims undetectability; safe defaults (SSRF guard, confirmations, active checks off by default). |
 
 ## 2. What ships for packaging
 
 - `LICENSE` — full MPL-2.0 text.
-- `man/camio.1` — manual page for the `camio` binary (Debian policy requires one).
-- `packaging/camio.desktop` — menu entry launching `camio app` (Development;Security).
-- `debian/` — a packaging skeleton: `control`, `rules` (cargo build), `changelog`,
-  `copyright` (DEP-5), `source/format`, `camio.manpages`, `camio.install`.
+- `man/camio.1` — manual page for the `camio` binary; `man/camio-app.1` for the
+  desktop binary. Debian policy requires one per binary.
+- `packaging/camio.desktop` — menu entry (Development;Security;Network), with the
+  matching `browser/branding/camio-logo.svg` installed as the `camio` hicolor icon
+  so the entry resolves rather than showing a broken image.
+- `debian/` — `control` (two binary packages), `rules`, `changelog`,
+  `copyright` (DEP-5), `source/format`, `watch`, `camio.manpages`,
+  `camio-gui.manpages`, `camio-gui.install`.
+- `scripts/check-debian-version.sh` — CI guard that fails when
+  `debian/changelog` and `Cargo.toml` name different versions (Kali's template
+  asks for a version that matches a tagged release, and a hand-edited changelog
+  silently drifts after every release).
 - `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`.
-- CI: `.github/workflows/ci.yml` and `security.yml`.
+- CI: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, bad-pattern audit,
+  the version guard, `lintian` on the built package, tests) and `security.yml`.
 
 ## 3. Packaging notes (the honest parts)
 
-- **Vendoring.** Debian/Kali package builds are network-isolated. Camio is a Rust
-  workspace, so package it with vendored crates: run `cargo vendor` and add a
-  `.cargo/config.toml` pointing at the vendor directory, or build in a
-  registry-enabled environment. The `debian/rules` here builds `--locked`; wire in
-  the vendored source for an offline build.
-- **Native build deps.** The desktop app needs `libxkbcommon-dev`, `libwayland-dev`,
-  and the `libxcb-*-dev` set; the matched engine needs `cmake`/`clang` to build
-  BoringSSL; `rusqlite` bundles SQLite. These are in `debian/control` Build-Depends.
-  (A minimal package could ship only the CLI/MCP and make the GUI a separate
-  binary/feature to reduce the dependency surface — a reasonable first package.)
+- **Vendoring.** Debian/Kali package builds are network-isolated, and `cargo`
+  wants crates.io. Generate a vendored tree with
+
+      cargo vendor --versioned-dirs vendor
+
+  which writes both `vendor/` and the `.cargo/config.toml` that points cargo at
+  it; ship both in the source tarball. `debian/rules` detects the *config file*
+  (not the directory — this repo already has a `vendor/` meaning the Camoufox
+  engine download, and matching on that forced `--offline` with nothing vendored,
+  which broke every build) and adds `--offline` when it is present. Without it
+  the build falls back to the registry and only works where crates.io is
+  reachable.
+- **Two packages, one runtime dependency surface each.** `camio` is the CLI, its
+  MCP server and the engine — no display stack, no desktop session. `camio-gui`
+  is the native desktop workbench (`camio-app`), which pulls those in. Users on
+  a server or in a container install `camio` alone. Both are always built from
+  one `cargo build` (they share the workspace crates; building them separately
+  would compile those crates twice), so the display build-deps sit in the
+  source stanza rather than being split.
+- **Tests do not run at package-build time.** The suite binds ephemeral loopback
+  ports to boot real servers, which is precisely what an isolated buildd does not
+  offer for reasons unrelated to the code. CI runs the full suite on every push
+  and tag; opt back in at build time with `DEB_BUILD_OPTIONS=test`.
 - **The browser engine is separate.** Camoufox/LibreWolf is a large native engine
   managed outside the Rust dependency set; `Recommends: camoufox | librewolf`.
 - **MSRV.** Current dependencies (rusqlite 0.42) need a recent `rustc`; Kali's
@@ -54,10 +76,15 @@ maintained, and reasonably packageable. Camio's fit:
 
 ## 4. Pre-submission checklist
 
-- [ ] A tagged release exists (`v0.1.0`) with a source tarball / git tag.
+- [x] Tagged releases exist (`v0.1.0` … `v0.7.0`), each producing binaries.
+- [x] `debian/changelog` matches `Cargo.toml` (`scripts/check-debian-version.sh`
+      fails CI otherwise).
 - [ ] `cargo build --release -p camio-cli` produces a working `camio`.
 - [ ] `cargo test --workspace`, `cargo clippy -D warnings`, `cargo deny check` pass.
-- [ ] `LICENSE`, man page, `.desktop`, and `debian/` are present.
+- [x] `LICENSE`, man pages for both binaries, `.desktop` + icon, and `debian/`
+      are present.
+- [x] `dpkg-buildpackage` completes and `lintian --fail-on=error` is clean
+      (checked in CI on every push).
 - [ ] README states authorized-use scope and the measured-not-asserted claim.
 
 ## 5. Draft request (copy/paste)

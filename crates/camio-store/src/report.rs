@@ -156,10 +156,11 @@ impl Store {
 
 pub(super) fn safe_rule(rule: Option<String>) -> Option<String> {
     rule.filter(|rule| {
-        (1..=80).contains(&rule.len())
-            && rule
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        (1..=128).contains(&rule.len())
+            && !rule.contains("..")
+            && rule.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/')
+            })
     })
 }
 

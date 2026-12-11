@@ -57,6 +57,8 @@ impl QueryTarget for HttpExchange {
                     self.scope.map(|s| Cow::Borrowed(s.as_str()))
                 } else if seg_is(f, "fingerprint") {
                     self.fingerprint_used.as_deref().map(Cow::Borrowed)
+                } else if seg_is(f, "host") {
+                    req.host().map(Cow::Owned)
                 } else {
                     None
                 }

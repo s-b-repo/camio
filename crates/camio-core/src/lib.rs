@@ -74,7 +74,10 @@ pub use pro_bridge::{
     ProStatus, SyncedFinding, SyncedReview, TeamPeer, TeamSnapshot, TeamSyncOutcome,
 };
 pub use rate::RateLimiter;
-pub use scope::{Scope, ScopeRule};
+pub use scope::{
+    extract_seed_urls_from_expression, extract_seed_urls_from_scope, looks_like_camioql,
+    normalize_target_input, NormalizedTarget, Scope, ScopeRule, TargetKind,
+};
 pub use secretbox::{SecretboxError, DEFAULT_PBKDF2_ITERS};
 pub use sitemap::{SiteMap, SiteNode};
 pub use sync::{

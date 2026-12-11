@@ -893,6 +893,7 @@ dependencies = [
  "camio-automate",
  "camio-core",
  "camio-oast",
+ "camio-scan",
  "regex",
  "serde",
  "serde_json",
@@ -920,23 +921,43 @@ dependencies = [
  "anyhow",
  "camio-active",
  "camio-ai",
+ "camio-audit",
  "camio-automate",
  "camio-convert",
  "camio-core",
  "camio-engine",
  "camio-import",
  "camio-integrations",
+ "camio-oast",
  "camio-proxy",
  "camio-request",
  "camio-scan",
  "camio-sequencer",
  "camio-store",
  "camio-tasks",
+ "clap",
  "eframe",
  "egui",
  "image",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "camio-audit"
+version = "0.7.0"
+dependencies = [
+ "camio-active",
+ "camio-automate",
+ "camio-core",
+ "camio-integrations",
+ "camio-request",
+ "camio-scan",
+ "camio-store",
+ "camio-tasks",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -1091,6 +1112,7 @@ dependencies = [
  "camio-core",
  "futures-util",
  "serde",
+ "serde_json",
  "tokio",
  "wreq",
  "wreq-util",
@@ -1151,6 +1173,7 @@ dependencies = [
  "camio-core",
  "camio-engine",
  "camio-import",
+ "camio-integrations",
  "camio-oast",
  "camio-proxy",
  "camio-request",

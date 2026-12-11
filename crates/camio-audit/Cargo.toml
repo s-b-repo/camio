@@ -1,0 +1,21 @@
+[package]
+name = "camio-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Shared, policy- and scope-gated end-to-end automated security audit chain orchestrator backed by camio-tasks."
+
+[dependencies]
+camio-core.workspace = true
+camio-store.workspace = true
+camio-request = { workspace = true, features = ["impersonate"] }
+camio-scan.workspace = true
+camio-active.workspace = true
+camio-automate.workspace = true
+camio-integrations.workspace = true
+camio-tasks.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true

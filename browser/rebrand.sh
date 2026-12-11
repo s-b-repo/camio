@@ -109,10 +109,9 @@ if [ -f "$APP/librewolf" ] && [ ! -f "$APP/camio-browser" ]; then
   echo "    added 'camio-browser' launcher symlink next to 'librewolf'"
 fi
 
-# Drop the newtab page next to the app so the branded start page is one file
-# away. The browser doesn't load it automatically — that needs a dedicated
-# about: protocol handler in the compiled binary — but it ships so an
-# operator can point about:home at `file://$APP/newtab.html`.
+# Drop the newtab page, icons, chrome CSS, user.js baseline, and autoconfig so
+# any unpacked tarball (pre-built LibreWolf / Camoufox / Firefox) gets the
+# complete Camio Browser look + hardening on first run.
 BRANDING_DIR="$(cd "$(dirname "$0")" && pwd)/branding"
 if [ -f "$BRANDING_DIR/newtab.html" ]; then
   install -m 0644 "$BRANDING_DIR/newtab.html" "$APP/newtab.html"
@@ -124,12 +123,65 @@ if [ -f "$BRANDING_DIR/newtab.html" ]; then
   echo "    staged newtab.html (+ fonts) at $APP/newtab.html"
 fi
 
+if [ -f "$BRANDING_DIR/userChrome.css" ]; then
+  install -m 0644 "$BRANDING_DIR/userChrome.css" "$APP/camio-userChrome.css"
+  echo "    staged camio-userChrome.css at $APP/camio-userChrome.css"
+fi
+if [ -f "$BRANDING_DIR/userContent.css" ]; then
+  install -m 0644 "$BRANDING_DIR/userContent.css" "$APP/camio-userContent.css"
+  echo "    staged camio-userContent.css at $APP/camio-userContent.css"
+fi
+if [ -f "$BRANDING_DIR/camio-browser.svg" ]; then
+  mkdir -p "$APP/browser/chrome/icons/default"
+  install -m 0644 "$BRANDING_DIR/camio-browser.svg" "$APP/browser/chrome/icons/default/camio-browser.svg"
+fi
+
 # Bake the user.js baseline at the app root. Firefox doesn't auto-load this,
-# but build.sh's post-package .cfg copies it into every new profile at startup
-# (see the Services.dirsvc block in build.sh), so the result is the same.
+# so we also stage defaults/pref/camio-autoconfig.js + autoconfig snippet below
+# to copy userChrome.css, userContent.css, and user.js into new profiles.
 if [ -f "$BRANDING_DIR/camio-user.js" ]; then
   install -m 0644 "$BRANDING_DIR/camio-user.js" "$APP/camio-user.js"
   echo "    staged camio-user.js at $APP/camio-user.js"
+fi
+
+CFG_TARGET="$APP/librewolf.cfg"
+[ -f "$CFG_TARGET" ] || CFG_TARGET="$APP/camio.cfg"
+mkdir -p "$APP/defaults/pref"
+CFG_NAME="$(basename "$CFG_TARGET")"
+cat > "$APP/defaults/pref/camio-autoconfig.js" <<EOF
+pref("general.config.filename", "${CFG_NAME}");
+pref("general.config.obscure_value", 0);
+pref("general.config.sandbox_enabled", false);
+EOF
+if [ ! -f "$CFG_TARGET" ] && [ -f "$BRANDING_DIR/camio.cfg" ]; then
+  install -m 0644 "$BRANDING_DIR/camio.cfg" "$CFG_TARGET"
+fi
+if [ -f "$CFG_TARGET" ] && ! grep -q "camio-userContent.css" "$CFG_TARGET"; then
+  cat >> "$CFG_TARGET" <<'CAMIOHOOK'
+
+// ===== Camio rebrand: sync userChrome.css + userContent.css + camio-user.js =====
+lockPref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+lockPref("dom.webdriver.enabled", false);
+try {
+  var _profD = Services.dirsvc.get("ProfD", Components.interfaces.nsIFile);
+  var _appD  = Services.dirsvc.get("GreD",  Components.interfaces.nsIFile);
+  var _chromeDir = _profD.clone(); _chromeDir.append("chrome");
+  if (!_chromeDir.exists())
+    _chromeDir.create(Components.interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+  function _camioCopy(name, intoDir, asName) {
+    var _src = _appD.clone(); _src.append(name);
+    var _dst = intoDir.clone(); _dst.append(asName || name);
+    if (_src.exists()) {
+      if (_dst.exists()) _dst.remove(false);
+      _src.copyTo(intoDir, asName || name);
+    }
+  }
+  _camioCopy("camio-userChrome.css", _chromeDir, "userChrome.css");
+  _camioCopy("camio-userContent.css", _chromeDir, "userContent.css");
+  _camioCopy("camio-user.js", _profD, "user.js");
+} catch (e) { try { Components.utils.reportError(e); } catch (_e) {} }
+CAMIOHOOK
+  echo "    wired autoconfig profile sync in $(basename "$CFG_TARGET")"
 fi
 
 echo "==> rebrand pass complete."

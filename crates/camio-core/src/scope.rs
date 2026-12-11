@@ -27,6 +27,11 @@ pub struct ScopeRule {
 
 impl ScopeRule {
     pub fn include(query: &str) -> Result<Self, ParseError> {
+        if query.trim().is_empty() {
+            return Err(ParseError {
+                message: "scope include rule cannot be empty".to_string(),
+            });
+        }
         Ok(ScopeRule {
             query: Query::compile(query)?,
             include: true,
@@ -35,6 +40,11 @@ impl ScopeRule {
     }
 
     pub fn exclude(query: &str) -> Result<Self, ParseError> {
+        if query.trim().is_empty() {
+            return Err(ParseError {
+                message: "scope exclude rule cannot be empty".to_string(),
+            });
+        }
         Ok(ScopeRule {
             query: Query::compile(query)?,
             include: false,
@@ -379,6 +389,600 @@ fn embedded_ipv4(a: Ipv6Addr) -> Vec<Ipv4Addr> {
     // from an operator typing the dotted form.)
     if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
         out.push(Ipv4Addr::from(u32::from(seg[6]) << 16 | u32::from(seg[7])));
+    }
+    out
+}
+
+/// What kind of target input was parsed by [`normalize_target_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    Domain,
+    WildcardDomain,
+    Ipv4,
+    Ipv6,
+    CidrV4,
+    CidrV6,
+    Url,
+    CamioQl,
+}
+
+impl TargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TargetKind::Domain => "domain",
+            TargetKind::WildcardDomain => "wildcard_domain",
+            TargetKind::Ipv4 => "ipv4",
+            TargetKind::Ipv6 => "ipv6",
+            TargetKind::CidrV4 => "cidr_v4",
+            TargetKind::CidrV6 => "cidr_v6",
+            TargetKind::Url => "url",
+            TargetKind::CamioQl => "camioql",
+        }
+    }
+}
+
+/// Canonical scope target normalized from a plain domain, wildcard domain, IP,
+/// CIDR block, URL, or raw CamioQL expression.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NormalizedTarget {
+    /// Original trimmed operator input.
+    pub raw: String,
+    /// Detected input classification.
+    pub kind: TargetKind,
+    /// Boundary-safe CamioQL expression compiled into the scope rule.
+    pub expression: String,
+    /// Concrete seed URLs derived for automated auditing (never empty for
+    /// concrete domains, IPs, URLs, or small CIDR blocks).
+    pub seed_urls: Vec<String>,
+    /// Concise display label for UI badges and audit task names.
+    pub display_target: String,
+    /// Whether this target lies in a private/loopback/internal range that
+    /// requires `allow_private` to pass the SSRF guard.
+    pub requires_private: bool,
+    /// Whether this target lies in a link-local / cloud-metadata range that
+    /// requires `allow_metadata` to pass the SSRF guard.
+    pub requires_metadata: bool,
+}
+
+/// Escape a value for a double-quoted CamioQL string literal.
+fn quote_camioql(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Strict DNS hostname validation (ASCII labels, no spaces/quotes/wildcards).
+fn is_valid_hostname(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    // Reject all-numeric last label (invalid DNS TLD; IPv4 must parse as IpAddr).
+    if let Some(last) = labels.last() {
+        if last.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `input` is explicitly structured as CamioQL rather than a bare target.
+pub fn looks_like_camioql(input: &str) -> bool {
+    let s = input.trim();
+    if s.starts_with('(') || s.starts_with("NOT ") || s.starts_with("not ") {
+        return true;
+    }
+    for prefix in [
+        "req.",
+        "resp.",
+        "source.",
+        "source:",
+        "scope.",
+        "scope:",
+        "host.",
+        "host:",
+        "preset:",
+        "id.",
+        "id:",
+        "fingerprint.",
+    ] {
+        if s.starts_with(prefix) {
+            return true;
+        }
+    }
+    s.contains(" AND ") || s.contains(" OR ") || s.contains(" && ") || s.contains(" || ")
+}
+
+fn host_expression(host: &str, include_subdomains: bool, port: Option<u16>) -> String {
+    let q = quote_camioql(host);
+    let base = if include_subdomains {
+        let like_pat = quote_camioql(&format!("%.{}", host));
+        format!("(req.host.eq:{q} OR req.host.like:{like_pat})")
+    } else {
+        format!("req.host.eq:{q}")
+    };
+    match port {
+        Some(p) => format!("({base} AND req.port.eq:{p})"),
+        None => base,
+    }
+}
+
+fn seeds_for_host(host: &str, port: Option<u16>) -> Vec<String> {
+    match port {
+        Some(443) => vec![format!("https://{host}/")],
+        Some(80) => vec![format!("http://{host}/")],
+        Some(p) => vec![
+            format!("https://{host}:{p}/"),
+            format!("http://{host}:{p}/"),
+        ],
+        None => vec![format!("https://{host}/"), format!("http://{host}/")],
+    }
+}
+
+fn split_host_and_port(input: &str) -> (&str, Option<u16>) {
+    // Bracketed IPv6: `[::1]:8080` or `[::1]`
+    if let Some(rest) = input.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let ip = &rest[..end];
+            let tail = &rest[end + 1..];
+            if let Some(port_s) = tail.strip_prefix(':') {
+                if let Ok(port) = port_s.parse::<u16>() {
+                    if port > 0 {
+                        return (ip, Some(port));
+                    }
+                }
+            }
+            return (ip, None);
+        }
+    }
+    // Single-colon `host:port` (do not split unbracketed IPv6 which has >=2 colons).
+    if input.matches(':').count() == 1 {
+        if let Some((h, p_str)) = input.rsplit_once(':') {
+            if !h.is_empty() {
+                if let Ok(port) = p_str.parse::<u16>() {
+                    if port > 0 {
+                        return (h, Some(port));
+                    }
+                }
+            }
+        }
+    }
+    (input, None)
+}
+
+/// Normalize a plain domain (`example.com`), wildcard (`*.example.com`),
+/// IPv4/IPv6 (`203.0.113.10`, `10.0.0.5:8080`, `[::1]:8080`), CIDR block
+/// (`203.0.113.0/24`, `2606:4700::/32`), URL (`https://app.example.com/api`),
+/// or CamioQL expression into a validated, boundary-safe scope rule and
+/// concrete audit seed URLs.
+///
+/// Unlike raw `FreeText` fallback, this never compiles an unrecognized string
+/// into a substring haystack match that would allow cross-host scope bypasses.
+pub fn normalize_target_input(
+    input: &str,
+    include_subdomains: bool,
+) -> Result<NormalizedTarget, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("enter a domain, IP, CIDR, URL, or CamioQL expression".to_string());
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("target input cannot contain control characters".to_string());
+    }
+
+    // 1. Explicit CamioQL expression: preserve verbatim after validation.
+    if looks_like_camioql(raw) {
+        ScopeRule::include(raw).map_err(|e| format!("rule `{raw}` was not added: {e}"))?;
+        let seed_urls = extract_seed_urls_from_expression(raw);
+        let (requires_private, requires_metadata) = seed_urls
+            .iter()
+            .filter_map(|u| url::Url::parse(u).ok())
+            .filter_map(|u| u.host_str().map(str::to_string))
+            .fold((false, false), |(p, m), h| {
+                let meta = is_metadata_host(&h);
+                let priv_ = !meta && is_guarded_host(&h);
+                (p || priv_, m || meta)
+            });
+        let display_target = seed_urls
+            .first()
+            .and_then(|u| url::Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| raw.to_string());
+        return Ok(NormalizedTarget {
+            raw: raw.to_string(),
+            kind: TargetKind::CamioQl,
+            expression: raw.to_string(),
+            seed_urls,
+            display_target,
+            requires_private,
+            requires_metadata,
+        });
+    }
+
+    // 2. Full URL (`http://...` or `https://...`).
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        let parsed = url::Url::parse(raw).map_err(|e| format!("invalid URL `{raw}`: {e}"))?;
+        let host_raw = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| format!("URL `{raw}` has no host"))?;
+        let unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
+        let is_ip = unbracketed.parse::<IpAddr>().is_ok();
+        let host_for_rule = if is_ip {
+            host_raw.to_string()
+        } else {
+            host_raw.trim_end_matches('.').to_ascii_lowercase()
+        };
+        let explicit_port = parsed.port();
+        let sub = include_subdomains && !is_ip;
+        let expression = host_expression(&host_for_rule, sub, explicit_port);
+        let requires_metadata = is_metadata_host(unbracketed);
+        let requires_private = !requires_metadata && is_guarded_host(unbracketed);
+        let display_target = match explicit_port {
+            Some(p) => format!("{host_for_rule}:{p}"),
+            None => host_for_rule,
+        };
+        return Ok(NormalizedTarget {
+            raw: raw.to_string(),
+            kind: TargetKind::Url,
+            expression,
+            seed_urls: vec![parsed.to_string()],
+            display_target,
+            requires_private,
+            requires_metadata,
+        });
+    }
+
+    // 3. CIDR block (`ip/prefix`).
+    if let Some((ip_part, prefix_part)) = raw.split_once('/') {
+        let ip_clean = ip_part.trim().trim_start_matches('[').trim_end_matches(']');
+        if let (Ok(ip), Ok(prefix)) = (
+            ip_clean.parse::<IpAddr>(),
+            prefix_part.trim().parse::<u32>(),
+        ) {
+            match ip {
+                IpAddr::V4(v4) if prefix <= 32 => {
+                    let mask = if prefix == 0 {
+                        0u32
+                    } else {
+                        !0u32 << (32 - prefix)
+                    };
+                    let network_u32 = u32::from(v4) & mask;
+                    let network = Ipv4Addr::from(network_u32);
+                    let cidr = format!("{network}/{prefix}");
+                    let expression = format!("req.host.cidr:{}", quote_camioql(&cidr));
+                    let broadcast_u32 = network_u32 | !mask;
+                    let broadcast = Ipv4Addr::from(broadcast_u32);
+                    let requires_metadata = is_metadata_ip(IpAddr::V4(network))
+                        || is_metadata_ip(IpAddr::V4(broadcast));
+                    let requires_private = !requires_metadata
+                        && (is_guarded_ip(IpAddr::V4(network))
+                            || is_guarded_ip(IpAddr::V4(broadcast)));
+                    let mut seed_urls = Vec::new();
+                    if prefix == 32 {
+                        seed_urls.extend(seeds_for_host(&network.to_string(), None));
+                    } else if prefix >= 29 {
+                        // Bounded concrete seeds for tiny subnets (<= 8 hosts).
+                        let first = if prefix == 31 {
+                            network_u32
+                        } else {
+                            network_u32.saturating_add(1)
+                        };
+                        let last = if prefix == 31 {
+                            broadcast_u32
+                        } else {
+                            broadcast_u32.saturating_sub(1)
+                        };
+                        for addr in first..=last {
+                            let h = Ipv4Addr::from(addr).to_string();
+                            seed_urls.push(format!("https://{h}/"));
+                            seed_urls.push(format!("http://{h}/"));
+                            if seed_urls.len() >= 16 {
+                                break;
+                            }
+                        }
+                    } else {
+                        // Larger subnet: seed the first usable host (.1) bounded safely.
+                        let first = Ipv4Addr::from(network_u32.saturating_add(1)).to_string();
+                        seed_urls.push(format!("https://{first}/"));
+                        seed_urls.push(format!("http://{first}/"));
+                    }
+                    return Ok(NormalizedTarget {
+                        raw: raw.to_string(),
+                        kind: TargetKind::CidrV4,
+                        expression,
+                        seed_urls,
+                        display_target: cidr,
+                        requires_private,
+                        requires_metadata,
+                    });
+                }
+                IpAddr::V6(v6) if prefix <= 128 => {
+                    let mask = if prefix == 0 {
+                        0u128
+                    } else {
+                        !0u128 << (128 - prefix)
+                    };
+                    let network_u128 = u128::from(v6) & mask;
+                    let network = Ipv6Addr::from(network_u128);
+                    let cidr = format!("{network}/{prefix}");
+                    let expression = format!("req.host.cidr:{}", quote_camioql(&cidr));
+                    let requires_metadata = is_metadata_ip(IpAddr::V6(network));
+                    let requires_private = !requires_metadata && is_guarded_ip(IpAddr::V6(network));
+                    let host_br = format!("[{network}]");
+                    let seed_urls = seeds_for_host(&host_br, None);
+                    return Ok(NormalizedTarget {
+                        raw: raw.to_string(),
+                        kind: TargetKind::CidrV6,
+                        expression,
+                        seed_urls,
+                        display_target: cidr,
+                        requires_private,
+                        requires_metadata,
+                    });
+                }
+                _ => {
+                    return Err(format!(
+                        "invalid CIDR prefix `{raw}` (IPv4 must be /0..=/32, IPv6 /0..=/128)"
+                    ));
+                }
+            }
+        }
+        return Err(format!(
+            "target `{raw}` looks like a path or CIDR but is not a valid IP/prefix or http(s):// URL"
+        ));
+    }
+
+    // 4. Plain IPv4 or IPv6 (with optional `:port`).
+    let (host_part, port) = split_host_and_port(raw);
+    if let Ok(ip) = host_part.parse::<IpAddr>() {
+        let (kind, host_for_rule) = match ip {
+            IpAddr::V4(v4) => (TargetKind::Ipv4, v4.to_string()),
+            IpAddr::V6(v6) => (TargetKind::Ipv6, format!("[{v6}]")),
+        };
+        let expression = host_expression(&host_for_rule, false, port);
+        let requires_metadata = is_metadata_ip(ip);
+        let requires_private = !requires_metadata && is_guarded_ip(ip);
+        let seed_urls = seeds_for_host(&host_for_rule, port);
+        let display_target = match port {
+            Some(p) => format!("{host_for_rule}:{p}"),
+            None => host_for_rule,
+        };
+        return Ok(NormalizedTarget {
+            raw: raw.to_string(),
+            kind,
+            expression,
+            seed_urls,
+            display_target,
+            requires_private,
+            requires_metadata,
+        });
+    }
+
+    // 5. Wildcard domain (`*.example.com`) or plain domain (`example.com`, `example.com:8443`).
+    let (wildcard, domain_raw) = if let Some(rest) = host_part.strip_prefix("*.") {
+        (true, rest)
+    } else {
+        (false, host_part)
+    };
+    let domain = domain_raw.trim_end_matches('.').to_ascii_lowercase();
+    if is_valid_hostname(&domain) {
+        let include_subs = wildcard || include_subdomains;
+        let expression = host_expression(&domain, include_subs, port);
+        let requires_metadata = is_metadata_host(&domain);
+        let requires_private = !requires_metadata && is_guarded_host(&domain);
+        let seed_urls = seeds_for_host(&domain, port);
+        let display_target = match (wildcard, port) {
+            (true, Some(p)) => format!("*.{domain}:{p}"),
+            (true, None) => format!("*.{domain}"),
+            (false, Some(p)) => format!("{domain}:{p}"),
+            (false, None) => domain,
+        };
+        return Ok(NormalizedTarget {
+            raw: raw.to_string(),
+            kind: if wildcard {
+                TargetKind::WildcardDomain
+            } else {
+                TargetKind::Domain
+            },
+            expression,
+            seed_urls,
+            display_target,
+            requires_private,
+            requires_metadata,
+        });
+    }
+
+    Err(format!(
+        "could not parse `{raw}` as a domain, IP, CIDR, URL, or CamioQL rule (e.g. `example.com`, `*.example.com`, `203.0.113.10`, `203.0.113.0/24`, `https://example.com`, or `req.host.eq:\"example.com\"`)"
+    ))
+}
+
+/// Extract concrete seed URLs from a CamioQL scope expression (such as
+/// `req.host.eq:"example.com"`, `req.host.cont:"app.test"`,
+/// `req.host.cidr:"203.0.113.10/32"`, or `req.url.cont:"https://..."`).
+pub fn extract_seed_urls_from_expression(expr: &str) -> Vec<String> {
+    let mut seeds = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push_seed = |url: String| {
+        if seen.insert(url.clone()) {
+            seeds.push(url);
+        }
+    };
+
+    // Detect optional `req.port.eq:<port>` constraint in the expression.
+    let port: Option<u16> = extract_port_clause(expr);
+
+    // Scan for `req.url...:"http(s)://..."`, `req.host.cidr:"..."`, and
+    // `req.host.{eq|cont|like}:"..."` or `host.{eq|cont}:"..."` values.
+    for (field, value) in extract_quoted_or_word_clauses(expr) {
+        let f = field.to_ascii_lowercase();
+        let val = value.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if f.starts_with("req.url") {
+            if let Ok(u) = url::Url::parse(val) {
+                push_seed(u.to_string());
+            }
+        } else if f == "req.host.cidr" || f == "host.cidr" {
+            if let Ok(norm) = normalize_target_input(val, false) {
+                for s in norm.seed_urls {
+                    push_seed(s);
+                }
+            }
+        } else if f.starts_with("req.host") || f.starts_with("host.") || f == "host" {
+            let candidate = val.trim_start_matches("%.").trim_start_matches('.');
+            if candidate.is_empty() || candidate.contains('%') || candidate.contains('*') {
+                continue;
+            }
+            let unbr = candidate.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = unbr.parse::<IpAddr>() {
+                let h = match ip {
+                    IpAddr::V4(v4) => v4.to_string(),
+                    IpAddr::V6(v6) => format!("[{v6}]"),
+                };
+                for s in seeds_for_host(&h, port) {
+                    push_seed(s);
+                }
+            } else if is_valid_hostname(candidate) {
+                let h = candidate.trim_end_matches('.').to_ascii_lowercase();
+                for s in seeds_for_host(&h, port) {
+                    push_seed(s);
+                }
+            }
+        }
+    }
+
+    seeds
+}
+
+/// Extract concrete, in-scope seed URLs from all enabled include rules in `scope`.
+pub fn extract_seed_urls_from_scope(scope: &Scope) -> Vec<String> {
+    let mut seeds = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for rule in scope.rules.iter().filter(|r| r.enabled && r.include) {
+        for candidate in extract_seed_urls_from_expression(rule.query.source()) {
+            let ex = HttpExchange::new(HttpRequest::get(&candidate), crate::model::Source::Scanner);
+            if scope.decide(&ex).is_sendable() && seen.insert(candidate.clone()) {
+                seeds.push(candidate);
+            }
+        }
+    }
+    seeds
+}
+
+fn extract_port_clause(expr: &str) -> Option<u16> {
+    for (field, val) in extract_quoted_or_word_clauses(expr) {
+        let f = field.to_ascii_lowercase();
+        if f == "req.port.eq" || f == "req.port" {
+            if let Ok(p) = val.trim().parse::<u16>() {
+                if p > 0 {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_quoted_or_word_clauses(expr: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip whitespace and grouping delimiters.
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || matches!(bytes[i], b'(' | b')'))
+        {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b':' | b'(' | b')' | b'"')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            // Skip past quoted strings or non-clause tokens.
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let field = expr[start..i].to_string();
+        i += 1; // skip ':'
+        if i >= bytes.len() {
+            break;
+        }
+        let value = if bytes[i] == b'"' {
+            i += 1;
+            let mut val = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    val.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    val.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            val
+        } else {
+            let vstart = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'(' | b')')
+            {
+                i += 1;
+            }
+            expr[vstart..i].to_string()
+        };
+        if !field.is_empty() && !value.is_empty() {
+            out.push((field, value));
+        }
     }
     out
 }

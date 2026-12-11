@@ -1,0 +1,74 @@
+.\" Manpage for camio-app.
+.TH CAMIO-APP 1 "2026-12-10" "camio 0.7.0" "Camio Manual"
+.SH NAME
+camio-app \- native desktop workbench for Camio
+.SH SYNOPSIS
+.B camio-app
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B camio-app
+is the native (egui/eframe) desktop workbench for
+.BR camio (1).
+It exposes every capability of the command-line workbench in one window and
+shares the same workspace database, the same live scope rules, and the same
+authorization policy — so a rule added on one surface is in force for the next
+request on every other.
+.PP
+Fingerprint transparency means Camio does not add a tool tell on top of the
+browser. It is \fBnot\fR a promise of undetectability and does not defeat a
+specific target's defenses. Camio is for \fBauthorized testing only\fR.
+.SH OPTIONS
+.TP
+.BI \-\-db " FILE"
+Workspace database to open (default \fIcamio.db\fR in the current directory).
+The same file the CLI, the web workbench and the browser window use, so
+sessions can be shared across front ends.
+.TP
+.BI \-\-preset " PRESET"
+Anti-detect preset for the managed engine:
+\fBstealth\fR, \fBhardened\fR, \fBbalanced\fR (default) or \fBoff\fR.
+.TP
+.BI \-\-os " OS"
+Override the detected operating system behind the chosen persona.
+.TP
+.BI \-\-persona\-seed " N"
+Seed for a reproducible random persona. The same seed always yields the same
+identity, which is what makes a comparison between two runs meaningful.
+.TP
+.BI \-\-scope\-include " EXPR"
+CamioQL expression defining what may be actively tested. Repeatable. With no
+include rule, passive capture still works but automated testing is refused —
+an empty scope is not permission to probe.
+.TP
+.BI \-\-scope\-exclude " EXPR"
+CamioQL expression excluding destinations. Repeatable. Excludes always win over
+includes.
+.TP
+.B \-\-allow\-private
+Permit private, loopback and RFC1918 destinations for this workspace. Off by
+default; the SSRF/safety guard refuses those destinations otherwise.
+.TP
+.B \-\-allow\-metadata
+Additionally permit link-local and cloud-metadata destinations
+(\fI169.254.169.254\fR, \fIfe80::/10\fR). Deliberately separate from
+\fB\-\-allow\-private\fR, because those addresses reach the host's own
+infrastructure.
+.TP
+.B \-\-allow\-active
+Enable active testing for this workspace. Off by default. Active actions still
+require a per-run confirmation, and every probe is re-decided against the live
+scope immediately before it is sent.
+.SH FILES
+.TP
+.I camio.toml
+Workspace configuration, read from the current directory. Command-line flags
+override it, so a decision made on the command line can never be silently
+overridden by the file. See \fBcamio-setup\fR(1) for the fields.
+.SH EXIT STATUS
+The desktop workbench normally runs until it is closed by the operator. It exits
+non-zero when the workspace cannot be opened or a scope rule fails to compile,
+and the reason is printed.
+.SH SEE ALSO
+.BR camio (1),
+.BR camio-mcp (1),
+.BR camio-setup (1)

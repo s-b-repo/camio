@@ -32,6 +32,10 @@ pub enum Operator {
     Exists,
     /// `nexists` — the field is absent.
     Nexists,
+    /// `cidr` — IP address falls inside the given IPv4/IPv6 CIDR block.
+    Cidr,
+    /// `ncidr` — IP address does not fall inside the given CIDR block.
+    Ncidr,
 }
 
 impl Operator {
@@ -52,6 +56,8 @@ impl Operator {
             "lte" => Operator::Lte,
             "exists" => Operator::Exists,
             "nexists" => Operator::Nexists,
+            "cidr" => Operator::Cidr,
+            "ncidr" => Operator::Ncidr,
             _ => return None,
         })
     }

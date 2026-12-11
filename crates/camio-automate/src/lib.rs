@@ -65,7 +65,10 @@ pub use chain::{
     materialize as materialize_chain, validate as validate_chain, Chain, ChainError, ChainState,
     ChainStep, Condition, Extractor, MaterializedStep,
 };
-pub use classify::{classify, Baseline, ClassifiedResult, StatusSummary};
+pub use classify::{
+    classify, cluster_results, grep_extract, AnomalyCluster, Baseline, ClassifiedResult,
+    StatusSummary,
+};
 pub use combo::{combo, ComboMode};
 pub use discover::{
     detect_body_context, discover_inputs, multipart_boundary, set_multipart_param, set_xml_input,

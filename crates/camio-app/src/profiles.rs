@@ -22,7 +22,7 @@
 //! the profile that starts.
 
 use camio_core::{BrowserOs, FingerprintProfile, Persona, Preset};
-use egui::{Color32, RichText, ScrollArea, Sense, Vec2};
+use egui::{Color32, RichText, Sense, Vec2};
 
 /// One profile "card" rendered in the rail: a persona, selectable.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,12 +86,21 @@ impl ProfilePane {
 /// Colour for the parity/stealth badge: green when every toggle is on, amber
 /// for a partial posture, grey when the policy is off. Mirrors the dashboard's
 /// "parity measured" wording (plan §6.4 — never a "you are invisible" claim).
-fn posture_color(preset: Preset) -> Color32 {
-    match preset {
-        Preset::Stealth => Color32::from_rgb(120, 200, 120),
-        Preset::Hardened => Color32::from_rgb(120, 170, 240),
-        Preset::Balanced => Color32::from_rgb(200, 180, 120),
-        Preset::Off => Color32::from_rgb(150, 150, 150),
+fn posture_color(preset: Preset, dark: bool) -> Color32 {
+    if dark {
+        match preset {
+            Preset::Stealth => Color32::from_rgb(86, 211, 138),
+            Preset::Hardened => Color32::from_rgb(131, 188, 255),
+            Preset::Balanced => Color32::from_rgb(235, 179, 52),
+            Preset::Off => Color32::from_rgb(155, 174, 198),
+        }
+    } else {
+        match preset {
+            Preset::Stealth => Color32::from_rgb(17, 118, 63),
+            Preset::Hardened => Color32::from_rgb(24, 90, 200),
+            Preset::Balanced => Color32::from_rgb(154, 96, 0),
+            Preset::Off => Color32::from_rgb(82, 96, 112),
+        }
     }
 }
 
@@ -103,23 +112,24 @@ fn posture_color(preset: Preset) -> Color32 {
 pub fn ui(
     ui: &mut egui::Ui,
     pane: &mut ProfilePane,
+    motion: bool,
     launch: &mut dyn FnMut(&FingerprintProfile) -> String,
 ) {
-    ScrollArea::vertical().show(ui, |ui| {
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("PROFILES & PERSONAS")
-                .small()
-                .color(Color32::from_rgb(160, 175, 195)),
-        );
-        ui.label(
-            RichText::new("The identity the managed browser and the matched engine share.")
-                .weak(),
-        );
-        ui.add_space(10.0);
+    let dark = ui.style().visuals.dark_mode;
+    let muted = if dark {
+        Color32::from_rgb(155, 174, 198)
+    } else {
+        Color32::from_rgb(74, 88, 104)
+    };
+    ui.add_space(6.0);
+    ui.label(RichText::new("PROFILES & PERSONAS").small().color(muted));
+    ui.label(
+        RichText::new("The identity the managed browser and the matched engine share.").weak(),
+    );
+    ui.add_space(10.0);
 
-        // --- Preset ---------------------------------------------------------
-        ui.columns(2, |cols| {
+    // --- Preset ---------------------------------------------------------
+    ui.columns(2, |cols| {
             cols[0].label(RichText::new("Anti-detect preset").strong());
             egui::ComboBox::from_id_salt("profile_preset")
                 .selected_text(pane.preset.label())
@@ -129,11 +139,13 @@ pub fn ui(
                         ui.selectable_value(&mut pane.preset, p, p.label());
                     }
                 });
-            // The honest trade-off, next to the choice that creates it.
+            // The honest trade-off, next to the choice that creates it. The
+            // colour is a function of the theme, not a constant, so the badge
+            // stays legible on both light and dark.
             cols[0].label(
                 RichText::new(pane.preset.summary())
                     .small()
-                    .color(posture_color(pane.preset)),
+                    .color(posture_color(pane.preset, dark)),
             );
 
             // --- Persona source ------------------------------------------------
@@ -183,12 +195,12 @@ pub fn ui(
             }
         });
 
-        ui.add_space(12.0);
+    ui.add_space(12.0);
 
-        // --- Preview ----------------------------------------------------------
-        let profile = pane.profile();
-        let persona = pane.persona();
-        egui::Frame::none()
+    // --- Preview ----------------------------------------------------------
+    let profile = pane.profile();
+    let persona = pane.persona();
+    egui::Frame::none()
             .fill(ui.style().visuals.extreme_bg_color)
             .inner_margin(egui::Margin::same(12.0))
             .rounding(egui::Rounding::same(8.0))
@@ -201,7 +213,7 @@ pub fn ui(
                         ui.label(
                             RichText::new(format!("{} policy", pane.preset.label()))
                                 .small()
-                                .color(posture_color(pane.preset)),
+                                .color(posture_color(pane.preset, dark)),
                         );
                     });
                 });
@@ -236,59 +248,80 @@ pub fn ui(
                 );
             });
 
-        ui.add_space(14.0);
+    ui.add_space(14.0);
 
-        // --- Launch ------------------------------------------------------------
-        ui.horizontal(|ui| {
-            if ui
-                .button(RichText::new("Launch managed browser").strong())
-                .on_hover_text("Opens this exact profile — the preview above is what launches")
-                .clicked()
-            {
-                pane.status = launch(&profile);
+    // --- Launch ------------------------------------------------------------
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(RichText::new("Launch managed browser").strong())
+            .on_hover_text("Opens this exact profile — the preview above is what launches")
+            .clicked()
+        {
+            let res = launch(&profile);
+            let lower = res.to_ascii_lowercase();
+            let failed = lower.contains("failed")
+                || lower.contains("error")
+                || lower.contains("not found")
+                || lower.contains("no browser")
+                || lower.contains("could not");
+            if !failed {
                 pane.last_launched = Some(profile.name.clone());
             }
-            if !pane.status.is_empty() {
-                ui.label(RichText::new(&pane.status).small().weak());
-            }
-        });
-        if let Some(name) = &pane.last_launched {
-            ui.label(
-                RichText::new(format!("last launched: {name}"))
-                    .small()
-                    .color(Color32::from_rgb(120, 200, 120)),
-            );
+            pane.status = res;
         }
-
-        ui.add_space(16.0);
-
-        // --- Animated posture meter --------------------------------------------
-        // A short bar that reads the preset's coverage: it makes the difference
-        // between `balanced` and `stealth` visible without reading 24 fields.
-        let t = ui.input(|i| (i.time / 2.4).fract() as f32);
-        let (label, frac, col) = match pane.preset {
-            Preset::Stealth => ("all defenses on", 1.0, posture_color(Preset::Stealth)),
-            Preset::Hardened => ("maximum protection", 0.82, posture_color(Preset::Hardened)),
-            Preset::Balanced => ("balanced", 0.55, posture_color(Preset::Balanced)),
-            Preset::Off => ("off", 0.0, posture_color(Preset::Off)),
-        };
-        ui.label(RichText::new("POSTURE").small().color(Color32::from_rgb(160, 175, 195)));
-        let desired = Vec2::new(ui.available_width(), 10.0);
-        let (rect, _) = ui.allocate_at_least(desired, Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(rect, 5.0, ui.style().visuals.extreme_bg_color);
-        if frac > 0.0 {
-            let mut bar = rect;
-            bar.set_width(rect.width() * frac);
-            painter.rect_filled(bar, 5.0, col.gamma_multiply(0.35));
-            // A slow travelling sheen so the meter reads as live, not as a
-            // static image — gated on the theme's motion flag by the caller.
-            let sheen = (rect.width() * frac * t).min(rect.width());
-            let mut head = bar;
-            head.set_left(sheen);
-            head.set_width(24.0);
-            painter.rect_filled(head, 5.0, col.gamma_multiply(0.55));
+        if !pane.status.is_empty() {
+            ui.label(RichText::new(&pane.status).small().weak());
         }
-        ui.label(RichText::new(label).small().color(col));
     });
+    if let Some(name) = &pane.last_launched {
+        let ok_col = if dark {
+            Color32::from_rgb(86, 211, 138)
+        } else {
+            Color32::from_rgb(17, 118, 63)
+        };
+        ui.label(
+            RichText::new(format!("last launched: {name}"))
+                .small()
+                .color(ok_col),
+        );
+    }
+
+    ui.add_space(16.0);
+
+    // --- Animated posture meter --------------------------------------------
+    // A short bar that reads the preset's coverage: it makes the difference
+    // between `balanced` and `stealth` visible without reading 24 fields.
+    let t = ui.input(|i| (i.time / 2.4).fract() as f32);
+    let (label, frac, col) = match pane.preset {
+        Preset::Stealth => ("all defenses on", 1.0, posture_color(Preset::Stealth, dark)),
+        Preset::Hardened => (
+            "maximum protection",
+            0.82,
+            posture_color(Preset::Hardened, dark),
+        ),
+        Preset::Balanced => ("balanced", 0.55, posture_color(Preset::Balanced, dark)),
+        Preset::Off => ("off", 0.0, posture_color(Preset::Off, dark)),
+    };
+    ui.label(RichText::new("POSTURE").small().color(muted));
+    let desired = Vec2::new(ui.available_width(), 10.0);
+    let (rect, _) = ui.allocate_at_least(desired, Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, 5.0, ui.style().visuals.extreme_bg_color);
+    if frac > 0.0 {
+        let mut bar = rect;
+        bar.set_width(rect.width() * frac);
+        painter.rect_filled(bar, 5.0, col.gamma_multiply(0.35));
+        if motion {
+            let sheen_w = 24.0_f32.min(bar.width());
+            let sheen_x = bar.left() + ((bar.width() - sheen_w).max(0.0) * t);
+            let head = egui::Rect::from_min_size(
+                egui::pos2(sheen_x, bar.top()),
+                egui::vec2(sheen_w, bar.height()),
+            );
+            painter.rect_filled(head, 5.0, col.gamma_multiply(0.55));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+    ui.label(RichText::new(label).small().color(col));
 }

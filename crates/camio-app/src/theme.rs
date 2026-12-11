@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// A customizable theme.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Theme {
     pub name: String,
     pub dark: bool,
@@ -212,9 +212,20 @@ impl Theme {
 
         v.window_fill = col(self.window);
         v.panel_fill = col(self.panel);
-        v.extreme_bg_color = col(scale(self.window, 0.6));
+        v.extreme_bg_color = if self.dark {
+            col(scale(self.window, 0.6))
+        } else {
+            // Light themes need a crisp, high-contrast inset surface — scaling
+            // `#f6f8fa` by 0.6 produced unreadable medium-dark gray inputs.
+            Color32::from_rgb(238, 242, 247)
+        };
+        v.faint_bg_color = if self.dark {
+            col(scale(self.panel, 0.85))
+        } else {
+            Color32::from_rgb(243, 246, 250)
+        };
         v.override_text_color = Some(col(self.text));
-        if self.name == "Sentinel Blue" {
+        if self.name == "Sentinel Blue" && self.dark {
             // Cyber Sec's navy surfaces with visibly *blue* controls: idle
             // widgets carry a sky-blue fill derived from the accent (#83bcff),
             // brightening on hover/active. Borders/surfaces use the site's
@@ -224,7 +235,7 @@ impl Theme {
             v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, accent.gamma_multiply(0.7));
             v.widgets.inactive.weak_bg_fill = accent.gamma_multiply(0.18);
             v.widgets.inactive.bg_fill = accent.gamma_multiply(0.28);
-            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(231, 238, 251)); // --text
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, col(self.text));
             v.extreme_bg_color = Color32::from_rgb(11, 20, 35); // --ink-2
             v.faint_bg_color = Color32::from_rgb(23, 38, 60); // --surface-2
             v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(59, 88, 119));
@@ -258,6 +269,39 @@ impl Theme {
 
     pub fn window_color(&self) -> Color32 {
         col(self.window)
+    }
+
+    /// WCAG AA contrast-safe semantic colors for both dark and light themes.
+    pub fn ok_color(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(86, 211, 138)
+        } else {
+            Color32::from_rgb(17, 118, 63)
+        }
+    }
+
+    pub fn warn_color(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(235, 179, 52)
+        } else {
+            Color32::from_rgb(154, 96, 0)
+        }
+    }
+
+    pub fn err_color(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(248, 113, 113)
+        } else {
+            Color32::from_rgb(185, 28, 28)
+        }
+    }
+
+    pub fn muted_color(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(155, 174, 198)
+        } else {
+            Color32::from_rgb(74, 88, 104)
+        }
     }
 }
 

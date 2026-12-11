@@ -80,10 +80,17 @@ impl super::CamioApp {
             if ui.button("Load starter").clicked() {
                 self.supply.wf_doc = starter_document();
             }
-            match change {
-                Some(kind) => append_step(&mut self.supply.wf_doc, kind),
-                None => true,
-            };
+            if let Some(kind) = change {
+                if self.supply.wf_doc.trim().is_empty() {
+                    self.supply.wf_doc = r#"{"name":"workflow","steps":[]}"#.to_string();
+                }
+                if !append_step(&mut self.supply.wf_doc, kind) {
+                    self.out = Output::Error(
+                        "Could not append step: fix the JSON syntax in the editor (or click Load starter) first."
+                            .into(),
+                    );
+                }
+            }
         });
         ui.add(
             egui::TextEdit::multiline(&mut self.supply.wf_doc)
@@ -91,9 +98,20 @@ impl super::CamioApp {
                 .desired_rows(16)
                 .code_editor(),
         );
-        if ui.button("Validate workflow").clicked() {
-            self.out = super::supply::validate_document(&self.supply.wf_doc);
-        }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.confirm, "confirm (execute workflow)");
+            if ui.button("Validate workflow").clicked() {
+                self.out = super::supply::validate_document(&self.supply.wf_doc);
+            }
+            if ui.button("Run workflow").clicked() {
+                let text = self.supply.wf_doc.clone();
+                self.run_workflow_doc(&text);
+            }
+            if ui.button("Open in Canvas").clicked() {
+                self.canvas.seeded = false;
+                self.navigate(super::Surface::WorkflowCanvas);
+            }
+        });
     }
 }
 

@@ -131,8 +131,13 @@ impl Forwarder for RateLimitedForwarder {
 /// Proxy configuration. Scope, policy, and Match & Replace are the shared Camio
 /// types; the proxy adds only wire limits and the TLS-interception toggle.
 pub struct ProxyConfig {
-    /// Shared scope decision path (SSRF guard included).
+    /// Shared scope decision path (SSRF guard included). Used when
+    /// [`live_scope`](Self::live_scope) is `None`.
     pub scope: Scope,
+    /// Optional live scope updated at runtime (e.g. from `ScopeLive::shared_scope`).
+    /// When set, every request and tunnel decision consults this live scope so
+    /// rules added, toggled, or removed in the UI take effect immediately.
+    pub live_scope: Option<Arc<std::sync::RwLock<Scope>>>,
     /// Shared authorization policy.
     pub policy: Policy,
     /// Match & Replace rules applied in-flight.
@@ -168,10 +173,37 @@ pub struct ProxyConfig {
     pub browser_is_confirmation: bool,
 }
 
+impl ProxyConfig {
+    fn decide_scope(&self, ex: &HttpExchange) -> ScopeDecision {
+        if let Some(live) = self.live_scope.as_ref() {
+            let guard = match live.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.decide(ex)
+        } else {
+            self.scope.decide(ex)
+        }
+    }
+
+    fn scope_guard_flags(&self) -> (bool, bool) {
+        if let Some(live) = self.live_scope.as_ref() {
+            let guard = match live.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            (guard.allow_private, guard.allow_metadata)
+        } else {
+            (self.scope.allow_private, self.scope.allow_metadata)
+        }
+    }
+}
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         ProxyConfig {
             scope: Scope::new(),
+            live_scope: None,
             policy: Policy::safe(),
             rules: RuleSet::new(),
             tls_intercept: false,
@@ -425,7 +457,7 @@ impl ProxyServer {
 
         // Shared scope + policy decision.
         let probe = HttpExchange::new(request.clone(), Source::Proxy);
-        let decision = self.config.scope.decide(&probe);
+        let decision = self.config.decide_scope(&probe);
         let gate = self.config.policy.gate(
             ActionClass::Mutating,
             decision,
@@ -459,7 +491,7 @@ impl ProxyServer {
         // Without this, the queue (whose URL field is editable in the app)
         // bypasses the SSRF guard that the un-edited path enforces.
         let edited = HttpExchange::new(request.clone(), Source::Proxy);
-        let edited_decision = self.config.scope.decide(&edited);
+        let edited_decision = self.config.decide_scope(&edited);
         let edited_gate = self.config.policy.gate(
             ActionClass::Mutating,
             edited_decision,
@@ -526,7 +558,7 @@ impl ProxyServer {
         // Decide scope against the https origin.
         let probe_url = format!("https://{authority}/");
         let probe = HttpExchange::new(HttpRequest::get(&probe_url), Source::Proxy);
-        let decision = self.config.scope.decide(&probe);
+        let decision = self.config.decide_scope(&probe);
         // The policy gate the CONNECT path was missing.
         //
         // `process_request` and `handle_ws_upgrade` both gate
@@ -590,14 +622,15 @@ impl ProxyServer {
         if write_connect_established(&mut stream).is_err() {
             return;
         }
+        let (allow_private, allow_metadata) = self.config.scope_guard_flags();
         blind_relay(
             stream,
             leftover,
             &connect_host,
             port,
             &self.config.upstream,
-            self.config.scope.allow_private,
-            self.config.scope.allow_metadata,
+            allow_private,
+            allow_metadata,
         );
     }
 
@@ -643,8 +676,7 @@ impl ProxyServer {
             let probe = HttpRequest::get(format!("https://{authority}/"));
             let decision = self
                 .config
-                .scope
-                .decide(&HttpExchange::new(probe.clone(), Source::Proxy));
+                .decide_scope(&HttpExchange::new(probe.clone(), Source::Proxy));
             self.capture(&probe, Some(&resp), decision, None, None);
             // Synthetic reply to a client that asked for an unimplemented
             // protocol: a hung-up peer is the expected failure.
@@ -670,7 +702,7 @@ impl ProxyServer {
                 if let Some(url) = absolute_url(&head, Some(authority)) {
                     let request = to_http_request(&head, body, url);
                     let probe = HttpExchange::new(request.clone(), Source::Proxy);
-                    let decision = self.config.scope.decide(&probe);
+                    let decision = self.config.decide_scope(&probe);
                     self.capture(&request, Some(&resp), decision, None, None);
                 }
                 // Reply is best-effort: a peer that dropped a WebSocket upgrade
@@ -703,7 +735,7 @@ impl ProxyServer {
         // past the scope gate.
         self.config.rules.apply_to_request(&mut request);
         let probe = HttpExchange::new(request.clone(), Source::Proxy);
-        let decision = self.config.scope.decide(&probe);
+        let decision = self.config.decide_scope(&probe);
         let gate = self.config.policy.gate(
             ActionClass::Mutating,
             decision,
@@ -785,11 +817,12 @@ impl ProxyServer {
             }
         }
 
+        let (allow_private, allow_metadata) = self.config.scope_guard_flags();
         let upstream = guarded_connect(
             &connect_host,
             port,
-            self.config.scope.allow_private,
-            self.config.scope.allow_metadata,
+            allow_private,
+            allow_metadata,
             &self.config.upstream,
         );
         let Some(upstream) = upstream else {

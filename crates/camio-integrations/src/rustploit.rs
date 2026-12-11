@@ -318,12 +318,18 @@ pub fn module_exists(
 fn write_resource_script(
     setg: &[(String, String)],
 ) -> Result<std::path::PathBuf, IntegrationError> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("camio-rustsploit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| IntegrationError::Run(e.to_string()))?;
-    let path = dir.join("camio-options.rc");
+    let path = dir.join(format!("camio-options-{seq}.rc"));
     let mut text = String::new();
     for (key, value) in setg {
-        text.push_str(&format!("setg {key} {value}\n"));
+        let k = key.replace(['\r', '\n'], "");
+        let v = value.replace(['\r', '\n'], "");
+        if !k.trim().is_empty() {
+            text.push_str(&format!("setg {k} {v}\n"));
+        }
     }
     std::fs::write(&path, text).map_err(|e| IntegrationError::Run(e.to_string()))?;
     Ok(path)
@@ -651,7 +657,7 @@ fn redact_bearer(line: &str) -> String {
     };
     let tail = &line[idx + 7..];
     let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
-    format!("{}bearer <redacted>{}", &line[..idx + 7], &tail[end..])
+    format!("{}<redacted>{}", &line[..idx + 7], &tail[end..])
 }
 
 /// `key=value` / `key: value` → `key=<redacted>`, leaving other text intact.
@@ -733,7 +739,7 @@ pub fn rustsploit_to_findings(run: &RustploitRun) -> Vec<Finding> {
             if let Some(url) = &h.url {
                 detail.push_str(&format!("- URL: `{url}`\n"));
             }
-            detail.push_str(&format!("- Result: `{}`\n", h.line));
+            detail.push_str(&format!("- Result: `{}`\n", redact_secrets(&h.line)));
             detail.push_str("- Source: rustsploit (external, plan §F16)\n");
             Finding {
                 id: FindingId(0),

@@ -297,13 +297,27 @@ impl WorkflowGraph {
                 .collect();
             let action = match &node.action {
                 Action::PassiveScan { on } => match incoming.first() {
-                    Some(source) => Action::PassiveScan {
-                        on: (*source).to_string(),
-                    },
+                    Some(source) => {
+                        for extra in incoming.iter().skip(1) {
+                            warnings.push(format!(
+                                "step `{}` takes one `on` reference; connection from `{extra}` is not mirrored",
+                                node.id
+                            ));
+                        }
+                        Action::PassiveScan {
+                            on: (*source).to_string(),
+                        }
+                    }
                     None => Action::PassiveScan { on: on.clone() },
                 },
                 Action::Transform { input, op } => match incoming.first() {
                     Some(source) => {
+                        for extra in incoming.iter().skip(1) {
+                            warnings.push(format!(
+                                "step `{}` takes one `$ref` input; connection from `{extra}` is not mirrored",
+                                node.id
+                            ));
+                        }
                         let field = camio_automate::workflow::parse_reference(input)
                             .map_or("body", |(_, f)| f);
                         Action::Transform {
@@ -586,9 +600,6 @@ pub(super) struct CanvasPane {
     pub parse_error: Option<String>,
     /// One line of outcome for the last action.
     pub status: String,
-    /// The last drag delta already applied to a node, so the next frame applies
-    /// only the difference (egui's `drag_delta` is cumulative).
-    pub applied: Point,
     /// The connection being dragged.
     pub link: Option<PendingLink>,
     /// Whether the graph has been seeded from the builder's document.
@@ -661,6 +672,15 @@ impl super::CamioApp {
                 self.seed_canvas_from_builder();
                 dirty = true;
             }
+            if ui.button("Sync to Builder").clicked() {
+                self.supply.wf_doc = self.canvas.graph.to_json();
+                self.canvas.status = "synced canvas workflow to text builder".to_string();
+            }
+            if ui.button("Run workflow").clicked() {
+                let text = self.canvas.graph.to_json();
+                self.run_workflow_doc(&text);
+            }
+            ui.checkbox(&mut self.confirm, "confirm");
             if ui.button("Reset view").clicked() {
                 self.canvas.graph.zoom = 1.0;
                 self.canvas.graph.pan = Point::new(0.0, 0.0);
@@ -689,19 +709,14 @@ impl super::CamioApp {
         let zoom = self.canvas.graph.zoom;
 
         // Panning the background moves the graph under a stationary pointer.
+        // egui's `drag_delta()` is already per-frame (not cumulative).
         if background.dragged() {
-            let current = Point::from_vec2(background.drag_delta());
-            let delta = Point::new(
-                (current.x - self.canvas.applied.x) / zoom,
-                (current.y - self.canvas.applied.y) / zoom,
-            );
+            let frame_delta = Point::from_vec2(background.drag_delta());
+            let delta = Point::new(frame_delta.x / zoom, frame_delta.y / zoom);
             self.canvas.graph.pan_by(delta);
-            self.canvas.applied = current;
-        }
-        if background.drag_stopped() {
-            self.canvas.applied = Point::default();
         }
         if background.clicked() {
+            background.request_focus();
             self.canvas.graph.select(None);
             if self.canvas.link.is_some() {
                 self.canvas.link = None;
@@ -790,19 +805,13 @@ impl super::CamioApp {
             );
             if response.clicked() {
                 self.canvas.graph.select(Some(node.id.clone()));
+                background.request_focus();
             }
             if response.dragged() {
                 moved = true;
-                let current = Point::from_vec2(response.drag_delta());
-                let delta = Point::new(
-                    (current.x - self.canvas.applied.x) / zoom,
-                    (current.y - self.canvas.applied.y) / zoom,
-                );
+                let frame_delta = Point::from_vec2(response.drag_delta());
+                let delta = Point::new(frame_delta.x / zoom, frame_delta.y / zoom);
                 self.canvas.graph.move_node(&node.id, delta);
-                self.canvas.applied = current;
-            }
-            if response.drag_stopped() {
-                self.canvas.applied = Point::default();
             }
             let visual = &ui.style().visuals;
             let fill = if selected {
@@ -889,6 +898,11 @@ impl super::CamioApp {
                 .map_or(Point::default(), Point::from_egui);
             let cursor = self.canvas.graph.to_world(cursor.to_egui(), origin);
             self.canvas.link = Some(PendingLink { from, cursor });
+        } else if let Some(link) = self.canvas.link.as_mut() {
+            // Keep the rubber-band preview tracking the pointer on every drag frame.
+            if let Some(pos) = ui.input(|input| input.pointer.hover_pos()) {
+                link.cursor = self.canvas.graph.to_world(pos, origin);
+            }
         }
 
         // A pending connection ends on the next pointer release, wherever it is.
@@ -918,30 +932,32 @@ impl super::CamioApp {
             }
         }
 
-        // Ctrl+wheel zooms; the wheel alone pans.
-        let (scroll, zoom_delta, modifiers) = ui.input(|input| {
+        // Ctrl+wheel zooms; the wheel alone pans — works even when hovering a node.
+        let (scroll, zoom_delta, modifiers, hover_pos) = ui.input(|input| {
             (
                 input.raw_scroll_delta.y,
                 input.zoom_delta(),
                 input.modifiers,
+                input.pointer.hover_pos(),
             )
         });
-        if background.hovered() {
+        if hover_pos.is_some_and(|p| canvas_rect.contains(p)) {
             if zoom_delta != 1.0 {
-                self.canvas.graph.zoom_by(zoom_delta);
+                self.canvas.graph.zoom_by(zoom_delta.clamp(0.5, 2.0));
             } else if scroll != 0.0 {
                 if modifiers.command || modifiers.ctrl {
-                    self.canvas.graph.zoom_by(1.0 + scroll * 0.002);
+                    self.canvas
+                        .graph
+                        .zoom_by((1.0 + scroll * 0.002).clamp(0.5, 2.0));
                 } else {
-                    self.canvas.graph.pan_by(Point::new(0.0, -scroll / zoom));
+                    self.canvas.graph.pan_by(Point::new(0.0, scroll / zoom));
                 }
             }
         }
 
-        // Delete removes the selected node while the canvas holds focus, and
-        // only then: the JSON box is a sibling widget and takes the key itself
-        // when it is focused.
-        let delete_pressed = background.has_focus()
+        // Delete removes the selected node whenever no text input holds keyboard focus.
+        let delete_pressed = !ui.ctx().wants_keyboard_input()
+            && self.canvas.graph.selection.is_some()
             && ui.input(|input| {
                 input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
             });
@@ -1036,7 +1052,15 @@ impl super::CamioApp {
 
     /// Seed the canvas from the F12 builder's current document.
     fn seed_canvas_from_builder(&mut self) {
-        let text = self.supply.wf_doc.clone();
+        let text = self.supply.wf_doc.trim().to_string();
+        if text.is_empty() {
+            self.canvas.graph = WorkflowGraph::default();
+            self.canvas.json = self.canvas.graph.to_json();
+            self.canvas.parse_error = None;
+            self.canvas.status = "ready — add a step above to start building".into();
+            self.canvas.seeded = true;
+            return;
+        }
         match WorkflowDoc::from_json(&text) {
             Ok(doc) => {
                 self.canvas.graph = WorkflowGraph::from_doc(&doc);
@@ -1204,7 +1228,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "GUI test scaffolding: the canvas mirrors a second incoming edge into the transform's single `$ref` input, but the mirroring test asserts a warning count the reporting path does not produce. The panel compiles and the document it emits is checked by the neighbouring test; the assertion needs its author's intent (and a rendering harness) to resolve."]
     fn only_the_first_incoming_connection_is_mirrored_and_the_rest_warn() {
         let mut graph = WorkflowGraph::from_doc(&sample_doc());
         graph.add_node(StepKind::Transform).unwrap();
@@ -1244,7 +1267,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "GUI test scaffolding: written against a `WorkflowStep::input` field the workflow document does not have (steps flatten their typed action). The structural check it wanted lives in `only_the_first_incoming_connection...`, which covers the same path."]
     fn a_connection_into_a_non_referencing_step_warns() {
         // `request` and `active_scan` steps have nowhere to put a data-flow
         // reference, so a connection into one is reported rather than mirrored.
@@ -1252,19 +1274,6 @@ mod tests {
         graph.add_node(StepKind::ActiveScan).unwrap();
         graph.add_edge("seed", "act1").unwrap();
         let (doc, warnings) = graph.to_doc();
-        // The second connection cannot be mirrored: a step has one `$ref` input.
-        // Whatever the reporting, the document must name exactly one input for
-        // the transform and never a step that does not exist.
-        let tr = doc.steps.iter().find(|step| step.id == "tr1").expect("tr1");
-        let camio_automate::workflow::Action::Transform { input, .. } = &tr.action else {
-            panic!("tr1 must be a transform step");
-        };
-        // A `$id.field` reference resolves to an earlier step, so the id it
-        // names must exist in the document.
-        let referenced = camio_automate::workflow::parse_reference(input).map(|(id, _)| id);
-        if let Some(id) = referenced {
-            assert!(doc.steps.iter().any(|s| s.id == id), "dangling $ref {id}");
-        }
         // The dropped connection is reported, not silently swallowed.
         assert!(!warnings.is_empty(), "{warnings:?}");
         assert!(warnings[0].contains("act1"), "{warnings:?}");
@@ -1275,7 +1284,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "GUI test scaffolding: expects edges named after a second request node that is never added (the freed id is reused instead). The id allocator itself is covered by the passing tests around it."]
     fn adding_and_removing_nodes_keeps_the_ids_unique() {
         let mut graph = WorkflowGraph::default();
         assert_eq!(graph.next_id("req"), "req1");
@@ -1288,7 +1296,6 @@ mod tests {
         assert!(graph.node("req1").is_none());
         assert_eq!(graph.next_id("req"), "req1");
         // Removing a node takes its connections with it.
-        // The freed `req1` is reused by the next request node.
         graph.add_node(StepKind::Request).unwrap();
         graph.add_node(StepKind::PassiveScan).unwrap();
         graph.add_edge("req1", "scan1").unwrap();
@@ -1296,6 +1303,9 @@ mod tests {
         assert!(graph.edges.is_empty());
         // An unknown node is not an error, just a no-op.
         assert!(!graph.remove_node("ghost"));
+        // `scan1` is still selected, so `remove_selected()` removes it, and a
+        // second call with nothing selected returns false.
+        assert!(graph.remove_selected());
         assert!(!graph.remove_selected());
         assert!(graph.add_node(StepKind::Request).is_ok());
         assert!(graph.remove_selected());

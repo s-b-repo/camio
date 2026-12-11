@@ -94,6 +94,16 @@ pub fn run_subfinder(
     domains: &[String],
     opts: &SubfinderOptions,
 ) -> Result<Vec<Subdomain>, IntegrationError> {
+    run_subfinder_cancellable(domains, opts, || false)
+}
+
+/// Like [`run_subfinder`], but polls `should_cancel` while waiting so an
+/// operator can cancel long passive enumeration cooperatively.
+pub fn run_subfinder_cancellable<C: Fn() -> bool>(
+    domains: &[String],
+    opts: &SubfinderOptions,
+    should_cancel: C,
+) -> Result<Vec<Subdomain>, IntegrationError> {
     let mut cmd = Command::new("subfinder");
     cmd.args(["-silent", "-json"]);
     if opts.all_sources {
@@ -153,9 +163,8 @@ pub fn run_subfinder(
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
-                if start.elapsed() > opts.timeout {
-                    // Overran its bound: kill it before the reap below, which
-                    // does the wait either way.
+                if should_cancel() || start.elapsed() > opts.timeout {
+                    // Overran its bound or cancelled: kill before reaping.
                     camio_core::expected(child.kill());
                     break;
                 }

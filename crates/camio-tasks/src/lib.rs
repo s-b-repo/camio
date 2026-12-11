@@ -169,10 +169,17 @@ impl TaskManager {
 
     /// A manager that mirrors every state change into `sink` (plan §4.2).
     pub fn with_sink<S: TaskSink>(sink: S) -> Self {
+        Self::with_sink_starting_at(sink, 0)
+    }
+
+    /// A manager that mirrors every state change into `sink` and begins
+    /// assigning IDs above `last_id` so persisted task history from prior
+    /// sessions is never overwritten.
+    pub fn with_sink_starting_at<S: TaskSink>(sink: S, last_id: i64) -> Self {
         TaskManager {
             shared: Arc::new(Mutex::new(Shared {
                 tasks: HashMap::new(),
-                next_id: 0,
+                next_id: last_id.max(0),
                 sink: Some(Arc::new(sink)),
                 subscribers: Vec::new(),
             })),
@@ -260,19 +267,26 @@ impl TaskManager {
         if let Some(rec) = queued {
             mgr.persist(&rec);
         }
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name(format!("camio-task-{id}"))
             .spawn(move || {
                 mgr.set_state(id, TaskState::Running);
-                let outcome = job(&ctx);
+                let outcome =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&ctx))) {
+                        Ok(res) => res,
+                        Err(payload) => Err(format!(
+                            "task panicked: {}",
+                            camio_core::describe_panic(payload)
+                        )),
+                    };
                 let cancelled = cancel.load(Ordering::Acquire);
                 mgr.finish(id, outcome, cancelled);
             })
-            // If the OS refuses a thread, fail the task rather than panic.
-            .unwrap_or_else(|e| {
-                self.finish(id, Err(format!("could not start task thread: {e}")), false);
-                std::thread::spawn(|| {})
-            });
+        {
+            // If the OS refuses a thread, mark the task failed cleanly without
+            // spawning another thread or panicking.
+            self.finish(id, Err(format!("could not start task thread: {e}")), false);
+        }
 
         TaskId(id)
     }

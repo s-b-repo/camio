@@ -20,6 +20,7 @@ members = [
     "crates/camio-oast",
     "crates/camio-integrations",
     "crates/camio-tasks",
+    "crates/camio-audit",
     "crates/camio-web",
     "crates/camio-app",
     "crates/camio-mcp",
@@ -104,6 +105,7 @@ camio-proxy = { path = "crates/camio-proxy", version = "0" }
 camio-oast = { path = "crates/camio-oast", version = "0" }
 camio-integrations = { path = "crates/camio-integrations", version = "0" }
 camio-tasks = { path = "crates/camio-tasks", version = "0" }
+camio-audit = { path = "crates/camio-audit", version = "0" }
 camio-web = { path = "crates/camio-web", version = "0" }
 camio-mcp = { path = "crates/camio-mcp", version = "0" }
 

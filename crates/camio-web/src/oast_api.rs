@@ -518,11 +518,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create the temp dir");
         let cfg = WebConfig {
-            addr: "127.0.0.1:8787".to_string(),
+            addr: "127.0.0.1:777".to_string(),
             db: dir.join("ws.db"),
             profile: camio_core::FingerprintProfile::new("test", "135.0"),
             scope: camio_core::Scope::new(),
             policy: camio_core::Policy::default(),
+            policy_live: std::sync::Arc::new(crate::PolicyLive::new(camio_core::Policy::default())),
             profiles_root: dir.join("profiles"),
             plugins_dir: dir.join("plugins"),
             install_root: dir.join("camoufox"),

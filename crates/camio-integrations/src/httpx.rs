@@ -277,20 +277,18 @@ pub fn health(binary: &str, timeout: Duration) -> HttpxHealth {
             compatible: false,
         };
     };
-    // A failed read here used to look identical to "httpx printed nothing", which
-    // is then reported as "httpx is not compatible" — the wrong diagnosis for a
-    // broken pipe. Report the difference and carry on with what we got.
-    let out = child
-        .stdout
-        .take()
-        .map(|mut s| {
+    // Drain stdout on a bounded reader thread *while* enforcing the timeout so
+    // a squatter binary that hangs without closing stdout cannot block forever.
+    let reader = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
             let mut buf = String::new();
-            if let Err(e) = std::io::Read::read_to_string(&mut s, &mut buf) {
+            let mut limited = std::io::Read::take(&mut s, 64 * 1024);
+            if let Err(e) = std::io::Read::read_to_string(&mut limited, &mut buf) {
                 eprintln!("camio-integrations: reading the httpx version line: {e}");
             }
             buf
         })
-        .unwrap_or_default();
+    });
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -310,6 +308,9 @@ pub fn health(binary: &str, timeout: Duration) -> HttpxHealth {
     }
     // Reap the probe: kill is a no-op once exited, wait clears the zombie.
     camio_core::sync::reap(&mut child);
+    let out = reader
+        .map(|h| join_output(h, "httpx --version"))
+        .unwrap_or_default();
     let first = out
         .lines()
         .map(str::trim)

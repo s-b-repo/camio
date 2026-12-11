@@ -109,7 +109,7 @@ impl super::CamioApp {
                     .desired_width(360.0),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("OAST base (optional)");
             ui.add(
                 egui::TextEdit::singleline(&mut self.offensive.chains_oast)
@@ -216,7 +216,7 @@ impl super::CamioApp {
         // The shared request builder, exactly as the fuzz / active-scan /
         // autopilot surfaces build the seed: one URL field per surface stack.
         self.request_builder(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Max pages");
             ui.add(egui::TextEdit::singleline(&mut self.offensive.crawl_limit).desired_width(70.0));
             ui.checkbox(
@@ -239,7 +239,7 @@ impl super::CamioApp {
              (the desktop has no exit code, so the gate is the report).",
         );
         self.request_builder(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Fail on severity");
             ui.add(
                 egui::TextEdit::singleline(&mut self.offensive.dast_fail_on)
@@ -298,13 +298,11 @@ impl super::CamioApp {
             self.out = Output::Error("enter a base URL for the chain to build from".into());
             return;
         }
-        let decision = self
-            .cfg
-            .scope
-            .decide(&HttpExchange::new(base.clone(), Source::Automate));
+        let live_scope = self.scope_live.snapshot();
+        let decision = live_scope.decide(&HttpExchange::new(base.clone(), Source::Automate));
         match self.cfg.policy.gate_action_with(
             ActionClass::Active,
-            &self.cfg.scope,
+            &live_scope,
             decision,
             self.confirm,
         ) {
@@ -359,7 +357,7 @@ impl super::CamioApp {
         };
 
         let profile = self.cfg.profile.clone();
-        let scope = self.cfg.scope.clone();
+        let scope = live_scope;
         let db = self.cfg.db.clone();
         let names: Vec<String> = blueprints.iter().map(|b| b.name.clone()).collect();
         let ctx = ctx.clone();
@@ -507,7 +505,12 @@ impl super::CamioApp {
             }
         };
         if let Some(out) = out {
-            self.out = out;
+            self.workbench.history.invalidate();
+            if self.surface == super::Surface::Chains {
+                self.out = out;
+            } else {
+                self.surface_outputs.insert(super::Surface::Chains, out);
+            }
             true
         } else {
             false
@@ -567,6 +570,10 @@ impl super::CamioApp {
     /// Public within the crate so the findings surface (F14, `retest_action`) can
     /// invoke this one flow rather than a button-specific copy of it.
     pub(super) fn run_retest(&mut self) {
+        self.run_retest_confirmed(self.confirm);
+    }
+
+    pub(super) fn run_retest_confirmed(&mut self, confirmed: bool) {
         let res = (|| -> Result<(String, bool), String> {
             let id = crate::retest_action::parse_finding_id(&self.offensive.retest_id)?;
             let store = self.open()?;
@@ -586,13 +593,14 @@ impl super::CamioApp {
                 .ok_or_else(|| format!("evidence exchange #{} is no longer stored", origin_id.0))?;
             let base = origin.request.clone();
 
+            let live_scope = self.scope_live.snapshot();
             // Stage 1: the action class is ACTIVE and is gated once, up front.
             let scope = match gate_active(
-                &self.cfg.scope,
+                &live_scope,
                 &self.cfg.policy,
                 &base,
                 Source::Scanner,
-                self.confirm,
+                confirmed,
             ) {
                 Ok(scope) => scope,
                 Err(refusal) => {
@@ -612,7 +620,7 @@ impl super::CamioApp {
             // Stage 2: scope is re-checked on every probe (plan §16).
             let store = std::cell::RefCell::new(store);
             let engine = self.engine.as_ref();
-            let scope_ref = &self.cfg.scope;
+            let scope_ref = &live_scope;
             let send = |req: HttpRequest| -> Option<HttpExchange> {
                 if !scope_ref
                     .decide(&HttpExchange::new(req.clone(), Source::Scanner))
@@ -702,32 +710,48 @@ impl super::CamioApp {
     }
 
     fn run_crawl(&mut self) {
-        let res = (|| -> Result<String, String> {
-            let seed = self.url.trim().to_string();
-            if seed.is_empty() {
-                return Err("enter a seed URL".into());
+        let seed = self.url.trim().to_string();
+        if seed.is_empty() {
+            self.out = Output::Error("enter a seed URL".into());
+            return;
+        }
+        let max_pages = crawl_page_limit(&self.offensive.crawl_limit);
+        let same_origin = !self.offensive.crawl_cross_origin;
+        let live_scope = self.scope_live.snapshot();
+        let scope_label = match gate_active(
+            &live_scope,
+            &self.cfg.policy,
+            &HttpRequest::get(&seed),
+            Source::Crawler,
+            self.confirm,
+        ) {
+            Ok(scope) => scope,
+            Err(refusal) => {
+                self.out = Output::Error(refusal.message);
+                return;
             }
-            let max_pages = crawl_page_limit(&self.offensive.crawl_limit);
-            let same_origin = !self.offensive.crawl_cross_origin;
-            // Stage 1: crawling is an automated network task, so it is ACTIVE.
-            let scope = match gate_active(
-                &self.cfg.scope,
-                &self.cfg.policy,
-                &HttpRequest::get(&seed),
-                Source::Crawler,
-                self.confirm,
-            ) {
-                Ok(scope) => scope,
-                Err(refusal) => {
-                    return Err(refusal.message);
-                }
-            };
-            let store = std::cell::RefCell::new(self.open()?);
-            let engine = self.engine.as_ref();
-            let scope_ref = &self.cfg.scope;
-            // Stage 2: scope is re-checked per page.
+        };
+
+        let db = self.cfg.db.clone();
+        let profile = self.cfg.profile.clone();
+        let scope_live = self.scope_live.clone();
+        let task_seed = seed.clone();
+        let id = self.tasks.spawn(format!("crawl:{seed}"), move |ctx| {
+            ctx.set_progress(0, Some(max_pages as u64));
+            ctx.set_message(format!("crawling {task_seed} (max {max_pages} pages)"));
+            let store =
+                std::cell::RefCell::new(Store::open(&db).map_err(|e| camio_core::error_text(&*e))?);
+            let engine: Box<dyn camio_request::RequestEngine> =
+                match camio_request::matched_engine(&profile) {
+                    Ok(e) => e,
+                    Err(_) => Box::new(camio_request::dry_run_engine(&profile)),
+                };
+            let fetched_n = std::cell::Cell::new(0u64);
             let send = |req: HttpRequest| -> Option<HttpExchange> {
-                if !scope_ref
+                if ctx.is_cancelled() {
+                    return None;
+                }
+                if !scope_live
                     .decide(&HttpExchange::new(req.clone(), Source::Crawler))
                     .is_sendable()
                 {
@@ -735,13 +759,14 @@ impl super::CamioApp {
                 }
                 match engine.send(req, Source::Crawler) {
                     Ok(mut ex) => {
-                        match store.borrow_mut().insert(&ex) {
-                            Ok(id) => ex.id = id,
-                            // A crawl result that is not stored never reaches
-                            // history or any later query, so this is not a no-op.
-                            Err(e) => {
-                                eprintln!("camio: crawled exchange not stored: {e}");
-                            }
+                        let done = fetched_n.get() + 1;
+                        fetched_n.set(done);
+                        ctx.set_progress(done, Some(max_pages as u64));
+                        // Adopt the stored row id so a finding discovered on this page links back
+                        // to the exchange that justifies it (plan §8) — the same
+                        // contract every other sender in this app keeps.
+                        if let Ok(id) = store.borrow_mut().insert(&ex) {
+                            ex.id = id;
                         }
                         Some(ex)
                     }
@@ -755,9 +780,21 @@ impl super::CamioApp {
                 max_pages,
                 same_origin_only: same_origin,
             };
-            let result = camio_active::crawl(&seed, &send, &opts);
+            let result = camio_active::crawl(&task_seed, &send, &opts);
+            audit_row(
+                &store.borrow(),
+                "crawl",
+                "allowed",
+                &task_seed,
+                &format!(
+                    "fetched={} discovered={} skipped={}",
+                    result.fetched.len(),
+                    result.discovered.len(),
+                    result.skipped
+                ),
+            );
             let mut text = format!(
-                "crawled {seed} (scope {scope}, max {max_pages} page(s), {})\n",
+                "crawled {task_seed} (scope {scope_label}, max {max_pages} page(s), {})\n",
                 if same_origin {
                     "same-origin"
                 } else {
@@ -775,43 +812,75 @@ impl super::CamioApp {
                 result.skipped
             ));
             Ok(text)
-        })();
-        self.out = match res {
-            Ok(text) => Output::Text(text),
-            Err(e) => Output::Error(e),
-        };
+        });
+        self.workbench.history.invalidate();
+        self.out = Output::Text(format!(
+            "Started background crawl task #{} for {seed} (max {max_pages} pages) — see Tasks for progress & cancel.",
+            id.0
+        ));
     }
 
     fn run_dast(&mut self) {
-        let res = (|| -> Result<String, String> {
-            let base = self.built_request()?;
-            let threshold = parse_fail_on(&self.offensive.dast_fail_on)?;
-            let store = self.open()?;
-            // Stage 1: the sweep is ACTIVE and gated once, up front.
-            let scope = match gate_active(
-                &self.cfg.scope,
-                &self.cfg.policy,
-                &base,
-                Source::Scanner,
-                self.confirm,
-            ) {
-                Ok(scope) => scope,
-                Err(refusal) => {
-                    // A refused sweep is a durable audit row, as on the CLI: a
-                    // CI run that was blocked must be visible afterwards.
-                    if let Some(decision) = refusal.audit_decision {
+        let base = match self.built_request() {
+            Ok(r) => r,
+            Err(e) => {
+                self.out = Output::Error(e);
+                return;
+            }
+        };
+        let threshold = match parse_fail_on(&self.offensive.dast_fail_on) {
+            Ok(t) => t,
+            Err(e) => {
+                self.out = Output::Error(e);
+                return;
+            }
+        };
+        let live_scope = self.scope_live.snapshot();
+        let scope_label = match gate_active(
+            &live_scope,
+            &self.cfg.policy,
+            &base,
+            Source::Scanner,
+            self.confirm,
+        ) {
+            Ok(scope) => scope,
+            Err(refusal) => {
+                if let Some(decision) = refusal.audit_decision {
+                    if let Ok(store) = self.open() {
                         audit_row(&store, "dast", decision, &base.url, &refusal.message);
                     }
-                    return Err(refusal.message);
                 }
-            };
-            let store = std::cell::RefCell::new(store);
-            let engine = self.engine.as_ref();
+                self.out = Output::Error(refusal.message);
+                return;
+            }
+        };
+
+        let db = self.cfg.db.clone();
+        let profile = self.cfg.profile.clone();
+        let scope_live = self.scope_live.clone();
+        let dast_save = self.offensive.dast_save;
+        let target_url = base.url.clone();
+        // The worker thread closes over the URL (its task name and its first
+        // progress message); the confirmation below is written on the UI
+        // thread afterwards, so it borrows a second copy rather than the one
+        // that moved.
+        let target_label = target_url.clone();
+        let id = self.tasks.spawn(format!("dast:{target_url}"), move |ctx| {
+            ctx.set_progress(0, Some(3));
+            ctx.set_message(format!("DAST baseline & active sweep for {target_url}"));
+            let store =
+                std::cell::RefCell::new(Store::open(&db).map_err(|e| camio_core::error_text(&*e))?);
+            let engine: Box<dyn camio_request::RequestEngine> =
+                match camio_request::matched_engine(&profile) {
+                    Ok(e) => e,
+                    Err(_) => Box::new(camio_request::dry_run_engine(&profile)),
+                };
             let sent = std::cell::Cell::new(0usize);
-            let scope_ref = &self.cfg.scope;
-            // Stage 2: scope is re-checked on every probe (plan §16).
             let send = |req: HttpRequest| -> Option<HttpExchange> {
-                if !scope_ref
+                if ctx.is_cancelled() {
+                    return None;
+                }
+                if !scope_live
                     .decide(&HttpExchange::new(req.clone(), Source::Scanner))
                     .is_sendable()
                 {
@@ -822,9 +891,7 @@ impl super::CamioApp {
                         sent.set(sent.get() + 1);
                         match store.borrow_mut().insert(&ex) {
                             Ok(id) => ex.id = id,
-                            Err(e) => {
-                                eprintln!("camio: dast exchange not stored: {e}");
-                            }
+                            Err(e) => eprintln!("camio: dast exchange not stored: {e}"),
                         }
                         Some(ex)
                     }
@@ -835,20 +902,17 @@ impl super::CamioApp {
                 }
             };
 
-            // Baseline → active sweep → passive scan of the baseline response.
             let baseline = send(base.clone());
+            ctx.set_progress(1, Some(3));
             let mut findings = camio_active::run_active(&base, &send);
+            ctx.set_progress(2, Some(3));
             if let Some(ex) = &baseline {
                 findings.extend(camio_scan::scan_exchange(ex));
             }
-            if self.offensive.dast_save {
-                let mut store = store.borrow_mut();
-                for f in &findings {
-                    if let Err(e) = store.insert_finding(f) {
-                        // A finding the operator believes is saved but is not in
-                        // the store is the worst silent outcome here.
-                        eprintln!("camio: dast finding could not be saved: {e}");
-                    }
+            if dast_save {
+                let mut st = store.borrow_mut();
+                if let Err(e) = st.insert_findings(&findings) {
+                    eprintln!("camio: dast findings could not be saved: {e}");
                 }
             }
 
@@ -858,9 +922,9 @@ impl super::CamioApp {
                 tool: "camio",
                 version: env!("CARGO_PKG_VERSION"),
                 target: base.url.clone(),
-                scope_decision: scope,
-                engine: self.engine.label(),
-                fingerprint_matched: self.engine.is_fingerprint_matched(),
+                scope_decision: scope_label,
+                engine: engine.label(),
+                fingerprint_matched: engine.is_fingerprint_matched(),
                 checks_run: checks_run(exchanges_sent, baseline.is_some()),
                 exchanges_sent,
                 total_findings: findings.len(),
@@ -868,9 +932,6 @@ impl super::CamioApp {
                 gate: DastGate {
                     threshold: threshold.map(|t| t.as_str().to_string()),
                     over_threshold: over,
-                    // The desktop has no exit code: the gate is the report. A run
-                    // whose probes never reached the target is a failed run, not
-                    // a clean one — exactly as `camio dast` treats it.
                     passed: exchanges_sent > 0 && over == 0,
                 },
             };
@@ -890,12 +951,14 @@ impl super::CamioApp {
                     }
                 ),
             );
+            ctx.set_progress(3, Some(3));
             Ok(super::pretty_json(&contract))
-        })();
-        self.out = match res {
-            Ok(json) => Output::Text(json),
-            Err(e) => Output::Error(e),
-        };
+        });
+        self.workbench.history.invalidate();
+        self.out = Output::Text(format!(
+            "Started background DAST task #{} for {target_label} — see Tasks for live progress & JSON contract.",
+            id.0
+        ));
     }
 }
 

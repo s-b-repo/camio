@@ -4,6 +4,60 @@ All notable changes to Camio are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project uses semantic
 versioning once it reaches 1.0.
 
+## [Unreleased]
+
+### Added
+
+- **"Add a target → it tests itself" is now the default flow**, on both
+  graphical front ends. The Scope surface's primary field takes a *host as an
+  operator has it* (`golecloud.co.za`, or a full URL, wildcard, IP, CIDR block),
+  normalizes it server-side through the same `camio_core::normalize_target_input`
+  the desktop app already used, writes the matching CamioQL include rule, and
+  **immediately runs a full assessment of that target** — recon, every active
+  check, a bounded crawl of the site with those checks on each page, and the
+  optional stack-recommended fuzz. Previously the web workbench required an
+  operator to author a CamioQL expression by hand *and* then click through three
+  further surfaces to get a first result; the expression box is still there,
+  behind a "Write the rule as CamioQL instead" disclosure.
+- **Full assessment** (`camio_active::run_sweep`, `/api/assessment`, and a
+  matching native surface). One target, everything Camio can say about it, in
+  the order the pieces imply: baseline → attack surface → active checks on the
+  seed → bounded same-origin crawl → the same checks on each crawled page →
+  stack-recommended bounded fuzz shared across the seed and every page. Pure
+  like the crates it composes (an injected `Sender` is the only thing that
+  touches the network), bounded by both `max_pages` and a fuzz budget, and it
+  reports *why* it found nothing — no baseline means no synthesized stack, a
+  payload category the DB lacks is named rather than silently skipped. Findings
+  are stored so they land in triage with their evidence.
+- **Runtime execution policy on the web workbench** (`GET`/`POST /api/policy`,
+  `PolicyLive`). A GUI launched without `--allow-active` could previously only
+  ever refuse active work, with no way out short of restarting the process, and
+  its refusal named a flag the operator could not press from where they were
+  standing. The posture is now shared behind a lock exactly as scope is, so the
+  Scope surface's toggle and the launch flag cannot disagree, and every toggle
+  is written to the audit log (`policy.allow_active`).
+
+### Changed
+
+- **Scanner surfaces are named for what they do** rather than by internal
+  jargon: "Autopilot" is **Quick check** (one URL, one shot) and "Headless DAST"
+  is **CI scan** (a machine-readable contract for a pipeline), each pointing at
+  the other for the case it does not cover; "Passive review" is **Passive
+  scan**; the overview's traffic panel leads with **Assess a target**. Buttons
+  now name the action ("Run full assessment", "Run passive scan") instead of the
+  mechanism ("Run autopilot", "Run one-shot scan").
+- **`POST /api/scope_rules` accepts a plain target** (`op:"add_target"`) alongside
+  the existing CamioQL `expression`, and returns the **seed URLs** the new rule
+  covers so a caller can go straight on to testing without re-deriving a URL
+  from an expression.
+
+### Fixed
+
+- **A full assessment is not reported as a clean target when nothing was
+  reachable.** The web UI's summary distinguishes "checks that ran did not fire"
+  from "no request was answered", and the sweep's report carries
+  `exchanges`/`crawled_pages`/`swept_pages` rather than only a findings count.
+
 ## [0.7.0] — 2026-12-06
 
 Camio can now **chain attacks end to end** — step 2 is built from step 1's

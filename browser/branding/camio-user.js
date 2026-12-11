@@ -206,6 +206,8 @@ user_pref("camoufox.brand.name", "Camio");
 // --- Theme (enables Camio's userChrome.css shipped at the profile root) -----
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
 user_pref("browser.theme.toolbar-theme", 0);  // dark toolbars
+user_pref("browser.in-content.dark-mode", true);
+user_pref("ui.systemUsesDarkTheme", 1);
 
 // --- About:newtab identity (hide Pocket/sponsored; keep the surface quiet) ---
 user_pref("browser.newtabpage.activity-stream.showSponsored", false);

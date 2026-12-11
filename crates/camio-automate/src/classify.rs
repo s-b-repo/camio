@@ -234,6 +234,83 @@ fn classify_one(
     }
 }
 
+/// A structural cluster of Intruder responses sharing `(status, length_bucket, flags)`.
+/// Sorted rarest-first so anomalous responses jump out above repetitive baseline noise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnomalyCluster {
+    pub status: Option<u16>,
+    /// Floor bucket in bytes (0, 64, 128, ... rounded down to nearest multiple of 64).
+    pub len_bucket: usize,
+    pub flags: Vec<String>,
+    pub count: usize,
+    pub sample_payloads: Vec<String>,
+}
+
+/// Group classified Intruder results by response signature `(status, len_bucket, flags)`
+/// and return clusters ordered from smallest count (highest anomaly signal) to largest.
+pub fn cluster_results(results: &[ClassifiedResult]) -> Vec<AnomalyCluster> {
+    use std::collections::BTreeMap;
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Key {
+        status: Option<u16>,
+        len_bucket: usize,
+        flags: Vec<String>,
+    }
+
+    let mut buckets: BTreeMap<Key, (usize, Vec<String>)> = BTreeMap::new();
+    for r in results {
+        let len_bucket = r.body_len.map(|l| (l / 64) * 64).unwrap_or(0);
+        let key = Key {
+            status: r.status,
+            len_bucket,
+            flags: r.flags.clone(),
+        };
+        let entry = buckets.entry(key).or_insert_with(|| (0, Vec::new()));
+        entry.0 += 1;
+        if entry.1.len() < 4 && !r.payloads.is_empty() {
+            let p = r.payloads.join(" | ");
+            if !entry.1.contains(&p) {
+                entry.1.push(p);
+            }
+        }
+    }
+    let mut clusters: Vec<AnomalyCluster> = buckets
+        .into_iter()
+        .map(|(k, (count, sample_payloads))| AnomalyCluster {
+            status: k.status,
+            len_bucket: k.len_bucket,
+            flags: k.flags,
+            count,
+            sample_payloads,
+        })
+        .collect();
+    clusters.sort_by_key(|c| (c.count, c.status.unwrap_or(0)));
+    clusters
+}
+
+/// Apply a bounded regular-expression Grep-Extract over each exchange's response
+/// body (returning group 1 if present, else the full match, capped to 120 chars).
+pub fn grep_extract(
+    results: &[(Vec<String>, HttpExchange)],
+    pattern: &str,
+) -> Result<Vec<Option<String>>, String> {
+    let re = regex::RegexBuilder::new(pattern)
+        .size_limit(256 * 1024)
+        .build()
+        .map_err(|e| format!("invalid grep regex: {e}"))?;
+    Ok(results
+        .iter()
+        .map(|(_, ex)| {
+            let resp = ex.response.as_ref()?;
+            let text = resp.body.as_text();
+            let caps = re.captures(&text)?;
+            let matched = caps.get(1).or_else(|| caps.get(0))?.as_str();
+            Some(matched.chars().take(120).collect())
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,5 +596,43 @@ mod status_summary_tests {
         let json = serde_json::to_string(&s).unwrap();
         let back: StatusSummary = serde_json::from_str(&json).unwrap();
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn clusters_surface_rarest_anomaly_first_and_grep_extracts_capture() {
+        fn ex(status: u16, body: &str) -> HttpExchange {
+            let resp = HttpResponse {
+                status,
+                version: HttpVersion::Http11,
+                reason: None,
+                headers: HeaderList::new(),
+                body: Body::from_text(body),
+            };
+            HttpExchange::new(HttpRequest::get("https://x.test/"), Source::Automate)
+                .with_response(resp)
+        }
+        let base = Baseline {
+            status: 404,
+            body_len: 12,
+        };
+        let rows_in = vec![
+            (vec!["p1".to_string()], ex(404, "not found...")),
+            (vec!["p2".to_string()], ex(404, "not found...")),
+            (vec!["p3".to_string()], ex(404, "not found...")),
+            (vec!["admin".to_string()], ex(200, "token=sec_991 end")),
+        ];
+        let classified = classify(&rows_in, Some(&base), None);
+        let clusters = cluster_results(&classified);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].status, Some(200));
+        assert_eq!(clusters[0].count, 1);
+        assert_eq!(clusters[0].sample_payloads, vec!["admin".to_string()]);
+        assert_eq!(clusters[1].status, Some(404));
+        assert_eq!(clusters[1].count, 3);
+
+        let hits = grep_extract(&rows_in, r"token=([a-z0-9_]+)").unwrap();
+        assert_eq!(hits[0], None);
+        assert_eq!(hits[3].as_deref(), Some("sec_991"));
+        assert!(grep_extract(&rows_in, "[unclosed").is_err());
     }
 }

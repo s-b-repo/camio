@@ -1,6 +1,13 @@
-camio (0.1.0-1) kali-dev; urgency=medium
+camio (0.7.0-1) kali-dev; urgency=medium
 
   * Initial packaging of Camio: a fingerprint-transparent web security testing
-    workbench built around the Camoufox engine.
+    workbench built around the Camoufox anti-detect Firefox engine.
+  * Split into two binary packages: `camio` (the CLI, its MCP server, the
+    engine) and `camio-gui` (the native desktop workbench), so a headless host
+    pulls in no display stack. Build with `dpkg-buildpackage -Pnogui` for the
+    CLI alone.
+  * The test suite is not run at package-build time (CI runs it on every push
+    and tag): several tests bind ephemeral loopback ports to boot a real
+    server, which is exactly what a network-isolated buildd does not offer.
 
- -- Camio contributors <camio@users.noreply.github.com>  Wed, 12 Nov 2026 12:00:00 +0000
+ -- Camio contributors <camio@users.noreply.github.com>  Thu, 10 Dec 2026 16:40:00 +0000

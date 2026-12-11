@@ -228,6 +228,8 @@ if [ -n "$pkg" ] && [ -f "$BRANDING_CSS" ]; then
   app="camio-pkg/librewolf"
   if [ -d "$app" ]; then
     install -m 0644 "$BRANDING_CSS" "$app/camio-userChrome.css"
+    [ -f "$ROOT/branding/userContent.css" ] && \
+      install -m 0644 "$ROOT/branding/userContent.css" "$app/camio-userContent.css"
     # Branded user.js baseline + new-tab page.
     [ -f "$ROOT/branding/camio-user.js" ] && \
       install -m 0644 "$ROOT/branding/camio-user.js" "$app/camio-user.js"
@@ -282,6 +284,7 @@ try {
     }
   }
   _copy("camio-userChrome.css", _chromeDir, "userChrome.css");
+  _copy("camio-userContent.css", _chromeDir, "userContent.css");
   _copy("camio-user.js", _profD, "user.js");
 } catch (e) { try { Components.utils.reportError(e); } catch (_e) {} }
 CAMIOCFG

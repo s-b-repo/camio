@@ -1,35 +1,26 @@
-# One UI
+# One UI & Native Parity
 
-Camio has **one** front end: the web workbench in `crates/camio-web`
-(`ui.html`, `ui.css`, `ui.js`, embedded into the binary with `include_bytes!`).
+Camio exposes its complete workbench across two graphical interfaces powered by the exact same core crates, SQLite store, scope rules, and policy gates:
 
-There are two ways to open it:
+1. **Local Web Workbench (`camio-web`)** — embedded `ui.html`, `ui.css`, `ui.js` (compiled into `camio` via `include_bytes!`).
+2. **Native Desktop Workbench (`camio-app`)** — pure-Rust egui/eframe desktop app (`camio native` or standalone `camio-app`).
+
+## Entry points
 
 | Command | What it does |
 |---|---|
-| `camio ui --addr 127.0.0.1:8787` | Serves it on a stable address for your own browser. |
-| `camio app` | Same server on an ephemeral loopback port, opened in a native app window (managed Camoufox kiosk window when installed, otherwise it prints the URL). |
+| `camio ui` | Serves the browser workbench on **`http://127.0.0.1:777`** by default (override with `--addr` or `--port`). |
+| `camio app` | Starts the web workbench on an ephemeral loopback port and opens it in a toolbar-less browser window (`Camoufox::find_or_system` when installed, otherwise prints the URL). |
+| `camio native` (or `camio-app`) | Launches the standalone native egui/eframe desktop workbench with full CLI / `camio.toml` workspace support, filterable left tools rail, tabbed Repeater, Inspector Quick Decode, Session Cookie Jar, and in-process Match & Replace proxy rules. |
 
-Both go through `camio_web::serve_with_url`. `camio app` exists because a
-toolbar-less window feels like a desktop app; it is *not* a second UI to keep in
-sync. There is exactly one thing to edit.
-
-## Why
-
-Two front ends drift. Every capability had to be written twice, and each half
-rotted in a different way: the native app had `_ => unreachable!()` dispatch
-arms and silently-dropped store writes, while the web side had its own store
-paths. One UI removes the class of bug where a feature exists in one place and
-not the other — which is also why `crates/camio-web/src/ui.js` and the Rust API
-surface are the only place UI work belongs now.
+> **Port 777 on Linux:** Binding ports `< 1024` requires `CAP_NET_BIND_SERVICE` (or root). Either grant the capability once (`sudo setcap cap_net_bind_service=+ep $(which camio)`), lower the unprivileged port floor (`sudo sysctl -w net.ipv4.ip_unprivileged_port_start=777`), or pass `--addr 127.0.0.1:8787` / `--port 8787`.
 
 ## Checking which UI you are looking at
 
-`/api/meta` reports digests of the *embedded* assets, so a mismatch between what
-you see and what is on disk is answerable:
+`/api/meta` reports digests of the *embedded* assets, so a mismatch between what you see and what is on disk is answerable:
 
 ```bash
-curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/api/meta | jq .ui
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:777/api/meta | jq .ui
 ```
 
 Compare against `sha256sum crates/camio-web/src/ui.{css,js,html}` (the digest is
@@ -45,17 +36,21 @@ without a socket.
 
 | Surface | Endpoints |
 |---|---|
-| Recon (attack surface) | `POST /api/recon` |
+| Recon (attack surface & Clickjacking) | `POST /api/recon`, `POST /api/attack_surface`, `POST /api/clickjack_poc` |
+| Repeater & Snippets | `POST /api/send`, `POST /api/snippet`, `GET\|POST /api/session` |
+| Discover & Fuzz | `POST /api/discover`, `POST /api/ws_discover`, `POST /api/fuzz_plan`, `POST /api/fuzz_run` |
 | Analyze JS | `POST /api/analyzejs` |
 | Auth macros | `POST /api/macros`, `POST /api/macro_run` |
 | Library | `POST /api/library/saved`, `/queries`, `/save`, `/unsave`, `/query`, `/query/delete` |
 | Browser / profiles | `GET /api/browser/status`, `GET /api/browser/profiles`, `POST /api/browser/launch` |
 | Plugins | `GET /api/plugins`, `POST /api/plugins/run` |
 | Team (camio-pro) | `GET /api/team`, `POST /api/team/discover`, `/api/team_sync` |
-| Scope rules (live) | `GET /api/scope_rules`, `POST /api/scope_rules` (`list`/`add`/`remove`) |
 | Intercepting proxy | `GET /api/proxy`, `POST /api/proxy` (`start`/`stop`/`intercept`), `GET|POST /api/proxy/queue`, `POST /api/proxy/ca` |
 | OAST collector | `GET /api/oast`, `POST /api/oast` (`start`/`stop`/`mint`), `GET|POST /api/oast/interactions`, `GET /api/oast/persisted` |
 | Projects (registry) | `GET /api/projects`, `POST /api/projects` (`create`/`open`/`rename`/`delete`) |
+| Scope rules (live) | `GET /api/scope_rules`, `POST /api/scope_rules` (`list`/`add`/`add_target`/`remove`) |
+| Full assessment (target sweep) | `POST /api/assessment` |
+| Execution policy | `GET /api/policy`, `POST /api/policy` (`get`/`set`) |
 | Backup & verify | `POST /api/backup` (`backup`/`open`), `POST /api/verify_bundle` |
 | Durable tasks | `GET /api/tasks` |
 | Fingerprint policy | `POST /api/fingerprint` (`show`/`random`; `user-js`/`camoufox`/`json`) |
@@ -92,6 +87,30 @@ without a socket.
 - **Macros require an explicit confirm**, and every step is scope + policy
   gated before the first request is sent, exactly as on the CLI.
 
+## Putting a target in scope tests it
+
+Both front ends treat *adding a target* as the start of a test, not as a
+configuration step that ends at a saved rule. The Scope surface's primary field
+takes a host as an operator has it — `golecloud.co.za`, or a full URL, wildcard,
+IP, or CIDR block — and the **same** normalizer
+(`camio_core::normalize_target_input`) compiles it into a boundary-safe CamioQL
+include rule on both ends, so `example.com` cannot mean "match this host" on the
+desktop and "match any host containing this string" in the browser.
+
+Adding an include rule then starts a **full assessment** of that target
+immediately: recon, every active check, a bounded same-origin crawl with those
+checks on each page, and the optional stack-recommended fuzz. It is the same
+chain as `camio autopilot --crawl --fuzz`, over HTTP or on the desktop, and the
+authorization it runs under is the one the operator just gave — the host is in
+scope, and the workspace's active-testing posture is still checked:
+
+- every probe is re-decided against the **live** scope, so removing the rule
+  mid-sweep stops the sweep;
+- a workspace with active testing off gets a refusal that *offers the toggle*
+  (`POST /api/policy`) rather than one that names a launch flag it cannot press;
+- a target the guard blocks (loopback, private, link-local, metadata) is not
+  made sendable by an include rule — the guard runs first and always wins.
+
 ## One scope, read the same way
 
 The launch flags build a *seed* scope (`WebConfig::scope`). Every request decides
@@ -103,6 +122,4 @@ socket. `camio-web/src/tests::active_handlers_answer_to_the_live_scope_not_the_l
 is the regression for that invariant, and it fails if any handler reverts to the
 seed.
 
-`camio-app` (egui) is kept as a workspace member so its tests keep running, but
-`camio app` no longer launches it and `camio-cli` no longer depends on it. It is
-a reference implementation for these surfaces, not a second UI.
+The native desktop app (`crates/camio-app`, invoked via `camio-app` or `camio native`) shares `camio_store::ScopeLive`, `camio-request::session::SessionJar`, `camio_automate::cluster_results`, `camio_scan::browser_audit`, and all 62 parity surfaces so both UIs stay feature-aligned.

@@ -65,7 +65,7 @@ impl LocalAccess {
             .authority
             .strip_suffix(":80")
             .unwrap_or(&self.authority);
-        // Hostnames are case-insensitive; compare normalized so `LOCALHOST:8787`
+        // Hostnames are case-insensitive; compare normalized so `LOCALHOST:777`
         // is not a confusing rejection.
         if !host.eq_ignore_ascii_case(expected) {
             return false;
@@ -149,12 +149,12 @@ mod tests {
 
     #[test]
     fn session_requires_the_loopback_authority_and_key() {
-        assert!(loopback("0.0.0.0:8787").is_err());
-        assert!(loopback("localhost:8787").unwrap().ip().is_loopback());
-        let access = LocalAccess::new("127.0.0.1:8787".parse().unwrap()).unwrap();
-        let rebound = header("Host", "rebound.test:8787").expect("valid test header");
+        assert!(loopback("0.0.0.0:777").is_err());
+        assert!(loopback("localhost:777").unwrap().ip().is_loopback());
+        let access = LocalAccess::new("127.0.0.1:777".parse().unwrap()).unwrap();
+        let rebound = header("Host", "rebound.test:777").expect("valid test header");
         assert!(!access.same_origin(&[rebound]));
-        let host = header("Host", "127.0.0.1:8787").expect("valid test header");
+        let host = header("Host", "127.0.0.1:777").expect("valid test header");
         assert!(access.same_origin(std::slice::from_ref(&host)));
         assert!(!access.authorized(std::slice::from_ref(&host)));
         assert!(!access.same_origin(&[
@@ -172,11 +172,11 @@ mod tests {
         let wrong = header("Authorization", "bearer deadbeef").expect("valid");
         assert!(!access.authorized(std::slice::from_ref(&wrong)));
         // Host is case-insensitive, but a different host is still refused.
-        let upper_host = header("Host", "127.0.0.1:8787").expect("valid");
+        let upper_host = header("Host", "127.0.0.1:777").expect("valid");
         assert!(access.same_origin(std::slice::from_ref(&upper_host)));
         assert!(access.same_origin(&[
             upper_host.clone(),
-            header("Origin", "http://127.0.0.1:8787").expect("valid"),
+            header("Origin", "http://127.0.0.1:777").expect("valid"),
             header("Sec-Fetch-Site", "same-origin").expect("valid"),
         ]));
         assert!(access.same_origin(&[

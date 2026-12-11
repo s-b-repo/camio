@@ -47,10 +47,12 @@ mod checks;
 mod crawl;
 mod oast_ssrf;
 mod params;
+mod sweep;
 
 pub use autofuzz::{run_auto_fuzz, AutoFuzzResult, AutoFuzzSummary, FuzzCategory};
 pub use crawl::{crawl, extract_links, CrawlOptions, CrawlResult};
 pub use oast_ssrf::run_oast_ssrf;
+pub use sweep::{run_sweep, HostSummary, SweepOptions, SweepReport};
 
 pub use advanced::{CorsMisconfig, CrlfInjection, HostHeaderInjection, PathTraversal, Ssti};
 pub use checks::{ErrorBasedSqli, HttpMethodAudit, OpenRedirect, ReflectedXss};

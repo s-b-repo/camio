@@ -21,6 +21,9 @@ use std::process::{Child, Command};
 /// WebDriver BiDi network-capture codec for the managed browser (plan §5, F05).
 pub mod bidi;
 
+/// Standalone Camio Browser rebranding helper (stylesheets, autoconfig, manifests).
+pub mod rebrand;
+
 /// Minimal RFC 6455 WebSocket client transport for the BiDi session (F05).
 pub mod ws;
 
@@ -268,6 +271,16 @@ pub struct Camoufox {
     pub binary: PathBuf,
 }
 
+/// Candidate Firefox-family binaries checked on `PATH` when the pinned
+/// `install_root` has no vendored binary unpacked.
+pub const SYSTEM_BROWSER_CANDIDATES: &[&str] = &[
+    "camio-browser",
+    "librewolf",
+    "camoufox",
+    "camoufox-bin",
+    "firefox",
+];
+
 impl Camoufox {
     /// Locate an already-unpacked Camoufox under `install_root`.
     pub fn find(install_root: &Path) -> Result<Self> {
@@ -280,13 +293,47 @@ impl Camoufox {
         Ok(Camoufox { binary })
     }
 
-    /// Prepare a profile directory by writing the fingerprint policy's `user.js`.
+    /// Locate the browser under `install_root`, falling back to compatible
+    /// system Firefox-family binaries (`camio-browser`, `librewolf`, `camoufox`,
+    /// `firefox`) on `PATH`.
+    pub fn find_or_system(install_root: &Path) -> Result<Self> {
+        if let Some(binary) = locate_binary(install_root) {
+            return Ok(Camoufox { binary });
+        }
+        if let Some(paths) = std::env::var_os("PATH") {
+            for name in SYSTEM_BROWSER_CANDIDATES {
+                for dir in std::env::split_paths(&paths) {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Ok(Camoufox { binary: cand });
+                    }
+                }
+            }
+        }
+        bail!(
+            "no Camio Browser / LibreWolf / Camoufox / Firefox binary found under {} or on PATH",
+            install_root.display()
+        )
+    }
+
+    /// Prepare a profile directory by writing the fingerprint policy's `user.js`
+    /// plus Sentinel Blue `chrome/userChrome.css` and `chrome/userContent.css`.
     pub fn prepare_profile(&self, profile_dir: &Path, profile: &FingerprintProfile) -> Result<()> {
         fs::create_dir_all(profile_dir)
             .with_context(|| format!("creating profile dir {}", profile_dir.display()))?;
-        let user_js = profile_dir.join("user.js");
-        fs::write(&user_js, profile.to_user_js())
-            .with_context(|| format!("writing {}", user_js.display()))?;
+        let mut user_js = profile.to_user_js();
+        user_js.push_str(
+            "\nuser_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", true);\n",
+        );
+        let user_js_path = profile_dir.join("user.js");
+        fs::write(&user_js_path, user_js)
+            .with_context(|| format!("writing {}", user_js_path.display()))?;
+        let chrome = profile_dir.join("chrome");
+        fs::create_dir_all(&chrome).with_context(|| format!("creating {}", chrome.display()))?;
+        fs::write(chrome.join("userChrome.css"), rebrand::USER_CHROME_CSS)
+            .with_context(|| format!("writing {}", chrome.join("userChrome.css").display()))?;
+        fs::write(chrome.join("userContent.css"), rebrand::USER_CONTENT_CSS)
+            .with_context(|| format!("writing {}", chrome.join("userContent.css").display()))?;
         Ok(())
     }
 

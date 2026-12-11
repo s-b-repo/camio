@@ -142,12 +142,13 @@ impl CamioApp {
                 .desired_width(f32::INFINITY)
                 .desired_rows(6),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Encodings");
+            let w = (ui.available_width() - 96.0).clamp(160.0, 420.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.encode_encodings)
                     .hint_text("raw,url,url-double,html,b64")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(w),
             );
             if ui.button("Encode").clicked() {
                 self.run_encode();
@@ -171,12 +172,13 @@ impl CamioApp {
                 .desired_width(f32::INFINITY)
                 .desired_rows(6),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Chain");
+            let w = (ui.available_width() - 96.0).clamp(160.0, 420.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.chain_steps)
                     .hint_text("url>url")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(w),
             );
             if ui.button("Chain").clicked() {
                 self.run_chain();
@@ -232,12 +234,13 @@ impl CamioApp {
              recomputing it from a favicon you already hold pivots straight onto \
              the organisation's other assets. Reads a local file — nothing is sent.",
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Favicon file");
+            let w = (ui.available_width() - 96.0).clamp(160.0, 420.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.favicon_path)
                     .hint_text("/path/to/favicon.ico")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(w),
             );
             if ui.button("Hash").clicked() {
                 self.run_favicon();
@@ -428,7 +431,7 @@ impl CamioApp {
              deterministic from a seed. The same seed always yields the same string, \
              so an identity can be pinned and reproduced. Nothing is sent.",
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Count");
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.ua_count)
@@ -439,7 +442,7 @@ impl CamioApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.ua_seed)
                     .hint_text("blank = one-off")
-                    .desired_width(140.0),
+                    .desired_width(130.0),
             );
             ui.label("Family");
             ui.add(
@@ -466,12 +469,13 @@ impl CamioApp {
                 .desired_width(f32::INFINITY)
                 .desired_rows(5),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("…or a file");
+            let w = (ui.available_width() - 96.0).clamp(160.0, 420.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.captcha_path)
                     .hint_text("/path/to/page.html")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(w),
             );
             if ui.button("Detect").clicked() {
                 self.run_captcha_detect();
@@ -479,12 +483,12 @@ impl CamioApp {
         });
         ui.add_space(6.0);
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Image");
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.captcha_image)
                     .hint_text("/path/to/captcha.png")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(220.0),
             );
             ui.label("Alphabet");
             ui.add(
@@ -517,18 +521,19 @@ impl CamioApp {
                 .desired_width(f32::INFINITY)
                 .desired_rows(5),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("…or a file");
+            let w = (ui.available_width() - 96.0).clamp(160.0, 420.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.pow_path)
                     .hint_text("/path/to/page.html")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(w),
             );
             if ui.button("Detect").clicked() {
                 self.run_pow_detect();
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Server");
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.pow_server)
@@ -539,17 +544,18 @@ impl CamioApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.pow_powered_by)
                     .hint_text("hashcash")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(180.0),
             );
         });
         ui.add_space(6.0);
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Challenge");
+            let w = (ui.available_width() - 160.0).clamp(160.0, 360.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.utility.pow_challenge)
                     .hint_text("the string the nonce is appended to")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(w),
             );
             // Each difficulty step is ~16× the work, so the bound is stated rather
             // than silently imposed: a large number is a long solve on this thread,
@@ -561,7 +567,7 @@ impl CamioApp {
                     .desired_width(60.0),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(
                 &mut self.utility.pow_bits,
                 "leading zero BITS (hashcash/mCaptcha) instead of hex chars (Anubis)",

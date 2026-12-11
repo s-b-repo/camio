@@ -45,7 +45,10 @@ fn partially_encoded_xss(body: &str) -> Option<String> {
     // target that encodes everything correctly would still look partially open.
     // The reflected probe is `XSS_PROBE.len()` bytes long, so a window that long
     // after the marker covers it with room to spare.
-    let end = (start + XSS_MARKER.len() + XSS_PROBE.len() + 8).min(body.len());
+    let mut end = (start + XSS_MARKER.len() + XSS_PROBE.len() + 8).min(body.len());
+    while end > start && !body.is_char_boundary(end) {
+        end -= 1;
+    }
     let span = &body[start..end];
     let survivors: Vec<&str> = ["\"", "'", "<", ">"]
         .into_iter()
