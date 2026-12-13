@@ -1,3 +1,9 @@
+camio (0.8.0-1) kali-dev; urgency=medium
+
+  * Sync with release v0.8.0.
+
+ -- Camio contributors <camio@users.noreply.github.com>  Sun, 13 Dec 2026 07:00:39 +0200
+
 camio (0.7.0-1) kali-dev; urgency=medium
 
   * Initial packaging of Camio: a fingerprint-transparent web security testing
