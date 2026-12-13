@@ -55,7 +55,7 @@ getrandom = "0.3"
 regex = "1.11.1"
 # rusqlite 0.42 pulls libsqlite3-sys 0.39+, which bundles patched SQLite
 # (fixes RUSTSEC-2026-0459 / SQLite CVE-2026-119375).
-rusqlite = { version = "0.42", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 flate2 = "1.0"
 # quick-xml 0.41 fixes the XML-parser DoS advisories RUSTSEC-2026-0194/0195,
 # which matter because camio-import parses untrusted Burp XML.
