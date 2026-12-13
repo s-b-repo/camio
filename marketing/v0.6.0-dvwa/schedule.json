@@ -1,0 +1,133 @@
+{
+  "campaign": "Camio v0.6.0 — DVWA Legal Lab Multi-Platform Launch",
+  "timezone": "Africa/Johannesburg (SAST, UTC+2)",
+  "required_links": {
+    "repository": "https://github.com/s-b-repo/camio",
+    "releases": "https://github.com/s-b-repo/camio/releases",
+    "community": "https://cybersec.org.za"
+  },
+  "audio_track": "I Do Certs (2026 Redux) [yIBbgrzGiO8].mp3",
+  "target_disclaimer": "Damn Vulnerable Web App (DVWA) — deliberately insecure PHP/MySQL web application for legal penetration testing, security training, and learning how to secure web apps (available via VulnHub / Docker).",
+  "slots": [
+    {
+      "id": "ep01-linkedin",
+      "scheduled_sast": "2026-12-03T09:00:00+02:00",
+      "platform": "LinkedIn",
+      "episode": 1,
+      "aspect": "4:5",
+      "video_path": "marketing/v0.6.0-dvwa/videos/linkedin_4x5/01_fingerprint_parity_dvwa.mp4"
+    },
+    {
+      "id": "ep01-x",
+      "scheduled_sast": "2026-12-03T13:00:00+02:00",
+      "platform": "X/Twitter",
+      "episode": 1,
+      "aspect": "16:9",
+      "video_path": "marketing/v0.6.0-dvwa/videos/landscape_16x9/01_fingerprint_parity_dvwa.mp4"
+    },
+    {
+      "id": "ep01-youtube-shorts",
+      "scheduled_sast": "2026-12-03T17:30:00+02:00",
+      "platform": "YouTube Shorts",
+      "episode": 1,
+      "aspect": "9:16",
+      "video_path": "marketing/v0.6.0-dvwa/videos/shorts_9x16/01_fingerprint_parity_dvwa.mp4"
+    },
+    {
+      "id": "ep01-tiktok",
+      "scheduled_sast": "2026-12-04T09:00:00+02:00",
+      "platform": "TikTok",
+      "episode": 1,
+      "aspect": "9:16",
+      "video_path": "marketing/v0.6.0-dvwa/videos/shorts_9x16/01_fingerprint_parity_dvwa.mp4"
+    },
+    {
+      "id": "ep01-ig-reels",
+      "scheduled_sast": "2026-12-04T18:00:00+02:00",
+      "platform": "Instagram Reels",
+      "episode": 1,
+      "aspect": "9:16",
+      "video_path": "marketing/v0.6.0-dvwa/videos/shorts_9x16/01_fingerprint_parity_dvwa.mp4"
+    },
+    {
+      "id": "ep02-linkedin",
+      "scheduled_sast": "2026-12-05T09:00:00+02:00",
+      "platform": "LinkedIn",
+      "episode": 2,
+      "aspect": "4:5",
+      "video_path": "marketing/v0.6.0-dvwa/videos/linkedin_4x5/02_dvwa_sqli_xss_autofuzz.mp4"
+    },
+    {
+      "id": "ep02-x",
+      "scheduled_sast": "2026-12-05T14:00:00+02:00",
+      "platform": "X/Twitter",
+      "episode": 2,
+      "aspect": "16:9",
+      "video_path": "marketing/v0.6.0-dvwa/videos/landscape_16x9/02_dvwa_sqli_xss_autofuzz.mp4"
+    },
+    {
+      "id": "ep02-shorts-reels-tiktok",
+      "scheduled_sast": "2026-12-06T16:00:00+02:00",
+      "platform": "YouTube Shorts / TikTok / Reels",
+      "episode": 2,
+      "aspect": "9:16",
+      "video_path": "marketing/v0.6.0-dvwa/videos/shorts_9x16/02_dvwa_sqli_xss_autofuzz.mp4"
+    },
+    {
+      "id": "reddit-technical",
+      "scheduled_sast": "2026-12-07T09:00:00+02:00",
+      "platform": "Reddit (r/netsecstudents, r/bugbounty)",
+      "episode": 2,
+      "aspect": "16:9",
+      "video_path": "marketing/v0.6.0-dvwa/videos/landscape_16x9/02_dvwa_sqli_xss_autofuzz.mp4"
+    },
+    {
+      "id": "ep03-linkedin",
+      "scheduled_sast": "2026-12-08T09:00:00+02:00",
+      "platform": "LinkedIn",
+      "episode": 3,
+      "aspect": "4:5",
+      "video_path": "marketing/v0.6.0-dvwa/videos/linkedin_4x5/03_repeater_auth_macros.mp4"
+    },
+    {
+      "id": "ep03-vertical",
+      "scheduled_sast": "2026-12-08T17:30:00+02:00",
+      "platform": "YouTube Shorts / TikTok / Reels",
+      "episode": 3,
+      "aspect": "9:16",
+      "video_path": "marketing/v0.6.0-dvwa/videos/shorts_9x16/03_repeater_auth_macros.mp4"
+    },
+    {
+      "id": "ep04-linkedin",
+      "scheduled_sast": "2026-12-10T09:00:00+02:00",
+      "platform": "LinkedIn",
+      "episode": 4,
+      "aspect": "4:5",
+      "video_path": "marketing/v0.6.0-dvwa/videos/linkedin_4x5/04_ai_copilot_attack_chains.mp4"
+    },
+    {
+      "id": "ep04-x-mastodon",
+      "scheduled_sast": "2026-12-10T13:30:00+02:00",
+      "platform": "X/Twitter & Mastodon (infosec.exchange)",
+      "episode": 4,
+      "aspect": "16:9",
+      "video_path": "marketing/v0.6.0-dvwa/videos/landscape_16x9/04_ai_copilot_attack_chains.mp4"
+    },
+    {
+      "id": "ep05-linkedin",
+      "scheduled_sast": "2026-12-12T09:00:00+02:00",
+      "platform": "LinkedIn",
+      "episode": 5,
+      "aspect": "4:5",
+      "video_path": "marketing/v0.6.0-dvwa/videos/linkedin_4x5/05_team_p2p_sync_reports.mp4"
+    },
+    {
+      "id": "ep05-vertical",
+      "scheduled_sast": "2026-12-12T17:00:00+02:00",
+      "platform": "YouTube Shorts / TikTok / Reels",
+      "episode": 5,
+      "aspect": "9:16",
+      "video_path": "marketing/v0.6.0-dvwa/videos/shorts_9x16/05_team_p2p_sync_reports.mp4"
+    }
+  ]
+}

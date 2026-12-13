@@ -1,24 +1,105 @@
 #!/usr/bin/make -f
-# Build Camio's `camio` binary with cargo and install it with the man page and
-# desktop entry. For a network-isolated Debian/Kali build, vendor the crates
-# first (`cargo vendor` + a .cargo/config.toml) or build in an environment with
-# registry access; see docs/KALI_SUBMISSION.md.
+# Debian/Kali packaging rules for Camio.
+#
+# Two binary packages are produced:
+#   camio      — the CLI (and its MCP server): the whole engine, no GUI deps
+#   camio-gui  — the native desktop workbench (`camio-app`, an egui binary)
+#
+# The split exists because the two have very different *runtime* dependency
+# surfaces: a Kali host that only needs the CLI/MCP should not pull in a
+# Wayland/X11 stack and a desktop session. Both are built from one source
+# package and one workspace build, so they cannot drift apart — which is why
+# the display build-deps sit in the source stanza rather than being split.
+#
+# Both packages are always built. (A build profile to skip `camio-gui` was
+# tried and removed: skipping its *install* left an empty package that still
+# shipped the menu entry and man page for a binary that was not there, which
+# is worse than building it.)
+#
+# ## Offline (buildd) builds
+# Debian and Kali buildds are network-isolated, and `cargo build` wants
+# crates.io. The intended source package therefore carries a vendored crate
+# tree. Generate it with:
+#
+#     cargo vendor --versioned-dirs vendor
+#
+# which writes `vendor/` *and* the `.cargo/config.toml` that points cargo at it
+# (ship both inside the source tarball). Cargo reads that config on its own, so
+# `--offline` is added only to make the isolation explicit rather than implicit.
+#
+# The signal is the *config file*, not the directory: this repository already
+# ships a `vendor/` directory meaning something else entirely (the Camoufox
+# engine download, `vendor/camoufox/`). Detecting on the directory forced
+# `--offline` with no crates vendored in it and broke every build.
+
+CARGO_HOME := $(CURDIR)/debian/.cargo
+export CARGO_HOME
+
+CARGO_CONFIG := $(firstword $(wildcard $(CURDIR)/.cargo/config.toml $(CURDIR)/.cargo/config))
+
+ifeq ($(CARGO_CONFIG),)
+# Registry build: fine wherever crates.io is reachable, and it fails loudly
+# (rather than silently offline) on a buildd that has no vendored tree.
+CARGO_NET_FLAGS :=
+CARGO_NET_NOTE := (crates from the registry — for a network-isolated buildd, run \`cargo vendor\` first)
+else
+CARGO_NET_FLAGS := --offline
+CARGO_NET_NOTE := (vendored crates)
+endif
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
-export CARGO_HOME = $(CURDIR)/debian/.cargo
+# Cargo needs a writable HOME for its registry/cache even when vendored, and a
+# buildd gives the package no writable home by default.
+export CARGO_NET_GIT_FETCH_WITH_CLI = true
 
 %:
 	dh $@
 
+# --- build ---------------------------------------------------------------
+# `--all-features` deliberately: every optional capability ships, and a feature
+# that only builds with a flag is a feature nobody gets. `dh-cargo` would
+# normally own this, but the workspace builds one binary per crate and the two
+# packages share a single compile, so the explicit invocation is cheaper and
+# keeps the binary split visible here.
 override_dh_auto_build:
-	cargo build --release --locked --package camio-cli
+	@echo "camio: building with cargo $(CARGO_NET_NOTE)"
+	# One build, both binaries: they share the workspace crates, so building
+	# them separately would compile those crates twice.
+	cargo build --release --locked --workspace $(CARGO_NET_FLAGS) \
+		--package camio-cli --package camio-app
 
+# --- tests ---------------------------------------------------------------
+# The workspace test suite is *not* run at package-build time, on purpose:
+# several tests bind ephemeral loopback ports to boot a real server, and a
+# buildd that is mid-way through isolated builds (or shares its network
+# namespace) is exactly the environment where a port bind flakes for reasons
+# that have nothing to do with the code. CI runs the full suite on every push
+# and every tag instead — see .github/workflows/ci.yml — so coverage does not
+# depend on the package build.
+#
+# Opt back in with `DEB_BUILD_OPTIONS=test`.
 override_dh_auto_test:
-	cargo test --release --locked --workspace
+	@echo "camio: skipping the test suite at package-build time (CI runs it; DEB_BUILD_OPTIONS=test to override)"
+ifeq ($(filter test,$(DEB_BUILD_OPTIONS)),test)
+	cargo test --release --locked --workspace $(CARGO_NET_FLAGS)
+endif
 
+# --- install -------------------------------------------------------------
+# Each binary is installed by the package that ships it, so `camio-gui` can be
+# removed on a headless host without taking the CLI with it.
 override_dh_auto_install:
-	install -D -m 0755 target/release/camio debian/camio/usr/bin/camio
+	install -D -m 0755 target/release/camio \
+		debian/camio/usr/bin/camio
+	install -D -m 0755 target/release/camio-app \
+		debian/camio-gui/usr/bin/camio-app
+	# The hicolor icon the .desktop entry names (`Icon=camio`). Installed
+	# under that exact name so the menu entry resolves it; a mismatched name
+	# leaves a broken-image icon in the menu, which desktop-file-validate
+	# does not catch.
+	install -D -m 0644 browser/branding/camio-logo.svg \
+		debian/camio-gui/usr/share/icons/hicolor/scalable/apps/camio.svg
 
+# --- clean ---------------------------------------------------------------
 override_dh_auto_clean:
 	cargo clean || true
-	rm -rf debian/.cargo
+	rm -rf debian/.cargo debian/vendor

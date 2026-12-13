@@ -17,6 +17,7 @@ impersonate = ["dep:wreq", "dep:wreq-util", "dep:tokio", "dep:futures-util"]
 [dependencies]
 camio-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 # `wreq` (formerly `rquest`) is the BoringSSL-based impersonating HTTP client the
 # plan names (§6.2: "a BoringSSL-based HTTP client (e.g. the `rquest` crate /

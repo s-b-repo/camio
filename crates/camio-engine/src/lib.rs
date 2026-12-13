@@ -18,9 +18,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
+/// WebDriver BiDi network-capture codec for the managed browser (plan §5, F05).
+pub mod bidi;
+
+/// Standalone Camio Browser rebranding helper (stylesheets, autoconfig, manifests).
+pub mod rebrand;
+
+/// Minimal RFC 6455 WebSocket client transport for the BiDi session (F05).
+pub mod ws;
+
 /// The pinned Camoufox release Camio is built and tested against. Bump this in
 /// lock-step with `camio_core::ALIGNED_FIREFOX_MAJOR`.
-pub const PINNED_VERSION: &str = "158.0.1-beta.41";
+pub const PINNED_VERSION: &str = camio_core::PINNED_CAMOUFOX_VERSION;
 
 /// Build the release asset name for the current platform/arch.
 pub fn asset_name() -> Result<String> {
@@ -62,6 +71,7 @@ pub fn unpack(zip_path: &Path, dest: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
 
     let mut total: u64 = 0;
+    let mut actual_total: u64 = 0;
     for i in 0..archive.len() {
         if i >= MAX_UNPACK_ENTRIES {
             bail!("archive has more than {MAX_UNPACK_ENTRIES} entries; refusing to unpack");
@@ -72,7 +82,8 @@ pub fn unpack(zip_path: &Path, dest: &Path) -> Result<PathBuf> {
             continue;
         };
         // The declared size bounds this entry, and the running total bounds the
-        // archive, before anything is written.
+        // archive, before anything is written; the actual copy below also caps
+        // decompressed bytes so a forged zip header cannot bypass the limit.
         let declared = entry.size();
         total = total
             .checked_add(declared)
@@ -89,9 +100,19 @@ pub fn unpack(zip_path: &Path, dest: &Path) -> Result<PathBuf> {
         if let Some(parent) = out.parent() {
             fs::create_dir_all(parent)?;
         }
+        let remaining = MAX_UNPACKED_BYTES.saturating_sub(actual_total);
         let mut out_file =
             fs::File::create(&out).with_context(|| format!("writing {}", out.display()))?;
-        io::copy(&mut entry, &mut out_file)?;
+        let written = io::copy(
+            &mut io::Read::take(&mut entry, remaining + 1),
+            &mut out_file,
+        )?;
+        if written > remaining {
+            drop(out_file);
+            let _ = fs::remove_file(&out); // audit-allow: B5 — best-effort cleanup on bomb abort
+            bail!("archive expanded past the {MAX_UNPACKED_BYTES}-byte limit");
+        }
+        actual_total += written;
 
         // Preserve the executable bit from the archive on unix, but never
         // setuid/setgid: an engine install must not gain privileges the
@@ -125,7 +146,13 @@ pub fn locate_binary(root: &Path) -> Option<PathBuf> {
         // the whole search and make a valid install look "not found".
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(_) => return None,
+            // Distinguish "not installed" from "installed but unreadable": the
+            // second is a permissions problem the operator can fix.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("camio: reading {}: {e}", dir.display());
+                return None;
+            }
         };
         let mut subdirs = Vec::new();
         for entry in entries.flatten() {
@@ -159,7 +186,8 @@ fn ensure_executable(bin: &Path) -> Result<()> {
         perms.set_mode(perms.mode() | 0o755);
         fs::set_permissions(bin, perms)?;
     }
-    let _ = bin;
+    // Only the mode bits matter on unix; on other platforms the binary path is
+    // not needed at all.
     Ok(())
 }
 
@@ -205,13 +233,53 @@ pub struct LaunchOptions {
     pub headless: bool,
     /// If true, build the command but do not spawn (for inspection/tests).
     pub dry_run: bool,
+    /// Enable the WebDriver BiDi remote agent on this loopback port so Camio can
+    /// connect and capture/intercept traffic (plan §5, F05). `None` leaves it off.
+    pub remote_debugging_port: Option<u16>,
+    /// Open the initial URL in a kiosk-style app window rather than a normal
+    /// browsing window. Used by `camio app`, which wraps the local workbench UI
+    /// in a native-feeling window with no browser chrome.
+    pub app_window: bool,
 }
+
+/// Environment variables the launched browser is allowed to inherit.
+///
+/// A browser needs very little from the process that starts it, and everything
+/// else it inherits is a secret it did not ask for. The list is therefore an
+/// allowlist, not a blocklist — see [`Camoufox::build_command`].
+///
+/// `HOME` is the browser's own profile root, `PATH` lets it spawn helper
+/// processes, `DISPLAY`/`WAYLAND_DISPLAY` put it on the operator's screen, and
+/// `XDG_*` are how it finds its session, runtime and data directories.
+pub const BROWSER_ENV_PASSTHROUGH: &[&str] = &[
+    "HOME",
+    "PATH",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_SESSION_TYPE",
+    "LANG",
+    "LC_ALL",
+];
 
 /// A located Camoufox installation.
 #[derive(Debug, Clone)]
 pub struct Camoufox {
     pub binary: PathBuf,
 }
+
+/// Candidate Firefox-family binaries checked on `PATH` when the pinned
+/// `install_root` has no vendored binary unpacked.
+pub const SYSTEM_BROWSER_CANDIDATES: &[&str] = &[
+    "camio-browser",
+    "librewolf",
+    "camoufox",
+    "camoufox-bin",
+    "firefox",
+];
 
 impl Camoufox {
     /// Locate an already-unpacked Camoufox under `install_root`.
@@ -225,13 +293,47 @@ impl Camoufox {
         Ok(Camoufox { binary })
     }
 
-    /// Prepare a profile directory by writing the fingerprint policy's `user.js`.
+    /// Locate the browser under `install_root`, falling back to compatible
+    /// system Firefox-family binaries (`camio-browser`, `librewolf`, `camoufox`,
+    /// `firefox`) on `PATH`.
+    pub fn find_or_system(install_root: &Path) -> Result<Self> {
+        if let Some(binary) = locate_binary(install_root) {
+            return Ok(Camoufox { binary });
+        }
+        if let Some(paths) = std::env::var_os("PATH") {
+            for name in SYSTEM_BROWSER_CANDIDATES {
+                for dir in std::env::split_paths(&paths) {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Ok(Camoufox { binary: cand });
+                    }
+                }
+            }
+        }
+        bail!(
+            "no Camio Browser / LibreWolf / Camoufox / Firefox binary found under {} or on PATH",
+            install_root.display()
+        )
+    }
+
+    /// Prepare a profile directory by writing the fingerprint policy's `user.js`
+    /// plus Sentinel Blue `chrome/userChrome.css` and `chrome/userContent.css`.
     pub fn prepare_profile(&self, profile_dir: &Path, profile: &FingerprintProfile) -> Result<()> {
         fs::create_dir_all(profile_dir)
             .with_context(|| format!("creating profile dir {}", profile_dir.display()))?;
-        let user_js = profile_dir.join("user.js");
-        fs::write(&user_js, profile.to_user_js())
-            .with_context(|| format!("writing {}", user_js.display()))?;
+        let mut user_js = profile.to_user_js();
+        user_js.push_str(
+            "\nuser_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", true);\n",
+        );
+        let user_js_path = profile_dir.join("user.js");
+        fs::write(&user_js_path, user_js)
+            .with_context(|| format!("writing {}", user_js_path.display()))?;
+        let chrome = profile_dir.join("chrome");
+        fs::create_dir_all(&chrome).with_context(|| format!("creating {}", chrome.display()))?;
+        fs::write(chrome.join("userChrome.css"), rebrand::USER_CHROME_CSS)
+            .with_context(|| format!("writing {}", chrome.join("userChrome.css").display()))?;
+        fs::write(chrome.join("userContent.css"), rebrand::USER_CONTENT_CSS)
+            .with_context(|| format!("writing {}", chrome.join("userContent.css").display()))?;
         Ok(())
     }
 
@@ -250,6 +352,17 @@ impl Camoufox {
         if opts.headless {
             cmd.arg("-headless");
         }
+        if opts.app_window {
+            // Firefox/Camoufox kiosk mode: one full-window URL, no chrome. This
+            // is what makes the local workbench feel like a desktop app rather
+            // than a tab.
+            cmd.arg("-kiosk");
+        }
+        if let Some(port) = opts.remote_debugging_port {
+            // Firefox/Camoufox remote agent: serves WebDriver BiDi on loopback
+            // at ws://127.0.0.1:<port>/session for Camio's capture transport.
+            cmd.arg("-remote-debugging-port").arg(port.to_string());
+        }
         if let Some(url) = &opts.url {
             cmd.arg(url);
         }
@@ -260,6 +373,42 @@ impl Camoufox {
         }
         // Timezone also via TZ so OS-level calls agree with the persona.
         cmd.env("TZ", &profile.persona.timezone);
+        // The browser is handed an explicit environment, not the parent's.
+        //
+        // It inherited everything: an AI provider key, `HTTPS_PROXY` /
+        // `ALL_PROXY` credentials, CI tokens, `SSH_AUTH_SOCK` — all of it
+        // reaching the process that will render untrusted pages and run any
+        // extension the profile carries. That is a secret-exposure path that
+        // exists only because nobody wrote it down: nothing the browser needs
+        // comes from the operator's shell.
+        //
+        // The passthrough list is what a browser actually needs to *display*
+        // (HOME for its own profile root, PATH to find its child processes,
+        // DISPLAY/WAYLAND_DISPLAY and XDG_* for the window) plus the persona's
+        // TZ. Everything else — every credential-shaped variable — is dropped.
+        for name in BROWSER_ENV_PASSTHROUGH {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd.env_remove("CAMIO_AI_KEY");
+        cmd.env_remove("CAMIO_BACKUP_PASSPHRASE");
+        cmd.env_remove("CAMIO_TEAM_SECRET");
+        cmd.env_remove("CAMIO_PRO_LICENSE");
+        // An upstream proxy's credentials are the operator's egress choice, so
+        // `HTTP_PROXY`/`ALL_PROXY` are *not* in the passthrough list above —
+        // silently rerouting the browser's traffic through a credential-bearing
+        // proxy is exactly the kind of indirect leak this prevents.
+        for proxy_var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(proxy_var);
+        }
         cmd
     }
 
@@ -321,5 +470,29 @@ mod tests {
         assert!(envs
             .iter()
             .any(|(k, _)| k.to_string_lossy().starts_with("CAMOU_CONFIG_")));
+    }
+
+    #[test]
+    fn remote_debugging_port_adds_the_remote_agent_flag() {
+        let cam = Camoufox {
+            binary: PathBuf::from("/nonexistent/camoufox"),
+        };
+        let prof = FingerprintProfile::new("t", PINNED_VERSION);
+        let opts = LaunchOptions {
+            remote_debugging_port: Some(9222),
+            ..LaunchOptions::default()
+        };
+        let cmd = cam.build_command(&std::env::temp_dir(), &prof, &opts);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "-remote-debugging-port"));
+        assert!(args.iter().any(|a| a == "9222"));
+        // Off by default (no flag).
+        let plain = cam.build_command(&std::env::temp_dir(), &prof, &LaunchOptions::default());
+        assert!(!plain
+            .get_args()
+            .any(|a| a.to_string_lossy() == "-remote-debugging-port"));
     }
 }

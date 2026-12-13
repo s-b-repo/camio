@@ -63,7 +63,7 @@ use camio_core::{
     PolicyOutcome, RateLimiter, RuleSet, Scope, ScopeDecision, Source,
 };
 use http1::{
-    absolute_url, is_websocket_upgrade, reconstruct_upgrade_request, split_authority,
+    absolute_url, is_websocket_upgrade, reconstruct_edited_upgrade_request, split_authority,
     to_http_request, write_response, Conn, RequestHead,
 };
 use std::io::{self, Read, Write};
@@ -131,8 +131,13 @@ impl Forwarder for RateLimitedForwarder {
 /// Proxy configuration. Scope, policy, and Match & Replace are the shared Camio
 /// types; the proxy adds only wire limits and the TLS-interception toggle.
 pub struct ProxyConfig {
-    /// Shared scope decision path (SSRF guard included).
+    /// Shared scope decision path (SSRF guard included). Used when
+    /// [`live_scope`](Self::live_scope) is `None`.
     pub scope: Scope,
+    /// Optional live scope updated at runtime (e.g. from `ScopeLive::shared_scope`).
+    /// When set, every request and tunnel decision consults this live scope so
+    /// rules added, toggled, or removed in the UI take effect immediately.
+    pub live_scope: Option<Arc<std::sync::RwLock<Scope>>>,
     /// Shared authorization policy.
     pub policy: Policy,
     /// Match & Replace rules applied in-flight.
@@ -168,10 +173,37 @@ pub struct ProxyConfig {
     pub browser_is_confirmation: bool,
 }
 
+impl ProxyConfig {
+    fn decide_scope(&self, ex: &HttpExchange) -> ScopeDecision {
+        if let Some(live) = self.live_scope.as_ref() {
+            let guard = match live.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.decide(ex)
+        } else {
+            self.scope.decide(ex)
+        }
+    }
+
+    fn scope_guard_flags(&self) -> (bool, bool) {
+        if let Some(live) = self.live_scope.as_ref() {
+            let guard = match live.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            (guard.allow_private, guard.allow_metadata)
+        } else {
+            (self.scope.allow_private, self.scope.allow_metadata)
+        }
+    }
+}
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         ProxyConfig {
             scope: Scope::new(),
+            live_scope: None,
             policy: Policy::safe(),
             rules: RuleSet::new(),
             tls_intercept: false,
@@ -267,14 +299,19 @@ impl ProxyServer {
         // connections are handed to a fixed pool and the rest wait briefly.
         let workers = self.config.max_connections.clamp(1, 512);
         if polling {
-            let _ = listener.set_nonblocking(true);
+            // A listener that stays blocking leaves the accept loop stalled on
+            // `accept`, ignoring the shutdown flag forever: an operator-visible
+            // difference from "the proxy stopped", not a peer hang-up.
+            if let Err(e) = listener.set_nonblocking(true) {
+                camio_core::note_failure("could not set the proxy listener nonblocking", e);
+            }
         }
         let (tx, rx) = std::sync::mpsc::channel::<TcpStream>();
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
         for id in 0..workers {
             let server = self.clone();
             let rx = rx.clone();
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name(format!("camio-proxy-{id}"))
                 .spawn(move || loop {
                     // Block for the next connection; a poisoned receiver ends
@@ -291,6 +328,11 @@ impl ProxyServer {
                     };
                     server.handle_conn(stream);
                 });
+            // A failed spawn silently shrinks the worker pool: no one can see
+            // that the proxy is serving on fewer threads than configured.
+            if let Err(e) = spawned {
+                camio_core::note_failure(&format!("could not spawn proxy worker {id}"), e);
+            }
         }
         loop {
             if let Some(flag) = &shutdown {
@@ -300,12 +342,16 @@ impl ProxyServer {
             }
             match listener.accept() {
                 Ok((stream, _)) => {
-                    // Accepted sockets are used with blocking reads.
-                    let _ = stream.set_nonblocking(false);
+                    // Accepted sockets are used with blocking reads; if this
+                    // fails the worker replies with an error to that one
+                    // connection, per connection rather than per request.
+                    camio_core::expected(stream.set_nonblocking(false));
                     // If the pool is saturated the accept still lands in the
                     // queue (channel is unbounded), so no connection is dropped;
-                    // the workers drain it in order.
-                    let _ = tx.send(stream);
+                    // the workers drain it in order. `send` only fails when
+                    // every worker has exited (poisoned receiver), which
+                    // retires the connection along with them.
+                    camio_core::expected(tx.send(stream));
                 }
                 Err(ref e) if polling && e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(50));
@@ -329,10 +375,13 @@ impl ProxyServer {
     /// Handle one TCP connection: a run of plain-HTTP proxy requests, or a single
     /// CONNECT that takes over the socket.
     fn handle_conn(self: &Arc<Self>, stream: TcpStream) {
-        let _ = stream.set_read_timeout(self.config.read_timeout);
+        // The idle keep-alive timeout is best-effort on a per-connection socket: if
+        // it cannot be set the connection blocks until the client sends or closes.
+        camio_core::expected(stream.set_read_timeout(self.config.read_timeout));
         let mut conn = Conn::new(stream);
-        // Prime the first bytes so the preface check sees them.
-        let _ = conn.prime();
+        // Prime the first bytes so the preface check sees them. A closed or
+        // reset client is the normal case (`read` below reports the same).
+        camio_core::expected(conn.prime());
         // HTTP/2 with prior knowledge cannot be intercepted as HTTP/1.1 (the
         // intercepted path is HTTP/1.1 by design; the HTTP/2 fingerprint is
         // reproduced by the matched engine toward the target). Say so instead
@@ -343,7 +392,9 @@ impl ProxyServer {
                 "Camio proxy: HTTP/2 (prior knowledge) is not intercepted. \
                  Use an HTTP/1.1 client, or exclude this host from interception to relay it.",
             );
-            let _ = write_response(conn.stream_mut(), &resp, false);
+            // The client asked for something we cannot serve; if it already
+            // closed the socket the synthetic reply is lost, nothing to log.
+            camio_core::expected(write_response(conn.stream_mut(), &resp, false));
             self.capture(
                 &HttpRequest::get("http://h2-prior-knowledge.invalid/"),
                 Some(&resp),
@@ -406,7 +457,7 @@ impl ProxyServer {
 
         // Shared scope + policy decision.
         let probe = HttpExchange::new(request.clone(), Source::Proxy);
-        let decision = self.config.scope.decide(&probe);
+        let decision = self.config.decide_scope(&probe);
         let gate = self.config.policy.gate(
             ActionClass::Mutating,
             decision,
@@ -440,7 +491,7 @@ impl ProxyServer {
         // Without this, the queue (whose URL field is editable in the app)
         // bypasses the SSRF guard that the un-edited path enforces.
         let edited = HttpExchange::new(request.clone(), Source::Proxy);
-        let edited_decision = self.config.scope.decide(&edited);
+        let edited_decision = self.config.decide_scope(&edited);
         let edited_gate = self.config.policy.gate(
             ActionClass::Mutating,
             edited_decision,
@@ -507,13 +558,50 @@ impl ProxyServer {
         // Decide scope against the https origin.
         let probe_url = format!("https://{authority}/");
         let probe = HttpExchange::new(HttpRequest::get(&probe_url), Source::Proxy);
-        let decision = self.config.scope.decide(&probe);
+        let decision = self.config.decide_scope(&probe);
+        // The policy gate the CONNECT path was missing.
+        //
+        // `process_request` and `handle_ws_upgrade` both gate
+        // `policy.gate(Mutating, decision, browser_is_confirmation)`, and the
+        // config comment says a proxied send is "refused until confirmation is
+        // granted". CONNECT only ran the scope decision, so under
+        // `require_confirmation: true` every plain-HTTP request got a 403 while
+        // a CONNECT tunnel — the most sensitive egress path, and the one that
+        // carries intercepted HTTPS plaintext — was still established and
+        // blind-relayed.
+        let gate = self.config.policy.gate(
+            ActionClass::Mutating,
+            decision,
+            self.config.browser_is_confirmation,
+        );
+        if !matches!(gate, PolicyOutcome::Allow) {
+            let reason = match &gate {
+                PolicyOutcome::Deny(r) => r.clone(),
+                PolicyOutcome::NeedsConfirmation(r) => r.clone(),
+                PolicyOutcome::Allow => unreachable!("the arm above matched Allow"),
+            };
+            // A refused CONNECT is still traffic: capture it like the
+            // out-of-scope branch does, so the attempt is auditable.
+            self.capture_connect(&authority, decision);
+            let (mut stream, _leftover) = conn.into_parts();
+            camio_core::expected(write_connect_status(
+                &mut stream,
+                403,
+                &format!("Camio proxy: CONNECT refused ({reason})"),
+            ));
+            return;
+        }
 
         let (mut stream, leftover) = conn.into_parts();
 
         if !decision.is_sendable() {
-            let _ =
-                write_connect_status(&mut stream, 403, "Camio proxy: CONNECT target out of scope");
+            // The refused client commonly hangs up before reading: the refusal
+            // is already captured, so a failed reply is expected.
+            camio_core::expected(write_connect_status(
+                &mut stream,
+                403,
+                "Camio proxy: CONNECT target out of scope",
+            ));
             self.capture_connect(&authority, decision);
             return;
         }
@@ -534,13 +622,15 @@ impl ProxyServer {
         if write_connect_established(&mut stream).is_err() {
             return;
         }
+        let (allow_private, allow_metadata) = self.config.scope_guard_flags();
         blind_relay(
             stream,
             leftover,
             &connect_host,
             port,
-            self.config.read_timeout,
             &self.config.upstream,
+            allow_private,
+            allow_metadata,
         );
     }
 
@@ -556,17 +646,27 @@ impl ProxyServer {
     ) {
         let config = match ca.server_config(host) {
             Ok(c) => c,
-            Err(_) => return,
+            // The client is told the tunnel is up and then sees nothing, so an
+            // unlogged failure here presents as "the proxy silently stopped
+            // intercepting this host" with no clue why.
+            Err(e) => {
+                camio_core::note_failure("minting a leaf certificate", e);
+                return;
+            }
         };
         let server_conn = match rustls::ServerConnection::new(config) {
             Ok(c) => c,
-            Err(_) => return,
+            Err(e) => {
+                camio_core::note_failure("starting the TLS acceptor", e);
+                return;
+            }
         };
         // Any bytes already read past the CONNECT head must be replayed into the
         // TLS state machine first.
         let prefixed = PrefixedStream::new(leftover, stream);
         let tls = rustls::StreamOwned::new(server_conn, prefixed);
         let mut conn = Conn::new(tls);
+        camio_core::expected(conn.prime());
         if http1::is_http2_preface(conn.peek()) {
             let resp = synthetic(
                 501,
@@ -576,10 +676,11 @@ impl ProxyServer {
             let probe = HttpRequest::get(format!("https://{authority}/"));
             let decision = self
                 .config
-                .scope
-                .decide(&HttpExchange::new(probe.clone(), Source::Proxy));
+                .decide_scope(&HttpExchange::new(probe.clone(), Source::Proxy));
             self.capture(&probe, Some(&resp), decision, None, None);
-            let _ = write_response(conn.stream_mut(), &resp, false);
+            // Synthetic reply to a client that asked for an unimplemented
+            // protocol: a hung-up peer is the expected failure.
+            camio_core::expected(write_response(conn.stream_mut(), &resp, false));
             return;
         }
         loop {
@@ -601,10 +702,12 @@ impl ProxyServer {
                 if let Some(url) = absolute_url(&head, Some(authority)) {
                     let request = to_http_request(&head, body, url);
                     let probe = HttpExchange::new(request.clone(), Source::Proxy);
-                    let decision = self.config.scope.decide(&probe);
+                    let decision = self.config.decide_scope(&probe);
                     self.capture(&request, Some(&resp), decision, None, None);
                 }
-                let _ = write_response(conn.stream_mut(), &resp, false);
+                // Reply is best-effort: a peer that dropped a WebSocket upgrade
+                // it knows will be refused is still expected behaviour.
+                camio_core::expected(write_response(conn.stream_mut(), &resp, false));
                 return;
             }
             let keep_alive = wants_keep_alive(&head);
@@ -625,10 +728,14 @@ impl ProxyServer {
             None => return,
         };
         // Canonical request for scope + capture (hop-by-hop stripped); the raw
-        // upstream bytes below preserve the upgrade headers.
-        let mut request = to_http_request(head, body.clone(), url);
+        // upstream bytes below preserve the upgrade headers while reflecting any
+        // Match & Replace rewrites.
+        let mut request = to_http_request(head, body, url);
+        // Outbound Match & Replace runs before scope so a rewrite cannot smuggle
+        // past the scope gate.
+        self.config.rules.apply_to_request(&mut request);
         let probe = HttpExchange::new(request.clone(), Source::Proxy);
-        let decision = self.config.scope.decide(&probe);
+        let decision = self.config.decide_scope(&probe);
         let gate = self.config.policy.gate(
             ActionClass::Mutating,
             decision,
@@ -644,7 +751,9 @@ impl ProxyServer {
                 403
             };
             let resp = synthetic(status, "Camio proxy refused the WebSocket (out of scope)");
-            let _ = write_response(&mut client, &resp, false);
+            // A client refused here routinely closes without reading the
+            // reply; the refusal is already captured above.
+            camio_core::expected(write_response(&mut client, &resp, false));
             self.capture(&request, Some(&resp), decision, None, None);
             return;
         }
@@ -662,7 +771,9 @@ impl ProxyServer {
                 "Camio proxy: a TLS WebSocket upgrade is blind-relayed, not intercepted. \
                  Exclude this host from --tls-intercept to relay it fingerprint-true.",
             );
-            let _ = write_response(&mut client, &resp, false);
+            // A TLS upgrade cannot be rebuilt in the clear, so the handshake is
+            // refused; the peer closing before reading that is expected.
+            camio_core::expected(write_response(&mut client, &resp, false));
             self.capture(&request, Some(&resp), decision, None, None);
             return;
         }
@@ -676,10 +787,6 @@ impl ProxyServer {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-
-        // Match & Replace applies to the handshake exactly as it does to an
-        // ordinary request (the documented rules must not silently stop here).
-        self.config.rules.apply_to_request(&mut request);
 
         // Record the handshake as a metadata-only observation.
         let mut ex = HttpExchange::new(request.clone(), Source::Proxy);
@@ -699,7 +806,9 @@ impl ProxyServer {
                             429,
                             "Camio proxy: WebSocket handshake rate-limited (retry shortly)",
                         );
-                        let _ = write_response(&mut client, &resp, false);
+                        // A rate-limited handshake is expected to be retried; the client often
+                        // closes before reading the 429, so the reply is best-effort.
+                        camio_core::expected(write_response(&mut client, &resp, false));
                         self.capture(&request, Some(&resp), decision, None, None);
                         return;
                     }
@@ -708,19 +817,22 @@ impl ProxyServer {
             }
         }
 
+        let (allow_private, allow_metadata) = self.config.scope_guard_flags();
         let upstream = guarded_connect(
             &connect_host,
             port,
-            self.config.scope.allow_private,
-            self.config.scope.allow_metadata,
+            allow_private,
+            allow_metadata,
             &self.config.upstream,
         );
         let Some(upstream) = upstream else {
             let resp = synthetic(502, "Camio proxy: WebSocket upstream connect failed");
-            let _ = write_response(&mut client, &resp, false);
+            // The client is still waiting for an answer; if it has gone the
+            // refusal cannot be delivered, which is the expected failure.
+            camio_core::expected(write_response(&mut client, &resp, false));
             return;
         };
-        let raw = reconstruct_upgrade_request(head, &body);
+        let raw = reconstruct_edited_upgrade_request(head, &request);
         if (&upstream).write_all(&raw).is_err() {
             return;
         }
@@ -750,9 +862,6 @@ impl ProxyServer {
         upstream: TcpStream,
         editor: Arc<dyn ws::FrameEditor>,
     ) {
-        let _ = client.set_read_timeout(None);
-        let _ = upstream.set_read_timeout(None);
-
         let (mut client_r, mut client_w) = match (client.try_clone(), client) {
             (Ok(r), w) => (r, w),
             _ => return,
@@ -764,12 +873,35 @@ impl ProxyServer {
 
         let editor_c2u = editor.clone();
         let c2u = std::thread::spawn(move || {
-            pump_frames(&mut client_r, &mut up_w, editor_c2u.as_ref(), false);
-            let _ = up_w.shutdown(std::net::Shutdown::Write);
+            pump_frames(
+                &mut client_r,
+                &mut up_w,
+                editor_c2u.as_ref(),
+                false,
+                RELAY_IDLE_TIMEOUT,
+            );
+            // Half-close the direction that just ended; the peer closing it
+            // first (the usual case) is an expected failure.
+            camio_core::expected(up_w.shutdown(std::net::Shutdown::Write));
         });
-        pump_frames(&mut up_r, &mut client_w, editor.as_ref(), true);
-        let _ = client_w.shutdown(std::net::Shutdown::Write);
-        let _ = c2u.join();
+        pump_frames(
+            &mut up_r,
+            &mut client_w,
+            editor.as_ref(),
+            true,
+            RELAY_IDLE_TIMEOUT,
+        );
+        // Half-close the direction that just ended; the peer closing it first
+        // (the usual case) is an expected failure.
+        camio_core::expected(client_w.shutdown(std::net::Shutdown::Write));
+        // The pump thread only exits when a peer closes; a panic in it is a
+        // real bug worth reporting rather than swallowing.
+        if let Err(panic) = c2u.join() {
+            camio_core::note_failure(
+                "the ws relay pump thread panicked",
+                camio_core::describe_panic(panic),
+            );
+        }
     }
 
     /// Capture a completed/refused exchange with a synthetic or real response.
@@ -853,7 +985,14 @@ impl ProxyHandle {
     pub fn stop_and_join(mut self) {
         self.shutdown.store(true, Ordering::Release);
         if let Some(join) = self.join.take() {
-            let _ = join.join();
+            // A panicked accept thread is a real bug: the proxy was running
+            // and silently stopped serving, which must not be invisible.
+            if let Err(panic) = join.join() {
+                camio_core::note_failure(
+                    "the proxy accept thread panicked",
+                    camio_core::describe_panic(panic),
+                );
+            }
         }
     }
 }
@@ -960,8 +1099,7 @@ fn guarded_connect(
         return upstream.connect(host, port).ok();
     }
     let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
-    let chosen = select_guarded_addr(&addrs, allow_private, allow_metadata)
-        .or_else(|| addrs.first().copied())?;
+    let chosen = select_guarded_addr(&addrs, allow_private, allow_metadata)?;
     TcpStream::connect(chosen).ok()
 }
 
@@ -970,35 +1108,61 @@ fn blind_relay(
     leftover: Vec<u8>,
     host: &str,
     port: u16,
-    _timeout: Option<Duration>,
     upstream: &upstream::Upstream,
+    allow_private: bool,
+    allow_metadata: bool,
 ) {
-    // A blind relay has no scope config of its own: the caller already decided
-    // the hostname, and the lab posture is unknown here, so use the strict
-    // default (refuse guarded addresses) — the safe direction for a tunnel.
-    let Some(upstream) = guarded_connect(host, port, false, false, upstream) else {
+    // The CONNECT gate above already decided this target against the project's
+    // scope, so the guard here must use the *same* posture. Hardcoding the
+    // strict default meant a lab-profile operator's authorized private or
+    // metadata target got `200 Connection Established` and then a tunnel that
+    // silently died with no log and no reply.
+    let Some(upstream) = guarded_connect(host, port, allow_private, allow_metadata, upstream)
+    else {
+        // The 200 is already written, so the only honest thing left is to say
+        // so: a dropped tunnel with no trace is far harder to diagnose than a
+        // logged one.
+        camio_core::note_failure(
+            "relaying a CONNECT tunnel",
+            format!("no permitted address for {host}:{port}"),
+        );
         return;
     };
-    let _ = upstream.set_read_timeout(None);
     if !leftover.is_empty() && (&upstream).write_all(&leftover).is_err() {
+        camio_core::note_failure("relaying a CONNECT tunnel", "writing client bytes");
         return;
     }
     relay_streams(client, upstream);
 }
 
-/// Copy one direction with WebSocket frame decoding/editing.
+/// Copy one direction with WebSocket frame decoding/editing and an idle deadline.
 fn pump_frames(
     reader: &mut TcpStream,
     writer: &mut TcpStream,
     editor: &dyn ws::FrameEditor,
     from_server: bool,
+    idle_timeout: Duration,
 ) {
+    if reader
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .is_err()
+    {
+        return;
+    }
+    let mut deadline = std::time::Instant::now() + idle_timeout;
     let mut carry: Vec<u8> = Vec::new();
+    let mut passthrough_remaining: u64 = 0;
     let mut buf = [0u8; 16 * 1024];
     loop {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
         let n = match reader.read(&mut buf) {
             Ok(0) => return,
-            Ok(n) => n,
+            Ok(n) => {
+                deadline = std::time::Instant::now() + idle_timeout;
+                n
+            }
             Err(ref e)
                 if matches!(
                     e.kind(),
@@ -1009,13 +1173,41 @@ fn pump_frames(
             }
             Err(_) => return,
         };
-        carry.extend_from_slice(&buf[..n]);
-        let (rewritten, consumed) = ws::rewrite_frames(&carry, from_server, editor);
-        if consumed > 0 {
-            carry.drain(..consumed);
+        let mut slice = &buf[..n];
+        if passthrough_remaining > 0 {
+            let take = (slice.len() as u64).min(passthrough_remaining) as usize;
+            if writer.write_all(&slice[..take]).is_err() {
+                return;
+            }
+            passthrough_remaining -= take as u64;
+            slice = &slice[take..];
         }
-        if !rewritten.is_empty() && writer.write_all(&rewritten).is_err() {
-            return;
+        if !slice.is_empty() {
+            carry.extend_from_slice(slice);
+        }
+        while !carry.is_empty() {
+            let (rewritten, consumed) = ws::rewrite_frames(&carry, from_server, editor);
+            if consumed > 0 {
+                carry.drain(..consumed);
+            }
+            if !rewritten.is_empty() && writer.write_all(&rewritten).is_err() {
+                return;
+            }
+            if let Some(total_wire_len) = ws::oversized_frame_wire_len(&carry) {
+                let take = (carry.len() as u64).min(total_wire_len) as usize;
+                if writer.write_all(&carry[..take]).is_err() {
+                    return;
+                }
+                carry.drain(..take);
+                passthrough_remaining = total_wire_len - take as u64;
+                if passthrough_remaining > 0 {
+                    break;
+                }
+                continue;
+            }
+            if consumed == 0 {
+                break;
+            }
         }
     }
 }
@@ -1032,8 +1224,10 @@ fn relay_streams(client: TcpStream, upstream: TcpStream) {
     // but the whole relay gets an idle deadline after which both sides are
     // closed: an abandoned tunnel must not leak threads + sockets forever.
     let deadline = std::time::Instant::now() + RELAY_IDLE_TIMEOUT;
-    let _ = client.set_read_timeout(None);
-    let _ = upstream.set_read_timeout(None);
+    // A relay may legitimately idle, so both sides drop the read timeout; the
+    // poll loop below sets a short one on the socket it actually reads.
+    camio_core::expected(client.set_read_timeout(None));
+    camio_core::expected(upstream.set_read_timeout(None));
 
     let (mut client_r, mut client_w) = match (client.try_clone(), client) {
         (Ok(r), w) => (r, w),
@@ -1045,15 +1239,19 @@ fn relay_streams(client: TcpStream, upstream: TcpStream) {
     };
 
     let c2u = std::thread::spawn(move || {
-        let _ = io::copy(&mut client_r, &mut up_w);
-        let _ = up_w.shutdown(std::net::Shutdown::Write);
+        // A read error is how a closed peer ends the copy; the shutdown that
+        // follows is best-effort for the same reason.
+        camio_core::expected(io::copy(&mut client_r, &mut up_w));
+        camio_core::expected(up_w.shutdown(std::net::Shutdown::Write));
     });
     // Poll for the upstream→client copy's completion so an idle peer cannot
     // outlive the deadline.
     loop {
         if std::time::Instant::now() >= deadline {
-            let _ = up_r.shutdown(std::net::Shutdown::Both);
-            let _ = client_w.shutdown(std::net::Shutdown::Both);
+            // At the idle deadline the tunnel is abandoned: closing a peer
+            // that already closed is the expected failure.
+            camio_core::expected(up_r.shutdown(std::net::Shutdown::Both));
+            camio_core::expected(client_w.shutdown(std::net::Shutdown::Both));
             break;
         }
         match up_r.set_read_timeout(Some(Duration::from_millis(250))) {
@@ -1062,7 +1260,28 @@ fn relay_streams(client: TcpStream, upstream: TcpStream) {
         }
         let mut chunk = [0u8; 8192];
         match up_r.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            // The origin closed the connection for real.
+            Ok(0) => break,
+            // A read timeout is *not* a close. The 250 ms timeout exists so this
+            // loop can re-check the idle deadline above, and Rust reports
+            // SO_RCVTIMEO expiry as `WouldBlock`/`TimedOut`. Treating it as a
+            // peer close tore down every blind-relayed tunnel the moment its
+            // origin was quiet for 250 ms — TLS handshake gaps, think-time,
+            // long-polls, keep-alive pauses — and then blocked forever in
+            // `c2u.join()` below, because that copy thread has no read timeout.
+            // The tunnel sat half-open: the client could send and never
+            // receive. This is the *default* HTTPS path, so it was reachable
+            // from unauthenticated traffic. `pump_frames` already handles the
+            // identical case with `continue`.
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
             Ok(n) => {
                 if client_w.write_all(&chunk[..n]).is_err() {
                     break;
@@ -1070,10 +1289,20 @@ fn relay_streams(client: TcpStream, upstream: TcpStream) {
             }
         }
     }
-    let _ = client_w.shutdown(std::net::Shutdown::Write);
-    let _ = c2u.join();
+    // Half-close the direction that just ended; the peer closing it first (the
+    // usual case) is an expected failure.
+    camio_core::expected(client_w.shutdown(std::net::Shutdown::Write));
+    // A panic in the relay's copy thread is a real bug, not a peer event.
+    if let Err(panic) = c2u.join() {
+        camio_core::note_failure(
+            "the relay copy thread panicked",
+            camio_core::describe_panic(panic),
+        );
+    }
 }
 
+/// Current time in milliseconds since the UNIX epoch (0 if the clock is before
+/// the epoch), for timestamping proxy records.
 fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -1386,11 +1615,15 @@ mod tests {
                         }
                     }
                 }
-                let _ = s.write_all(
+                // The fake origin's 101 / echoed frame may race the proxy closing the
+                // socket (the connection is about to end), which is expected.
+                camio_core::expected(s.write_all(
                     b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-                );
+                ));
                 if let Ok(n) = s.read(&mut tmp) {
-                    let _ = s.write_all(&tmp[..n]); // echo the frame
+                    // Echoing back to a client that already closed the frame
+                    // it sent is the same expected race.
+                    camio_core::expected(s.write_all(&tmp[..n]));
                 }
             }
         });
@@ -1513,6 +1746,16 @@ mod guard_tests {
         )
         .is_none());
     }
+
+    #[test]
+    fn guarded_connect_refuses_loopback_when_allow_private_is_false() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(
+            guarded_connect("127.0.0.1", port, false, false, &upstream::Upstream::Direct).is_none(),
+            "loopback must be refused when allow_private is false"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1551,11 +1794,16 @@ mod concurrency_tests {
         for _ in 0..5 {
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let _ = s.write_all(
+            // Each iteration drives one connection's request through the proxy; a peer
+            // (the proxy closing after `Connection: close`) wins that race as
+            // part of the test's own teardown, which is expected here.
+            camio_core::expected(s.write_all(
                 b"GET http://x.test/ HTTP/1.1\r\nHost: x.test\r\nConnection: close\r\n\r\n",
-            );
+            ));
             let mut buf = [0u8; 512];
-            let _ = s.read(&mut buf);
+            // A refused or already-closed connection is what this loop is
+            // checking for resilience against, so the read failure is expected.
+            camio_core::expected(s.read(&mut buf));
         }
         handle.stop_and_join();
     }
@@ -1586,8 +1834,12 @@ mod upstream_relay_tests {
                         Err(_) => break,
                     }
                 }
-                let _ = seen_tx.send(String::from_utf8_lossy(&buf).to_string());
-                let _ = s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                // The receiver only exists for this test's observation; a send failure
+                // means the test already finished with it, so it is expected.
+                camio_core::expected(seen_tx.send(String::from_utf8_lossy(&buf).to_string()));
+                // The client closes the tunnel as the test ends, so the 200's
+                // reply losing the race is expected.
+                camio_core::expected(s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"));
                 // Hold the tunnel open briefly so the caller can observe it.
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -1632,6 +1884,12 @@ mod upstream_relay_tests {
             return;
         };
         drop(stream);
-        let _ = acceptor.join();
+        // A panicked acceptor would be a real bug in this test's harness.
+        if let Err(panic) = acceptor.join() {
+            camio_core::note_failure(
+                "the upstream-relay test acceptor panicked",
+                camio_core::describe_panic(panic),
+            );
+        }
     }
 }

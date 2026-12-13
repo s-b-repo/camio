@@ -23,41 +23,57 @@ use std::sync::OnceLock;
 
 mod banner;
 mod basic_auth;
+mod captcha_detect;
 mod cookies;
 mod cors;
 mod directory_listing;
+mod dom_xss;
 mod exposed_api_docs;
 mod graphql_introspection;
 mod input_echo;
 mod js_endpoints;
 mod js_secrets;
 mod mixed_content;
+mod pow_detect;
 mod reflected_input;
 mod security_headers;
 mod sensitive_json_fields;
 mod sensitive_path_exposure;
 mod sensitive_url;
 mod source_map_exposed;
+mod subdomain_takeover;
+mod tech_fingerprint;
+pub mod techdb;
 mod verbose_error;
+mod waf_detect;
+mod weak_csp;
 
 pub use banner::ServerBannerDisclosure;
 pub use basic_auth::BasicAuthOverHttp;
+pub use captcha_detect::{detect_in_html as detect_captcha_in_html, CaptchaKind, CaptchaPresence};
 pub use cookies::InsecureCookies;
 pub use cors::CorsMisconfig;
 pub use directory_listing::DirectoryListing;
+pub use dom_xss::DomXssSinks;
 pub use exposed_api_docs::ExposedApiDocs;
 pub use graphql_introspection::GraphqlIntrospection;
 pub use input_echo::InputEcho;
 pub use js_endpoints::JsEndpoints;
 pub use js_secrets::JsSecretsLeak;
 pub use mixed_content::MixedContent;
+pub use pow_detect::{detect as detect_pow_in_response, PowChallengePresence, PowSystem};
 pub use reflected_input::ReflectedInput;
 pub use security_headers::MissingSecurityHeaders;
 pub use sensitive_json_fields::SensitiveJsonFields;
 pub use sensitive_path_exposure::SensitivePathExposure;
 pub use sensitive_url::SensitiveDataInUrl;
 pub use source_map_exposed::SourceMapExposed;
+pub use subdomain_takeover::{detect as detect_takeover, SubdomainTakeover};
+pub use tech_fingerprint::{detect as detect_tech, TechFingerprint};
+pub use techdb::{DetectedTech, TechDb};
 pub use verbose_error::VerboseError;
+pub use waf_detect::{detect as detect_waf, WafDetection};
+pub use weak_csp::WeakCsp;
 
 // ---------------------------------------------------------------------------
 // Finding construction
@@ -84,6 +100,8 @@ pub(crate) fn finding(
         detail: detail.into(),
         evidence: vec![evidence],
         created_at_ms: 0,
+        // The runner (`scan_all_with_profile`) tags each finding with its check id.
+        rule: None,
     }
 }
 
@@ -262,7 +280,12 @@ fn secret_patterns() -> &'static [(&'static str, Regex)] {
             ("Google API key", r"AIza[0-9A-Za-z_\-]{35}"),
             ("Slack token", r"xox[baprs]-[0-9A-Za-z-]{10,}"),
             ("GitHub token", r"gh[pousr]_[0-9A-Za-z]{36,}"),
-            ("Stripe secret key", r"sk_live_[0-9A-Za-z]{10,}"),
+            // Both prefixes: a `sk_test_` key is still a leaked credential
+            // (test-mode money can move, and it names the integration), and
+            // fixtures have to be able to exercise the check without carrying
+            // a string that matches a *live* key — which secret scanners treat
+            // as a real exposure and reject from public repositories outright.
+            ("Stripe secret key", r"sk_(?:live|test)_[0-9A-Za-z]{10,}"),
             (
                 "Private key block",
                 r"-----BEGIN (RSA |EC |OPENSSH |)PRIVATE KEY-----",
@@ -476,7 +499,7 @@ mod tests {
             "google = AIzaSyA1234567890abcdefghijklmnopqrstuvw\n",
             "slack = xoxb-1234567890-abcdefghij\n",
             "gh = ghp_0123456789abcdefghijklmnopqrstuvwxyzAB\n",
-            "stripe = sk_live_0123456789abcdef\n",
+            "stripe = sk_test_0123456789abcdef\n",
             "key = \"-----BEGIN RSA PRIVATE KEY-----\"\n",
             "api_key = \"abcdefghijklmnop12345\"\n",
         );
@@ -498,6 +521,44 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), kinds.len(), "kinds must be unique");
+    }
+
+    /// A Stripe *test* key is still a leaked credential: it moves money in
+    /// test mode and it names the integration. Both prefixes are detected, which
+    /// also means fixtures can exercise the check with a `sk_test_` value that
+    /// does not match a live key — the pattern public repos (and Stripe's own
+    /// scanner) reject outright.
+    #[test]
+    fn find_secrets_catches_both_stripe_prefixes_and_nothing_else() {
+        for prefix in ["sk_live_", "sk_test_"] {
+            let blob = format!("stripe = {prefix}0123456789abcdef");
+            let hits = find_secrets(&blob);
+            let stripe: Vec<_> = hits
+                .iter()
+                .filter(|h| h.kind == "Stripe secret key")
+                .collect();
+            assert_eq!(
+                stripe.len(),
+                1,
+                "`{prefix}` must be reported exactly once, got {:?}",
+                hits.iter().map(|h| h.kind).collect::<Vec<_>>()
+            );
+        }
+        // Not a Stripe key: an unknown prefix, or too few characters after a valid
+        // one. (These deliberately avoid spelling a live-key prefix: a string
+        // like `sk_live_…` is what public-repo scanners reject, and there is no
+        // behaviour here that needs it.)
+        for non_key in [
+            "sk_prod_0123456789abcdef",
+            "sk_test_tooshort",
+            "pk_live_0123456789abcdef",
+        ] {
+            let blob = format!("stripe = {non_key}");
+            assert!(
+                find_secrets(&blob).is_empty(),
+                "`{non_key}` must not be reported"
+            );
+        }
     }
 
     #[test]

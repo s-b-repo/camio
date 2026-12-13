@@ -1,3 +1,4 @@
+use super::retest_action;
 use super::{CamioApp, Output, Surface};
 use camio_core::{ExchangeId, Finding, FindingId, Query, TaskId, TaskState};
 use camio_store::{
@@ -19,9 +20,12 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
         "Dashboard",
         &[
             (Surface::Status, "Dashboard"),
+            (Surface::Projects, "Projects"),
             (Surface::Tasks, "Tasks"),
             (Surface::Workflows, "Workflows"),
             (Surface::Library, "Library"),
+            (Surface::Collection, "Collections"),
+            (Surface::Baseline, "Baselines"),
         ],
     ),
     (
@@ -30,6 +34,10 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Sitemap, "Target"),
             (Surface::Inventory, "Assets"),
             (Surface::Discover, "Discover"),
+            (Surface::Label, "Labels"),
+            (Surface::Audit, "Audit log"),
+            (Surface::Scope, "Scope"),
+            (Surface::Crawl, "Crawl"),
         ],
     ),
     (
@@ -40,6 +48,9 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Query, "CamioQL"),
             (Surface::MatchReplace, "Match & Replace"),
             (Surface::Browser, "Browser"),
+            (Surface::Oast, "OAST collector"),
+            (Surface::Profiles, "Profiles"),
+            (Surface::Diff, "Diff"),
         ],
     ),
     (
@@ -47,15 +58,28 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
         &[
             (Surface::Replay, "Repeater"),
             (Surface::Fuzz, "Intruder"),
+            (Surface::Macro, "Auth macros"),
             (Surface::Sequencer, "Sequencer"),
+            (Surface::Chains, "Attack chains"),
+            (Surface::Retest, "Retest"),
         ],
     ),
     (
         "Scanner",
         &[
-            (Surface::Scan, "Scanner"),
+            (Surface::Assessment, "Full assessment"),
+            (Surface::Scan, "Passive scan"),
+            (Surface::Recon, "Attack surface"),
             (Surface::ActiveScan, "Active scan"),
+            (Surface::Autopilot, "Quick check"),
+            (Surface::Dast, "CI scan"),
             (Surface::Findings, "Findings"),
+            (Surface::Report, "Report"),
+            (Surface::WorkflowBuilder, "Workflow builder"),
+            // F12: the node canvas over the same typed document the builder
+            // edits as text.
+            (Surface::WorkflowCanvas, "Workflow canvas"),
+            (Surface::Team, "Team sync (Pro)"),
             (Surface::Import, "Import"),
             (Surface::Integrations, "Integrations"),
         ],
@@ -67,9 +91,17 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Comparer, "Comparer"),
             (Surface::Jwt, "JWT"),
             (Surface::AnalyzeJs, "Analyze JS"),
-            (Surface::Scope, "Scope"),
             (Surface::Payloads, "Payloads"),
+            (Surface::Combo, "Combo"),
+            (Surface::Encode, "Encode"),
+            (Surface::EncodeChain, "Encode chain"),
+            (Surface::FaviconHash, "Favicon hash"),
+            (Surface::UserAgent, "User-Agent"),
+            (Surface::Captcha, "CAPTCHA"),
+            (Surface::Pow, "PoW"),
             (Surface::Ai, "AI"),
+            // F08: the in-place byte editor that closes the plan's F08 GUI gap.
+            (Surface::HexEditor, "Byte editor"),
         ],
     ),
     (
@@ -78,6 +110,8 @@ pub(super) const NAV: &[(&str, &[(Surface, &str)])] = &[
             (Surface::Fingerprint, "Transport"),
             (Surface::Plugins, "Extensions"),
             (Surface::Settings, "Settings"),
+            (Surface::Backup, "Backup & verify"),
+            (Surface::Sbom, "SBOM"),
         ],
     ),
 ];
@@ -103,6 +137,10 @@ pub(super) struct Workbench {
     finding_offset: usize,
     review_filter: Option<ReviewState>,
     finding_draft: Option<(FindingId, ReviewState, String)>,
+    /// F14: the finding retest the operator has asked for and confirmed, as
+    /// `(id, mark, preview)` — the preview line is the CLI's `--confirm` gate
+    /// made visible before anything is sent.
+    retest_confirm: Option<(i64, bool, String)>,
     review_tasks: Vec<ReviewTask>,
     review_selection: Option<TaskId>,
     task_offset: usize,
@@ -112,6 +150,11 @@ pub(super) struct Workbench {
     task_rows: Vec<TaskRow>,
     artifact_format: ArtifactFormat,
     artifacts: Vec<ArtifactSummary>,
+    /// Whether another page of artifacts exists. Derived from a
+    /// `PAGE_SIZE + 1` lookahead, not from `artifacts.len() == 50`: a page that
+    /// is exactly full with nothing after it used to show an "Older" button that
+    /// re-fetched the same rows forever.
+    artifact_has_next: bool,
     artifact_before: Option<i64>,
     artifact_selected: Option<i64>,
     artifact_cursor: Option<i64>,
@@ -125,6 +168,14 @@ pub(super) struct Workbench {
     saved_exchanges: Vec<SavedExchange>,
     library_offset: usize,
     review_limit: usize,
+    report_path: String,
+    pdf_path: String,
+    pdf_exec_note: String,
+    pro_license: String,
+    pro_status_cache: Option<camio_core::ProStatus>,
+    team_peer_addr: String,
+    team_secret: String,
+    team_peers: Vec<camio_core::TeamPeer>,
 }
 
 impl Default for Workbench {
@@ -142,6 +193,7 @@ impl Default for Workbench {
             finding_offset: 0,
             review_filter: None,
             finding_draft: None,
+            retest_confirm: None,
             review_tasks: Vec::new(),
             review_selection: None,
             task_offset: 0,
@@ -150,6 +202,7 @@ impl Default for Workbench {
             task_rows: Vec::new(),
             artifact_format: ArtifactFormat::Httpx,
             artifacts: Vec::new(),
+            artifact_has_next: false,
             artifact_before: None,
             artifact_selected: None,
             artifact_cursor: None,
@@ -163,6 +216,14 @@ impl Default for Workbench {
             saved_exchanges: Vec::new(),
             library_offset: 0,
             review_limit: 200,
+            report_path: "camio-report.md".to_string(),
+            pdf_path: "camio-management-report.pdf".to_string(),
+            pdf_exec_note: String::new(),
+            pro_license: String::new(),
+            pro_status_cache: None,
+            team_peer_addr: "127.0.0.1:47892".to_string(),
+            team_secret: String::new(),
+            team_peers: Vec::new(),
         }
     }
 }
@@ -196,6 +257,9 @@ struct Inspector {
     note: String,
     saved: bool,
     notice: Option<Result<String, String>>,
+    quick_dec_in: String,
+    quick_dec_step_idx: usize,
+    quick_dec_out: Option<String>,
 }
 
 impl CamioApp {
@@ -212,10 +276,22 @@ impl CamioApp {
             }
             Surface::Tasks => self.refresh_tasks(),
             Surface::Findings => self.refresh_findings(),
-            Surface::Integrations => self.refresh_artifacts(),
+            Surface::Integrations => {
+                self.refresh_artifacts();
+                if self.parity.int_tools.is_none() && self.parity.int_tools_rx.is_none() {
+                    self.start_registry_probe();
+                }
+            }
+            Surface::Projects => self.refresh_projects(),
             Surface::Library => {
                 self.reload_queries();
                 self.reload_saved_exchanges();
+            }
+            Surface::Report | Surface::Team => {
+                if self.workbench.pro_status_cache.is_none() {
+                    let key = self.pro_license_opt();
+                    self.workbench.pro_status_cache = Some(camio_core::pro_status(key.as_deref()));
+                }
             }
             Surface::Settings if self.workbench.summary.is_none() => self.refresh_overview(),
             _ => {}
@@ -224,7 +300,7 @@ impl CamioApp {
 
     fn refresh_overview(&mut self) {
         match self.open().and_then(|store| {
-            let all = Query::compile("").expect("empty filter");
+            let all = Query::all();
             Ok((
                 store.workspace().map_err(message)?,
                 store
@@ -262,11 +338,26 @@ impl CamioApp {
             .show(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 2.0).max(100.0));
                 ui.columns(2, |columns| {
+                    // `columns` is a `ui.columns(2, …)` slice: exactly two
+                    // entries, so indexing is the API's own contract.
+                    // audit-allow: D1
                     columns[0].label(RichText::new("WORKSPACE OVERVIEW").size(10.0).monospace());
                     columns[0].label(RichText::new(&heading).size(35.0).strong());
                     columns[0].label("Review stored traffic and the findings it supports.");
                     columns[0].add_space(8.0);
                     columns[0].horizontal_wrapped(|ui| {
+                        if ui.button("Proxy").clicked() {
+                            self.navigate(Surface::Proxy);
+                        }
+                        if ui.button("Repeater").clicked() {
+                            self.navigate(Surface::Replay);
+                        }
+                        if ui.button("Intruder").clicked() {
+                            self.navigate(Surface::Fuzz);
+                        }
+                        if ui.button("Open browser").clicked() {
+                            self.navigate(Surface::Browser);
+                        }
                         if ui.button("Import traffic").clicked() {
                             self.navigate(Surface::Import);
                         }
@@ -296,10 +387,10 @@ impl CamioApp {
                             // preset is labelled "approximated", not "matched".
                             let parity = if self.engine.is_fingerprint_matched() {
                                 RichText::new("Measured parity    matched to the pinned build")
-                                    .color(egui::Color32::from_rgb(120, 200, 120))
+                                    .color(self.theme.ok_color())
                             } else {
                                 RichText::new("Measured parity    NOT matched — see the note below")
-                                    .color(egui::Color32::from_rgb(230, 160, 120))
+                                    .color(self.theme.warn_color())
                             };
                             ui.label(parity);
                             if let Some(note) = self.engine.parity_note() {
@@ -316,10 +407,9 @@ impl CamioApp {
         );
         let grid_rect = rect.shrink(3.0);
 
-        // The sweep lives on the right side of the overview and stops when the
-        // window loses focus or Reduce motion is selected.
+        // Keep the subtle grid on the right half so it never pokes behind left CTA buttons.
         let mut lines = Vec::new();
-        let left = grid_rect.center().x - 22.0;
+        let left = grid_rect.center().x + 4.0;
         let mut x = left;
         while x < grid_rect.right() {
             lines.push(egui::Shape::line_segment(
@@ -376,22 +466,33 @@ impl CamioApp {
                 ),
                 ("Saved exchanges", summary.saved_exchanges, Surface::Library),
             ];
-            ui.columns(cards.len(), |columns| {
-                for (column, (label, count, surface)) in columns.iter_mut().zip(cards) {
-                    let label = RichText::new(format!("{count}\n{label}"))
-                        .size(15.0)
-                        .strong();
-                    if column
-                        .add_sized(
-                            [column.available_width(), 58.0],
-                            egui::Button::new(label).fill(panel),
-                        )
-                        .clicked()
-                    {
-                        self.navigate(surface);
+            let narrow = ui.available_width() < 640.0;
+            let cols = if narrow { 2 } else { 4 };
+            let mut nav_to: Option<Surface> = None;
+            for chunk in cards.chunks(cols) {
+                ui.columns(chunk.len(), |columns| {
+                    for (column, &(label, count, surface)) in columns.iter_mut().zip(chunk.iter()) {
+                        let text = RichText::new(format!("{count}\n{label}"))
+                            .size(14.0)
+                            .strong();
+                        if column
+                            .add_sized(
+                                [column.available_width(), 56.0],
+                                egui::Button::new(text).fill(panel),
+                            )
+                            .clicked()
+                        {
+                            nav_to = Some(surface);
+                        }
                     }
+                });
+                if narrow {
+                    ui.add_space(4.0);
                 }
-            });
+            }
+            if let Some(surface) = nav_to {
+                self.navigate(surface);
+            }
         }
 
         ui.add_space(12.0);
@@ -665,6 +766,9 @@ impl CamioApp {
                     note,
                     saved: is_saved,
                     notice: None,
+                    quick_dec_in: String::new(),
+                    quick_dec_step_idx: 0,
+                    quick_dec_out: None,
                 });
             }
             Err(error) => self.out = Output::Error(error),
@@ -677,15 +781,137 @@ impl CamioApp {
         };
         let mut open = true;
         let mut bookmark = None;
+        let mut handoff: Option<(Surface, &'static str)> = None;
         let id = inspector.preview.exchange.id;
         egui::Window::new(format!("Exchange #{id}"))
             .id(egui::Id::new("exchange-inspector"))
             .open(&mut open)
-            .default_width(680.0)
-            .default_height(435.0)
+            .default_width(720.0)
+            .default_height(480.0)
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.label(RichText::new(&inspector.preview.exchange.request.url).monospace());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("→ Repeater").clicked() {
+                        handoff = Some((Surface::Replay, "load"));
+                    }
+                    if ui.button("→ Intruder").clicked() {
+                        handoff = Some((Surface::Fuzz, "load"));
+                    }
+                    if ui.button("→ Match & Replace").clicked() {
+                        handoff = Some((Surface::MatchReplace, "load"));
+                    }
+                    if ui.button("→ Comparer A").clicked() {
+                        handoff = Some((Surface::Comparer, "cmp_a"));
+                    }
+                    if ui.button("→ Comparer B").clicked() {
+                        handoff = Some((Surface::Comparer, "cmp_b"));
+                    }
+                    if ui.button("→ Active scan").clicked() {
+                        handoff = Some((Surface::ActiveScan, "load"));
+                    }
+                    if ui.button("→ Ask AI Copilot").clicked() {
+                        handoff = Some((Surface::Ai, "load"));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Copy cURL").clicked() {
+                        let s = camio_request::snippet::render_snippet(
+                            &inspector.preview.exchange.request,
+                            camio_request::snippet::SnippetFormat::Curl,
+                        );
+                        ui.ctx().copy_text(s);
+                        inspector.notice = Some(Ok("Copied cURL snippet.".into()));
+                    }
+                    if ui.small_button("Copy Python").clicked() {
+                        let s = camio_request::snippet::render_snippet(
+                            &inspector.preview.exchange.request,
+                            camio_request::snippet::SnippetFormat::PythonRequests,
+                        );
+                        ui.ctx().copy_text(s);
+                        inspector.notice = Some(Ok("Copied Python requests snippet.".into()));
+                    }
+                    if ui.small_button("Copy URL").clicked() {
+                        ui.ctx()
+                            .copy_text(inspector.preview.exchange.request.url.clone());
+                        inspector.notice = Some(Ok("Copied URL.".into()));
+                    }
+                    if ui.small_button("Copy raw").clicked() {
+                        let raw = if inspector.response {
+                            inspector
+                                .preview
+                                .exchange
+                                .response
+                                .as_ref()
+                                .map(|r| {
+                                    format!(
+                                        "{} {} {}\r\n{}\r\n\r\n{}",
+                                        r.version.wire_token(),
+                                        r.status,
+                                        r.reason.as_deref().unwrap_or_default(),
+                                        r.headers
+                                            .iter()
+                                            .map(|h| format!("{}: {}", h.name, h.value))
+                                            .collect::<Vec<_>>()
+                                            .join("\r\n"),
+                                        r.body.as_text()
+                                    )
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            inspector.preview.exchange.request.raw()
+                        };
+                        ui.ctx().copy_text(raw);
+                        inspector.notice = Some(Ok("Copied raw message.".into()));
+                    }
+                });
+                ui.collapsing("Quick decode (Base64 / URL / Hex / SHA-256)", |ui| {
+                    const DEC_STEPS: [&str; 5] = [
+                        "base64-decode",
+                        "url-decode",
+                        "hex-decode",
+                        "base64url-decode",
+                        "sha256",
+                    ];
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut inspector.quick_dec_in)
+                                .hint_text("Paste token, query parameter, or encoded value…")
+                                .desired_width(320.0),
+                        );
+                        let sel = DEC_STEPS[inspector.quick_dec_step_idx.min(DEC_STEPS.len() - 1)];
+                        egui::ComboBox::from_id_salt("insp-quick-dec")
+                            .selected_text(sel)
+                            .show_ui(ui, |ui| {
+                                for (idx, name) in DEC_STEPS.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut inspector.quick_dec_step_idx,
+                                        idx,
+                                        *name,
+                                    );
+                                }
+                            });
+                        if ui.button("Decode").clicked() {
+                            let step_name =
+                                DEC_STEPS[inspector.quick_dec_step_idx.min(DEC_STEPS.len() - 1)];
+                            let out = camio_convert::Transform::from_name(step_name)
+                                .ok_or_else(|| format!("unknown transform {step_name}"))
+                                .and_then(|t| {
+                                    t.apply(inspector.quick_dec_in.as_bytes())
+                                        .map_err(|e| camio_core::error_text(&e))
+                                })
+                                .map(|b| String::from_utf8_lossy(&b).into_owned());
+                            inspector.quick_dec_out = Some(match out {
+                                Ok(s) => s,
+                                Err(e) => format!("error: {e}"),
+                            });
+                        }
+                    });
+                    if let Some(dec) = &inspector.quick_dec_out {
+                        ui.monospace(dec);
+                    }
+                });
+                ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut inspector.response, false, "Request");
                     if inspector.preview.exchange.response.is_some() {
@@ -729,12 +955,17 @@ impl CamioApp {
         if !open {
             self.workbench.inspector = None;
         } else if let Some(save) = bookmark {
+            // Snapshot the two fields before `open()` runs. `open()` rebuilds
+            // state, so re-reading the inspector afterwards was an `unwrap()`
+            // waiting for the day `open()` clears it.
+            let Some(inspector) = self.workbench.inspector.as_ref() else {
+                return;
+            };
+            let label = inspector.label.clone();
+            let note = inspector.note.clone();
             let result = self.open().and_then(|store| {
-                let inspector = self.workbench.inspector.as_ref().unwrap();
                 if save {
-                    store
-                        .save_exchange(id, &inspector.label, &inspector.note)
-                        .map_err(message)
+                    store.save_exchange(id, &label, &note).map_err(message)
                 } else {
                     store.delete_saved_exchange(id).map_err(message)
                 }
@@ -753,6 +984,32 @@ impl CamioApp {
                         "Removed from the library.".into()
                     }
                 }));
+            }
+        }
+        if let Some((target, mode)) = handoff {
+            if let Some(insp) = &self.workbench.inspector {
+                let ex = insp.preview.exchange.clone();
+                match mode {
+                    "cmp_a" => {
+                        self.cmp_a = ex
+                            .response
+                            .as_ref()
+                            .map(|r| r.body.as_text().into_owned())
+                            .unwrap_or_else(|| ex.request.raw());
+                    }
+                    "cmp_b" => {
+                        self.cmp_b = ex
+                            .response
+                            .as_ref()
+                            .map(|r| r.body.as_text().into_owned())
+                            .unwrap_or_else(|| ex.request.raw());
+                    }
+                    _ => {
+                        self.load_exchange_into_workbench(&ex);
+                    }
+                }
+                self.ai_exchange_id = Some(ex.id.0);
+                self.navigate(target);
             }
         }
     }
@@ -796,6 +1053,490 @@ impl CamioApp {
                 Err(error) => self.out = Output::Error(format!("{error:#}")),
             }
         }
+    }
+
+    pub(super) fn attack_surface_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Attack surface");
+        ui.label(
+            "Fuse tech + WAF + takeover recon from a stored exchange into payload categories, \
+             evasion encodings, and a scope rule. Read-only — nothing is sent.",
+        );
+        ui.label("CamioQL filter (newest matching exchange)");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .hint_text("req.host.cont:\"example.com\"")
+                .desired_width(f32::INFINITY),
+        );
+        if ui.button("Analyze").clicked() {
+            self.out = match self.analyze_surface() {
+                Ok(text) => Output::Text(text),
+                Err(error) => Output::Error(error),
+            };
+        }
+        ui.separator();
+        ui.heading("Clickjacking Framing & PoC (F23)");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Exchange ID or URL:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.parity.clickjack_target)
+                    .hint_text("12 or https://target.example/account")
+                    .desired_width(240.0),
+            );
+            ui.label("Decoy button:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.parity.clickjack_label).desired_width(140.0),
+            );
+            if ui.button("Generate Clickjacking PoC").clicked() {
+                let raw = self.parity.clickjack_target.trim().to_string();
+                let label = self.parity.clickjack_label.clone();
+                self.out = if let Ok(id) = raw.parse::<i64>() {
+                    match self
+                        .open()
+                        .and_then(|s| s.get(camio_core::ExchangeId(id)).map_err(message))
+                    {
+                        Ok(Some(ex)) => {
+                            let posture = camio_scan::analyze_exchange_framing(&ex);
+                            let poc = camio_scan::build_clickjacking_poc(&posture, &label);
+                            Output::Text(format!(
+                                "Verdict: {} ({})\n\n{poc}",
+                                posture.verdict.as_str(),
+                                posture.reason
+                            ))
+                        }
+                        Ok(None) => Output::Error(format!("exchange #{id} not found")),
+                        Err(e) => Output::Error(e),
+                    }
+                } else if raw.is_empty() {
+                    Output::Error("enter a stored exchange ID or URL".into())
+                } else {
+                    let posture = camio_scan::analyze_framing(&raw, &camio_core::HeaderList::new());
+                    let poc = camio_scan::build_clickjacking_poc(&posture, &label);
+                    Output::Text(format!(
+                        "Verdict: {} ({})\n\n{poc}",
+                        posture.verdict.as_str(),
+                        posture.reason
+                    ))
+                };
+            }
+        });
+    }
+
+    fn analyze_surface(&self) -> Result<String, String> {
+        let store = self.open()?;
+        let query =
+            Query::compile(self.query.trim()).map_err(|e| format!("invalid CamioQL: {e}"))?;
+        let exchanges = store.query_with_bodies(&query, 1).map_err(message)?;
+        let ex = exchanges
+            .into_iter()
+            .next()
+            .ok_or("no stored exchange matched — capture traffic first, or widen the query")?;
+        let s = camio_scan::analyze_attack_surface(&ex);
+        let mut out = format!("host: {}\n", s.host.as_deref().unwrap_or("-"));
+        if s.technologies.is_empty() {
+            out.push_str("technologies: (none detected)\n");
+        } else {
+            out.push_str("technologies:\n");
+            for t in &s.technologies {
+                let ver = t
+                    .version
+                    .as_deref()
+                    .map(|v| format!(" {v}"))
+                    .unwrap_or_default();
+                let imp = if t.implied { " [implied]" } else { "" };
+                out.push_str(&format!("  - {}{ver}{imp}\n", t.name));
+            }
+        }
+        if !s.wafs.is_empty() {
+            out.push_str(&format!("waf/cdn: {}\n", s.wafs.join(", ")));
+        }
+        if let Some(service) = &s.takeover {
+            out.push_str(&format!("takeover candidate: {service}\n"));
+        }
+        out.push_str(&format!(
+            "payload categories: {}\n",
+            s.suggested_payload_categories.join(", ")
+        ));
+        if !s.suggested_encodings.is_empty() {
+            let encs: Vec<String> = s
+                .suggested_encodings
+                .iter()
+                .map(|e| format!("{e:?}"))
+                .collect();
+            out.push_str(&format!("evasion encodings: {}\n", encs.join(", ")));
+        }
+        if let Some(rule) = &s.suggested_scope_rule {
+            out.push_str(&format!("scope rule: {rule}\n"));
+        }
+        Ok(out)
+    }
+
+    fn pro_license_opt(&self) -> Option<String> {
+        let trimmed = self.workbench.pro_license.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    pub(super) fn report_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Report export");
+        ui.label(
+            "Free local documentation & technical reports (Markdown, JSON, HTML, SARIF) — safe \
+             for repositories, documentation, and CI.",
+        );
+        const FORMATS: [(&str, camio_store::ReportFormat, &str); 4] = [
+            (
+                "Markdown (.md)",
+                camio_store::ReportFormat::Markdown,
+                "camio-report.md",
+            ),
+            ("JSON", camio_store::ReportFormat::Json, "camio-report.json"),
+            ("HTML", camio_store::ReportFormat::Html, "camio-report.html"),
+            (
+                "SARIF",
+                camio_store::ReportFormat::Sarif,
+                "camio-report.sarif.json",
+            ),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Format");
+            for (i, (label, _, default_name)) in FORMATS.iter().enumerate() {
+                if ui
+                    .selectable_value(&mut self.report_fmt, i, *label)
+                    .clicked()
+                {
+                    self.workbench.report_path = (*default_name).to_string();
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Output file:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workbench.report_path).desired_width(240.0),
+            );
+            if ui.button("Preview report").clicked() {
+                let fmt = FORMATS
+                    .get(self.report_fmt)
+                    .map(|(_, f, _)| *f)
+                    .unwrap_or(camio_store::ReportFormat::Markdown);
+                self.out = match self.open().and_then(|store| {
+                    store
+                        .finding_report(None)
+                        .and_then(|r| r.render(fmt))
+                        .map_err(message)
+                }) {
+                    Ok(text) => Output::Text(text),
+                    Err(error) => Output::Error(error),
+                };
+            }
+            if ui.button("Save file").clicked() {
+                let fmt = FORMATS
+                    .get(self.report_fmt)
+                    .map(|(_, f, _)| *f)
+                    .unwrap_or(camio_store::ReportFormat::Markdown);
+                let dest = self.workbench.report_path.trim().to_string();
+                let res = self.open().and_then(|store| {
+                    let rendered = store
+                        .finding_report(None)
+                        .and_then(|r| r.render(fmt))
+                        .map_err(message)?;
+                    std::fs::write(&dest, rendered.as_bytes()).map_err(message)?;
+                    Ok(format!("Wrote {} bytes to {}", rendered.len(), dest))
+                });
+                self.out = match res {
+                    Ok(msg) => Output::Text(msg),
+                    Err(error) => Output::Error(error),
+                };
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.heading("Management PDF Report (Camio Pro)");
+        ui.label(
+            "Executive risk posture, compound attack chains, and prioritized remediation register \
+             rendered by the private hardened camio-pro extension.",
+        );
+        self.pro_license_bar(ui);
+        ui.horizontal(|ui| {
+            ui.label("PDF output path:");
+            ui.add(egui::TextEdit::singleline(&mut self.workbench.pdf_path).desired_width(260.0));
+        });
+        ui.label("Executive note (optional)");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.workbench.pdf_exec_note)
+                .desired_width(f32::INFINITY)
+                .desired_rows(2),
+        );
+        if ui.button("Generate Management PDF (Pro)").clicked() {
+            self.run_management_pdf();
+        }
+    }
+
+    fn pro_license_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("License key:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workbench.pro_license)
+                    .hint_text("CAMIO-PRO.<payload>.<sig> (or CAMIO_PRO_LICENSE)")
+                    .desired_width(300.0),
+            );
+            if ui.button("Verify license").clicked() {
+                let key = self.pro_license_opt();
+                self.workbench.pro_status_cache = Some(camio_core::pro_status(key.as_deref()));
+            }
+        });
+        if let Some(st) = &self.workbench.pro_status_cache {
+            let color = if st.licensed {
+                Color32::from_rgb(63, 185, 80)
+            } else {
+                Color32::from_rgb(210, 153, 34)
+            };
+            ui.colored_label(
+                color,
+                format!(
+                    "camio-pro: {} · licensed: {} · {}",
+                    if st.available { "detected" } else { "missing" },
+                    st.licensed,
+                    st.note
+                ),
+            );
+        }
+    }
+
+    fn run_management_pdf(&mut self) {
+        let key = self.pro_license_opt();
+        let dest = self.workbench.pdf_path.trim().to_string();
+        if dest.is_empty() {
+            self.out = Output::Error("specify a PDF output path".into());
+            return;
+        }
+        let res = self.open().and_then(|store| {
+            let ws = store.workspace().map_err(message)?;
+            let reviews = store.finding_reviews(None, 0, 500).map_err(message)?;
+            let raw: Vec<Finding> = reviews.iter().map(|r| r.finding.clone()).collect();
+            let chains = camio_automate::suggest_attack_chains(&raw);
+            let scope_includes: Vec<String> = self.scope_live.with_scope(|scope| {
+                scope
+                    .rules
+                    .iter()
+                    .filter(|r| r.enabled && r.include)
+                    .map(|r| r.query.source().to_string())
+                    .collect()
+            });
+            let req = camio_core::ManagementPdfRequest {
+                project_name: ws.project.name,
+                generated_at_ms: camio_core::approval::now_ms(),
+                scope_summary: if scope_includes.is_empty() {
+                    "Default scope".to_string()
+                } else {
+                    scope_includes.join(", ")
+                },
+                executive_note: self.workbench.pdf_exec_note.clone(),
+                findings: reviews
+                    .iter()
+                    .map(|r| camio_core::PdfFindingItem {
+                        id: r.finding.id.0,
+                        title: r.finding.title.clone(),
+                        rule: r.finding.rule.clone(),
+                        severity: r.finding.severity,
+                        confidence: r.finding.confidence,
+                        review_state: r.state.as_str().to_string(),
+                        detail: r.finding.detail.clone(),
+                        evidence_count: r.finding.evidence.len(),
+                    })
+                    .collect(),
+                attack_chains: chains
+                    .into_iter()
+                    .map(|c| camio_core::PdfChainItem {
+                        name: c.name,
+                        severity: c.severity,
+                        rationale: c.rationale,
+                        steps: c.steps,
+                    })
+                    .collect(),
+            };
+            let bytes = camio_core::generate_management_pdf(key.as_deref(), &req)?;
+            std::fs::write(&dest, &bytes).map_err(message)?;
+            self.workbench.pro_status_cache = Some(camio_core::pro_status(key.as_deref()));
+            Ok(format!(
+                "Generated Management PDF ({} bytes, {} finding(s), {} attack chain(s)) -> {}",
+                bytes.len(),
+                req.findings.len(),
+                req.attack_chains.len(),
+                dest
+            ))
+        });
+        self.out = match res {
+            Ok(msg) => Output::Text(msg),
+            Err(error) => Output::Error(error),
+        };
+    }
+
+    pub(super) fn team_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("LAN P2P Team Sync (Camio Pro)");
+        ui.label(
+            "Share findings, triage notes, review states, and scope rules across teammates over \
+             encrypted LAN TCP (X25519 + PSK + ChaCha20-Poly1305).",
+        );
+        self.pro_license_bar(ui);
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Peer address:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workbench.team_peer_addr).desired_width(200.0),
+            );
+            ui.label("Team secret:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.workbench.team_secret)
+                    .password(true)
+                    .hint_text("min 8 chars")
+                    .desired_width(170.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Discover LAN peers").clicked() {
+                let key = self.pro_license_opt();
+                match camio_core::team_discover(key.as_deref(), 1500) {
+                    Ok(peers) => {
+                        let count = peers.len();
+                        self.workbench.team_peers = peers;
+                        self.out = Output::Text(format!("Discovered {count} LAN peer(s)."));
+                    }
+                    Err(e) => self.out = Output::Error(e),
+                }
+            }
+            if ui.button("Sync findings & reviews").clicked() {
+                self.run_team_sync();
+            }
+        });
+        if !self.workbench.team_peers.is_empty() {
+            ui.separator();
+            ui.label("Discovered peers (click to select):");
+            let mut chosen = None;
+            for p in &self.workbench.team_peers {
+                let label = format!("{} @ {} ({})", p.peer_id, p.addr, p.project_name);
+                if ui.selectable_label(false, label).clicked() {
+                    chosen = Some(p.addr.clone());
+                }
+            }
+            if let Some(addr) = chosen {
+                self.workbench.team_peer_addr = addr;
+            }
+        }
+    }
+
+    fn run_team_sync(&mut self) {
+        let key = self.pro_license_opt();
+        let peer_addr = self.workbench.team_peer_addr.trim().to_string();
+        let secret = self.workbench.team_secret.trim().to_string();
+        if peer_addr.is_empty() || secret.len() < 8 {
+            self.out = Output::Error(
+                "enter peer address (host:port) and team secret (min 8 chars)".into(),
+            );
+            return;
+        }
+        let res = self.open().and_then(|mut store| {
+            let ws = store.workspace().map_err(message)?;
+            let reviews = store.finding_reviews(None, 0, 500).map_err(message)?;
+            let (scope_includes, scope_excludes): (Vec<String>, Vec<String>) =
+                self.scope_live.with_scope(|scope| {
+                    let inc = scope
+                        .rules
+                        .iter()
+                        .filter(|r| r.enabled && r.include)
+                        .map(|r| r.query.source().to_string())
+                        .collect();
+                    let exc = scope
+                        .rules
+                        .iter()
+                        .filter(|r| r.enabled && !r.include)
+                        .map(|r| r.query.source().to_string())
+                        .collect();
+                    (inc, exc)
+                });
+            let snap = camio_core::TeamSnapshot {
+                project_name: ws.project.name.clone(),
+                peer_id: format!("desktop-{}", std::process::id()),
+                updated_at_ms: camio_core::approval::now_ms(),
+                findings: reviews
+                    .iter()
+                    .map(|r| camio_core::SyncedFinding {
+                        sync_key: format!(
+                            "{}:{}",
+                            r.finding.rule.as_deref().unwrap_or("finding"),
+                            r.finding.title
+                        ),
+                        title: r.finding.title.clone(),
+                        rule: r.finding.rule.clone(),
+                        severity: r.finding.severity,
+                        confidence: r.finding.confidence,
+                        detail: r.finding.detail.clone(),
+                        updated_at_ms: r.last_seen_at_ms,
+                    })
+                    .collect(),
+                reviews: reviews
+                    .iter()
+                    .map(|r| camio_core::SyncedReview {
+                        sync_key: format!(
+                            "{}:{}",
+                            r.finding.rule.as_deref().unwrap_or("finding"),
+                            r.finding.title
+                        ),
+                        state: r.state.as_str().to_string(),
+                        note: r.note.clone(),
+                        updated_at_ms: r.last_seen_at_ms,
+                    })
+                    .collect(),
+                scope_includes,
+                scope_excludes,
+                shared_exchanges: Vec::new(),
+            };
+            let outcome = camio_core::team_sync(key.as_deref(), &peer_addr, &secret, &snap)?;
+            let existing: std::collections::HashSet<String> = reviews
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}:{}",
+                        r.finding.rule.as_deref().unwrap_or("finding"),
+                        r.finding.title
+                    )
+                })
+                .collect();
+            let now_ms = camio_core::approval::now_ms();
+            let mut imported = 0usize;
+            for sf in &outcome.merged.findings {
+                if !existing.contains(&sf.sync_key) {
+                    let f = Finding {
+                        id: FindingId(0),
+                        title: sf.title.clone(),
+                        severity: sf.severity,
+                        confidence: sf.confidence,
+                        detail: sf.detail.clone(),
+                        evidence: Vec::new(),
+                        created_at_ms: now_ms,
+                        rule: sf.rule.clone(),
+                    };
+                    if store.insert_finding(&f).is_ok() {
+                        imported += 1;
+                    }
+                }
+            }
+            Ok(format!(
+                "Synced with peer `{}`: sent {}, received {}, imported {} new finding(s), merged total {}.",
+                outcome.peer_id,
+                outcome.sent_items,
+                outcome.received_items,
+                imported,
+                outcome.merged.findings.len()
+            ))
+        });
+        self.out = match res {
+            Ok(msg) => Output::Text(msg),
+            Err(error) => Output::Error(error),
+        };
     }
 
     pub(super) fn open_review(&mut self, id: TaskId) {
@@ -948,16 +1689,25 @@ impl CamioApp {
                 self.refresh_tasks();
             }
         });
+        let any_live_task = self.tasks.list().iter().any(|t| !t.is_terminal());
+        let any_active_review = self
+            .workbench
+            .review_tasks
+            .iter()
+            .any(|t| matches!(t.task.state, TaskState::Pending | TaskState::Running));
         let period = Duration::from_millis(900);
         if self.workbench.tasks_checked.is_none()
-            || self
-                .workbench
-                .tasks_checked
-                .is_some_and(|last| last.elapsed() >= period)
+            || ((any_live_task || any_active_review)
+                && self
+                    .workbench
+                    .tasks_checked
+                    .is_some_and(|last| last.elapsed() >= period))
         {
             self.refresh_tasks();
         }
-        ui.ctx().request_repaint_after(period);
+        if any_live_task || any_active_review {
+            ui.ctx().request_repaint_after(period);
+        }
         let mut selected = None;
         if self.workbench.review_tasks.is_empty() {
             ui.label("No review runs yet.");
@@ -999,8 +1749,9 @@ impl CamioApp {
             ui.label(
                 RichText::new(format!("Review #{} · {:?}", task.task.id, task.task.state)).strong(),
             );
+            let denom = task.limit.max(1) as f32;
             ui.add(
-                egui::ProgressBar::new(task.counts.examined as f32 / task.limit as f32).text(
+                egui::ProgressBar::new((task.counts.examined as f32 / denom).clamp(0.0, 1.0)).text(
                     format!(
                         "{} examined · {} matched · {} findings",
                         task.counts.examined, task.counts.scanned, task.counts.findings
@@ -1195,6 +1946,9 @@ impl CamioApp {
         }
         let mut draft = None;
         let mut inspect = None;
+        // F14: the retest action, collected during rendering and applied after,
+        // because a run needs `&mut self` while the row is still borrowed.
+        let mut retest: Option<(i64, bool)> = None;
         if self.workbench.findings.is_empty() {
             ui.label("No findings on this page.");
         }
@@ -1218,6 +1972,43 @@ impl CamioApp {
                         if ui.button("Triage finding").clicked() {
                             draft = Some((review.finding.id, review.state, review.note.clone()));
                         }
+                        // The retest drives the app's one retest flow
+                        // (`run_retest`): it replays this finding's evidence
+                        // request, re-runs the active and passive checks, and
+                        // reports STILL PRESENT versus not-reproduced — gated,
+                        // audited, and identical to `camio retest`. "& mark"
+                        // additionally writes the finding's status from the
+                        // result, the GUI equivalent of `--mark`.
+                        let can_retest = retest_action::retestable(&review.finding);
+                        if ui
+                            .add_enabled(can_retest, egui::Button::new("Retest finding"))
+                            .clicked()
+                        {
+                            retest = Some((
+                                retest_action::review_id(review),
+                                self.offensive.retest_mark,
+                            ));
+                        }
+                        if ui
+                            .add_enabled(can_retest, egui::Button::new("Retest & mark"))
+                            .clicked()
+                        {
+                            retest = Some((retest_action::review_id(review), true));
+                        }
+                        if ui
+                            .checkbox(&mut self.offensive.retest_mark, "mark from result")
+                            .changed()
+                        {
+                            // Persisted in the pane's own state, so it survives
+                            // a re-render and is shared with the Retest surface.
+                        }
+                        if !can_retest {
+                            ui.label(
+                                RichText::new("no evidence exchange to replay")
+                                    .small()
+                                    .weak(),
+                            );
+                        }
                     },
                 );
             });
@@ -1227,6 +2018,33 @@ impl CamioApp {
         }
         if let Some(id) = inspect {
             self.open_inspector(id);
+        }
+        if let Some((id, mark)) = retest {
+            // The replay is spelled out before anything is sent, then the run
+            // needs one explicit confirmation — the GUI shape of the CLI's
+            // preview/`--confirm` gate.
+            match self.prepare_retest(id) {
+                Ok(preview) => self.workbench.retest_confirm = Some((id, mark, preview)),
+                Err(error) => self.out = Output::Error(error),
+            }
+        }
+        if let Some((id, mark, preview)) = self.workbench.retest_confirm.clone() {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(preview).color(egui::Color32::from_rgb(210, 153, 34)));
+                if ui.button("Send retest").clicked() {
+                    self.workbench.retest_confirm = None;
+                    self.retest_finding(id, mark);
+                    // A marked retest changes the finding's review row, so the
+                    // list re-reads rather than showing the status it had before.
+                    if mark {
+                        self.refresh_findings();
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.workbench.retest_confirm = None;
+                }
+            });
         }
         ui.horizontal(|ui| {
             if ui
@@ -1289,37 +2107,147 @@ impl CamioApp {
     fn refresh_artifacts(&mut self) {
         match self.open().and_then(|store| {
             store
-                .artifacts(self.workbench.artifact_before)
+                .artifacts_page(self.workbench.artifact_before)
                 .map_err(message)
         }) {
-            Ok(artifacts) => self.workbench.artifacts = artifacts,
+            Ok((artifacts, next)) => {
+                // Cursor for the *next* page, not "the last row I happen to have".
+                self.workbench.artifact_has_next = next.is_some();
+                self.workbench.artifacts = artifacts;
+            }
             Err(error) => self.out = Output::Error(error),
         }
     }
 
+    fn start_registry_probe(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.parity.int_tools_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("camio-registry-probe".into())
+            .spawn(move || {
+                let _ = tx.send(camio_integrations::registry());
+            });
+    }
+
     pub(super) fn integrations_ui(&mut self, ui: &mut egui::Ui) {
-        // Run Nuclei (external) as a tracked background task.
-        ui.heading("Run Nuclei (external)");
-        ui.horizontal(|ui| {
-            ui.label("Target URL");
+        if let Some(rx) = self.parity.int_tools_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(tools) => {
+                    self.parity.int_tools = Some(tools);
+                    self.parity.int_tools_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(120));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.parity.int_tools_rx = None;
+                }
+            }
+        }
+        ui.heading("Integration registry & runner");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("External security tools managed by Camio with scope + confirmation gates.");
+            if ui
+                .add_enabled(
+                    self.parity.int_tools_rx.is_none(),
+                    egui::Button::new("Refresh status").small(),
+                )
+                .clicked()
+            {
+                self.start_registry_probe();
+            }
+            if self.parity.int_tools_rx.is_some() {
+                ui.spinner();
+                ui.label(RichText::new("probing installed binaries…").small().weak());
+            }
+        });
+        if self.parity.int_tools.is_none() && self.parity.int_tools_rx.is_none() {
+            self.start_registry_probe();
+        }
+        let ok_col = self.theme.ok_color();
+        let warn_col = self.theme.warn_color();
+        if let Some(tools) = &self.parity.int_tools {
+            egui::Grid::new("integrations-registry-grid")
+                .striped(true)
+                .num_columns(4)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("Tool");
+                    ui.strong("Status");
+                    ui.strong("Version");
+                    ui.strong("Purpose");
+                    ui.end_row();
+                    for t in tools {
+                        ui.strong(t.name);
+                        ui.colored_label(
+                            if t.installed { ok_col } else { warn_col },
+                            if t.installed { "installed" } else { "missing" },
+                        );
+                        ui.monospace(t.version.as_deref().unwrap_or("-"));
+                        ui.label(t.purpose);
+                        ui.end_row();
+                    }
+                });
+        }
+        ui.separator();
+
+        let tools = ["nuclei", "httpx", "subfinder", "rustsploit"];
+        let selected_tool = tools[self.parity.int_tool_idx.min(tools.len() - 1)];
+        ui.heading("Run external integration");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Tool:");
+            egui::ComboBox::from_id_salt("int-tool-select")
+                .selected_text(selected_tool)
+                .show_ui(ui, |ui| {
+                    for (idx, name) in tools.iter().enumerate() {
+                        ui.selectable_value(&mut self.parity.int_tool_idx, idx, *name);
+                    }
+                });
+            ui.label("Target URL / Host:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.nuclei_url)
                     .hint_text("https://authorized-target")
-                    .desired_width(260.0),
+                    .desired_width(240.0),
+            );
+            if selected_tool == "rustsploit" {
+                ui.label("Module:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.parity.int_module)
+                        .hint_text("port_scanner")
+                        .desired_width(140.0),
+                );
+            }
+            ui.label("Timeout (s):");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.parity.int_timeout_secs).desired_width(50.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.confirm,
+                "confirm (execute external tool against in-scope target)",
             );
             if ui
                 .add_enabled(
                     !self.nuclei_url.trim().is_empty(),
-                    egui::Button::new("▶ Run Nuclei"),
+                    egui::Button::new(format!("▶ Run {selected_tool}")),
                 )
                 .clicked()
             {
-                self.start_nuclei();
+                let target = self.nuclei_url.clone();
+                let module = self.parity.int_module.clone();
+                let timeout = self
+                    .parity
+                    .int_timeout_secs
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(120);
+                self.start_integration(selected_tool, &target, &module, timeout);
             }
         });
         ui.label(
             egui::RichText::new(
-                "Runs as a background task (see Tasks) with Cancel; scope-gated, saved to this workspace. Requires nuclei on PATH.",
+                "Runs as a tracked background task (see Tasks) with Cancel, scope gate, and workspace audit logging.",
             )
             .weak()
             .size(11.0),
@@ -1394,7 +2322,7 @@ impl CamioApp {
                 self.workbench.artifact_before = None;
                 self.refresh_artifacts();
             }
-            if self.workbench.artifacts.len() == 50 && ui.button("Older artifacts").clicked() {
+            if self.workbench.artifact_has_next && ui.button("Older artifacts").clicked() {
                 self.workbench.artifact_before =
                     self.workbench.artifacts.last().map(|artifact| artifact.id);
                 self.refresh_artifacts();
@@ -1656,16 +2584,9 @@ impl CamioApp {
     }
 
     pub(super) fn workbench_notice(&self, ui: &mut egui::Ui) {
-        match &self.out {
-            Output::Text(text) => {
-                ui.separator();
-                ui.label(text);
-            }
-            Output::Error(error) => {
-                ui.separator();
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            _ => {}
+        if !matches!(self.out, Output::None) {
+            ui.separator();
+            self.output_ui(ui);
         }
     }
 }
@@ -1783,12 +2704,12 @@ fn message_view(ui: &mut egui::Ui, inspector: &Inspector) {
                 ));
             }
             MessageView::Hex => {
-                use std::fmt::Write;
                 let mut text = String::new();
                 for (index, chunk) in body.as_bytes().chunks(16).enumerate() {
-                    let _ = write!(text, "{:06x}  ", index * 16);
+                    let offset = index * 16;
+                    text.push_str(&format!("{offset:06x}  "));
                     for byte in chunk {
-                        let _ = write!(text, "{byte:02x} ");
+                        text.push_str(&format!("{byte:02x} "));
                     }
                     text.push('\n');
                 }

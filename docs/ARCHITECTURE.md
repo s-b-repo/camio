@@ -51,7 +51,7 @@ holds to a few invariants, and everything else follows from them.
 | **Foundation** | `camio-core`, `camio-store`, `camio-tasks` | Shared types (fingerprint, scope, policy, CamioQL, model, Match & Replace, CVSS, rate limiter, AI-guard); indexed storage; the background-task runtime (states, progress, cooperative cancel, results) |
 | **Engine + transport** | `camio-engine`, `camio-request` | Supervise/launch the managed Camoufox browser; send tool traffic through the matched BoringSSL engine |
 | **Capabilities** | `camio-proxy`, `camio-scan`, `camio-active`, `camio-automate`, `camio-oast`, `camio-convert`, `camio-sequencer`, `camio-import`, `camio-integrations`, `camio-ai` | Proxy, passive/active scanning, Intruder, OAST, decode/diff, entropy, importers, external-tool adapters, the optional AI assistant |
-| **Interfaces** | `camio-cli`, `camio-app`, `camio-web`, `camio-mcp` | The same capabilities over a CLI, a native egui window, a loopback web UI, and an MCP server |
+| **Interfaces** | `camio-cli`, `camio-app`, `camio-web`, `camio-mcp` | The same capabilities over a CLI, a native egui window (`camio-app` / `camio native`), a loopback web UI (`camio ui`, default `127.0.0.1:777`), and an MCP server |
 
 The `browser/` directory is a separate build: a Camio-branded **LibreWolf fork**
 compiled in CI (see [browser/README.md](../browser/README.md)).

@@ -22,7 +22,7 @@
 //! stops data-flow attacks where a compromised server tries to redirect
 //! the AI at a fresh target.
 
-use crate::chain::{materialize, Chain, ChainError, ChainState, MaterializedStep};
+use crate::chain::{materialize, skipped_steps, Chain, ChainError, ChainState, MaterializedStep};
 use camio_core::ai_guard::{target_authorized, verify_binding, AiGuardError, SessionKey};
 use camio_core::SessionBinding;
 
@@ -63,12 +63,22 @@ impl From<ChainError> for AiChainError {
 /// authorized; a step whose URL is not authorized causes the whole
 /// operation to fail with [`AiGuardError::TargetNotAuthorized`] — the
 /// server never partially runs a chain that a rogue AI tried to escape.
+///
+/// The second element of the tuple is the list of steps a `when` predicate
+/// excluded. A caller that drops it cannot tell "the login step was skipped and
+/// every probe ran unauthenticated" from "the target is clean", which is a false
+/// negative in the tool's most important report.
+/// A chain's runnable steps, plus the steps a `when` predicate excluded as
+/// `(step label, why)`. The second half is not decoration — dropping it makes a
+/// skipped login step indistinguishable from a clean target.
+pub type AuthorizedChain = (Vec<MaterializedStep>, Vec<(String, String)>);
+
 pub fn authorize_chain_steps(
     chain: &Chain,
     state: &ChainState,
     binding: &SessionBinding,
     key: &SessionKey,
-) -> Result<Vec<MaterializedStep>, AiChainError> {
+) -> Result<AuthorizedChain, AiChainError> {
     verify_binding(binding, key)?;
     let steps = materialize(chain, state)?;
     for s in &steps {
@@ -78,7 +88,7 @@ pub fn authorize_chain_steps(
             )));
         }
     }
-    Ok(steps)
+    Ok((steps, skipped_steps(chain, state)))
 }
 
 /// Variant used when a step's response has fed an extractor-sourced
@@ -137,8 +147,10 @@ mod tests {
                 "two",
                 HttpRequest::get("https://example.com/b"),
             ));
-        let steps = authorize_chain_steps(&chain, &ChainState::new(), &b, &key()).unwrap();
+        let (steps, skipped) =
+            authorize_chain_steps(&chain, &ChainState::new(), &b, &key()).unwrap();
         assert_eq!(steps.len(), 2);
+        assert!(skipped.is_empty());
     }
 
     #[test]
@@ -225,7 +237,9 @@ mod tests {
                 },
             ),
         );
-        let steps = authorize_chain_steps(&chain, &ChainState::new(), &b, &key()).unwrap();
+        let (steps, skipped) =
+            authorize_chain_steps(&chain, &ChainState::new(), &b, &key()).unwrap();
         assert_eq!(steps.len(), 1);
+        assert!(skipped.is_empty());
     }
 }

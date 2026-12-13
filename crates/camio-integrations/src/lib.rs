@@ -14,9 +14,34 @@
 pub mod httpx;
 pub mod nuclei;
 pub mod registry;
+pub mod rustploit;
 pub mod subfinder;
 
+/// Join a tool's reader thread, keeping its output.
+///
+/// A reader that panicked (an I/O error it did not expect) otherwise yields an
+/// empty string, which every caller reads as "the tool found nothing" — a false
+/// negative a security tool must not be able to produce silently. The output is
+/// still returned so a run can continue, but the failure is visible.
+pub(crate) fn join_output(reader: std::thread::JoinHandle<String>, label: &str) -> String {
+    match reader.join() {
+        Ok(text) => text,
+        Err(_) => {
+            eprintln!(
+                "camio-integrations: {label} output reader failed; results may be incomplete"
+            );
+            String::new()
+        }
+    }
+}
+
 pub use registry::{probe_tool, registry, ToolInfo, ToolStatus, KNOWN_TOOLS};
+
+pub use rustploit::{
+    parse_rustsploit_output, redact_secrets, run_rustsploit, run_rustsploit_cancellable,
+    rustsploit_to_findings, scope_decision, HitKind, RustploitOptions, RustploitResult,
+    RustploitRun, RustsploitHealth,
+};
 
 pub use httpx::{
     parse_httpx_jsonl, run_httpx, run_httpx_cancellable, run_httpx_raw,
@@ -28,7 +53,8 @@ pub use nuclei::{
     NucleiOptions,
 };
 pub use subfinder::{
-    parse_subfinder_jsonl, run_subfinder, unique_hosts, Subdomain, SubfinderOptions,
+    parse_subfinder_jsonl, run_subfinder, run_subfinder_cancellable, unique_hosts, Subdomain,
+    SubfinderOptions,
 };
 
 use std::fmt;
@@ -64,6 +90,35 @@ impl fmt::Display for IntegrationError {
 
 impl std::error::Error for IntegrationError {}
 
+/// Strip CSI escape sequences (ESC '[' … final byte) from one line of tool
+/// output. Tools that colorize when attached to a terminal are driven here as
+/// pipes, but at least one adapter's tool (rustsploit) emits ANSI from its
+/// tracing subscriber even when stdout is a pipe, so every parser strips.
+#[allow(dead_code)]
+pub(crate) fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut bytes = line.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b == 0x1b {
+            if bytes.peek() == Some(&b'[') {
+                bytes.next();
+                for c in bytes.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(b as char);
+    }
+    out
+}
+
 /// Hard cap on captured tool stdout (16 MiB) so a runaway tool can't exhaust
 /// memory; output past this is dropped and parsing proceeds on what was kept.
-pub(crate) const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+///
+/// `pub` (not `pub(crate)`) because the front ends show an operator-facing
+/// warning when a tool's output is truncated at this bound, and the number they
+/// read about must be the same constant the reader actually enforced.
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;

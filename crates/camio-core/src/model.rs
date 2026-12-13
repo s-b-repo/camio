@@ -159,6 +159,45 @@ impl HeaderList {
         self.0.push(Header::new(name, value));
     }
 
+    /// Replace every existing header matching `name` (case-insensitively) with
+    /// a single entry `(name, value)`, or append if none was present.
+    /// Drop every header with this name, returning how many were removed.
+    ///
+    /// Exists so a probe that changes a request's *framing* — clearing the body
+    /// for a TRACE/OPTIONS/HEAD probe — can drop the `Content-Length` /
+    /// `Transfer-Encoding` the base request carried. `prepare_request` only fills
+    /// a `Content-Length` when one is absent, so a stale one otherwise survives
+    /// onto a body-less probe: the request declares N bytes and sends none,
+    /// which a stateful target answers with a desync or a 400.
+    pub fn remove_all(&mut self, name: &str) -> usize {
+        let before = self.0.len();
+        self.0.retain(|h| !h.name.eq_ignore_ascii_case(name));
+        before - self.0.len()
+    }
+
+    pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        let value = value.into();
+        let mut replaced = false;
+        self.0.retain_mut(|h| {
+            if h.name.eq_ignore_ascii_case(&name) {
+                if !replaced {
+                    h.name = name.clone();
+                    h.value = value.clone();
+                    replaced = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+        if !replaced {
+            self.0.push(Header::new(name, value));
+        }
+    }
+
     /// First value for `name`, matched case-insensitively (HTTP header names are
     /// case-insensitive even though we preserve the original casing).
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -290,6 +329,14 @@ impl HttpRequest {
         self.parsed_url()
             .map(|u| u.path().to_string())
             .unwrap_or_default()
+    }
+
+    /// Resolve this request's URL against a redirect `Location` (absolute,
+    /// scheme-relative, origin-relative, or path-relative), returning the next
+    /// absolute URL, or `None` if either cannot be parsed. The caller must still
+    /// re-check the result against scope before sending it.
+    pub fn resolve_redirect(&self, location: &str) -> Option<String> {
+        resolve_redirect(&self.url, location)
     }
 
     pub fn query(&self) -> Option<String> {
@@ -511,12 +558,25 @@ impl Severity {
 }
 
 /// Finding confidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Ordered strongest-last so `<`/`>` compare by strength and a merge can promote
+/// the weaker of two findings for the same host and title (see
+/// `camio_scan::upsert`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
     Tentative,
     Firm,
     Certain,
+}
+
+/// Resolve a redirect `Location` against the URL it came from (absolute,
+/// scheme-relative, origin-relative, or path-relative), returning the next
+/// absolute URL or `None`. Shared by every Replay/send path so redirect
+/// following behaves identically; callers re-check the result against scope.
+pub fn resolve_redirect(base: &str, location: &str) -> Option<String> {
+    let base = Url::parse(base).ok()?;
+    base.join(location.trim()).ok().map(|u| u.to_string())
 }
 
 /// A security finding with evidence linking back to exchanges (plan §8).
@@ -531,6 +591,21 @@ pub struct Finding {
     /// Exchanges that are evidence for this finding.
     pub evidence: Vec<ExchangeId>,
     pub created_at_ms: i64,
+    /// Stable, kebab-case id of the check that produced this finding (e.g.
+    /// `reflected-xss`, `http-method-audit`). Used as the report/SARIF `ruleId`
+    /// and as a stable key for cross-run deduplication (plan §4.1, §F14). Added
+    /// additively: older stored findings decode with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+}
+
+impl Finding {
+    /// Set this finding's producing-check id (its report/SARIF `ruleId`).
+    #[must_use]
+    pub fn with_rule(mut self, rule: impl Into<String>) -> Self {
+        self.rule = Some(rule.into());
+        self
+    }
 }
 
 impl Finding {
@@ -560,6 +635,11 @@ impl Finding {
     /// if `vector` is not a valid CVSS string (ergonomic during construction).
     #[must_use]
     pub fn with_cvss(mut self, vector: &str) -> Self {
+        // The builder contract is "leave the severity unchanged if the vector
+        // is not a valid CVSS string" — ignoring the error *is* the documented
+        // behaviour, and the alternative (panicking, or forcing every caller to
+        // handle a parse error) would be worse for a convenience constructor.
+        // audit-allow: B5
         let _ = self.apply_cvss(vector);
         self
     }
@@ -578,6 +658,7 @@ mod finding_cvss_tests {
             detail: "parameter id".into(),
             evidence: vec![],
             created_at_ms: 0,
+            rule: None,
         }
     }
 

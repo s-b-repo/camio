@@ -59,33 +59,46 @@ use std::io::Read;
 pub struct SessionKey([u8; 32]);
 
 impl SessionKey {
-    /// Sample 32 bytes from `/dev/urandom`. If that read fails (e.g.
-    /// containers that haven't exposed `/dev/urandom`), fall back to a
-    /// `SHA-256(time | pid | counter)` seed — weaker but deterministic to
-    /// debug. Prefer [`SessionKey::from_bytes`] in tests.
+    /// Sample 32 bytes of OS entropy.
+    ///
+    /// The sources are tried strongest-first. `/dev/urandom` is read directly;
+    /// if it is unavailable, `getrandom` is used — the same syscall
+    /// `secretbox` relies on, and one that does not exist as a *file* a
+    /// container can simply fail to mount.
+    ///
+    /// There is deliberately **no entropy fallback**. The previous fallback
+    /// derived the key from `SHA-256(nanos ‖ pid ‖ constant)` — recomputable by
+    /// anyone who can observe a process's start time, and identical for two
+    /// processes sharing a pid and nanosecond — and it failed *silently*, so a
+    /// binding would keep "working" with a key an adversary can recompute. A
+    /// session key is the root of the whole signed-capability design: a weak one
+    /// does not weaken it, it removes it. If the OS cannot supply entropy, this
+    /// panics rather than minting a guessable key.
     pub fn generate() -> Self {
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            let mut buf = [0u8; 32];
-            if f.read_exact(&mut buf).is_ok() {
-                return SessionKey(buf);
-            }
+        let mut buf = [0u8; 32];
+        // /dev/urandom missing means "use the getrandom path"; probing is intended.
+        // audit-allow: B4
+        let from_urandom = std::fs::File::open("/dev/urandom").ok().and_then(|mut f| {
+            f.read_exact(&mut buf)
+                .inspect_err(|e| {
+                    eprintln!("camio: reading /dev/urandom for a session key: {e}");
+                })
+                .is_ok()
+                .then_some(())
+        });
+        if from_urandom.is_none() {
+            // The syscall path: works where the file does not, including
+            // seccomp profiles that allow `getrandom` but not opening
+            // character devices.
+            getrandom::fill(&mut buf).unwrap_or_else(|e| {
+                panic!(
+                    "no OS entropy for a session key ({e}); the AI session \
+                     binding would be signed with a guessable key, so it is \
+                     refused rather than weakened"
+                )
+            });
         }
-        // Fallback: this path is only hit on exotic platforms; log it loud
-        // in the Debug output so a reviewer sees it even if the binding
-        // works.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let mut h = Sha256::new();
-        h.update(now.to_le_bytes());
-        h.update(pid.to_le_bytes());
-        h.update(b"camio-session-key-fallback");
-        let d = h.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&d);
-        SessionKey(out)
+        SessionKey(buf)
     }
 
     /// Construct from explicit bytes. The caller is responsible for the
@@ -191,7 +204,8 @@ pub enum AiGuardError {
     /// The URL could not be parsed well enough to extract a host.
     MalformedUrl(String),
     /// The caller passed a hex string that isn't valid hex.
-    BadHex(String),
+    /// The binding's tag is not valid hex — plus what the decoder said.
+    BadHex { tag: String, source: String },
     /// An integrity-locked path changed mid-session. `path` names the
     /// first divergence; the full list is in [`verify_integrity`]'s
     /// return value. Treat this as a cold-stop: refuse the operation,
@@ -228,7 +242,9 @@ impl fmt::Display for AiGuardError {
                 )
             }
             AiGuardError::MalformedUrl(u) => write!(f, "AI-guard: malformed URL `{u}`"),
-            AiGuardError::BadHex(s) => write!(f, "AI-guard: invalid hex `{s}`"),
+            AiGuardError::BadHex { tag, source } => {
+                write!(f, "AI-guard: invalid hex `{tag}`: {source}")
+            }
             AiGuardError::IntegrityBreach(p) => write!(
                 f,
                 "AI-guard: integrity-locked path changed during session: {p}"
@@ -370,8 +386,10 @@ pub fn verify_binding(binding: &SessionBinding, key: &SessionKey) -> Result<(), 
         integrity_hash: binding.integrity_hash.clone(),
     };
     let fresh = sign_unsigned(&unsigned, key);
-    let claimed =
-        hex_decode(&binding.tag).map_err(|_| AiGuardError::BadHex(binding.tag.clone()))?;
+    let claimed = hex_decode(&binding.tag).map_err(|e| AiGuardError::BadHex {
+        tag: binding.tag.clone(),
+        source: e.to_string(),
+    })?;
     if ct_eq(&fresh, &claimed) {
         Ok(())
     } else {
@@ -608,16 +626,31 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
+/// Decode hex, naming the first byte that is not a hex digit. Returning a
+/// bare `()` made a forged tag and a truncated one indistinguishable.
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
-        return Err(());
+        return Err(format!("{} is not an even number of hex digits", s.len()));
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let h = from_hex(bytes[i])?;
-        let l = from_hex(bytes[i + 1])?;
+        // The source error is unit-typed and carries no information;
+        // the replacement names the offending byte or column.
+        // audit-allow: B7
+        let h = from_hex(bytes[i])
+            .map_err(|_| format!("byte {i} (`{}`) is not a hex digit", bytes[i] as char))?;
+        // The source error is unit-typed and carries no information;
+        // the replacement names the offending byte or column.
+        // audit-allow: B7
+        let l = from_hex(bytes[i + 1]).map_err(|_| {
+            format!(
+                "byte {} (`{}`) is not a hex digit",
+                i + 1,
+                bytes[i + 1] as char
+            )
+        })?;
         out.push((h << 4) | l);
         i += 2;
     }
@@ -1076,6 +1109,7 @@ mod tests {
             detail: "".into(),
             evidence: vec![ExchangeId(1)],
             created_at_ms: 0,
+            rule: None,
         };
         let f2 = Finding {
             id: FindingId(2),
@@ -1085,6 +1119,7 @@ mod tests {
             detail: "".into(),
             evidence: vec![ExchangeId(2)],
             created_at_ms: 0,
+            rule: None,
         };
         let out = authorize_findings(&b, vec![f1.clone(), f2.clone()], |id| match id {
             ExchangeId(1) => Some("authorized.test".into()),

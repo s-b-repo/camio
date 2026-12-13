@@ -19,6 +19,96 @@ pub struct Baseline {
     pub body_len: usize,
 }
 
+/// A bucketed view of the response statuses across a batch of sends — the "how
+/// did the target respond?" summary the automation surfaces (plan §10 "Results
+/// and filters"). After a sweep, 2xx-vs-5xx is the first thing worth seeing: a
+/// cluster of `5xx`s usually marks an input the server choked on (a likely
+/// injection point), while a `2xx` where a `4xx` was expected marks an
+/// authorization or method flaw.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSummary {
+    /// Total responses considered (including ones with no response).
+    pub total: usize,
+    /// Sends that produced no response (refused, transport error).
+    pub no_response: usize,
+    /// 1xx informational.
+    pub informational: usize,
+    /// 2xx success.
+    pub success: usize,
+    /// 3xx redirection.
+    pub redirect: usize,
+    /// 4xx client error.
+    pub client_error: usize,
+    /// 5xx server error — the bucket most worth attention after a campaign.
+    pub server_error: usize,
+    /// Exact `(status code, count)` pairs, ascending by code.
+    pub by_code: Vec<(u16, usize)>,
+}
+
+impl StatusSummary {
+    /// Bucket an iterator of optional status codes (`None` = no response).
+    pub fn from_statuses<I: IntoIterator<Item = Option<u16>>>(iter: I) -> Self {
+        let mut summary = StatusSummary::default();
+        let mut codes: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
+        for status in iter {
+            summary.total += 1;
+            match status {
+                None => summary.no_response += 1,
+                Some(code) => {
+                    *codes.entry(code).or_insert(0) += 1;
+                    match code {
+                        100..=199 => summary.informational += 1,
+                        200..=299 => summary.success += 1,
+                        300..=399 => summary.redirect += 1,
+                        400..=499 => summary.client_error += 1,
+                        500..=599 => summary.server_error += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        summary.by_code = codes.into_iter().collect();
+        summary
+    }
+
+    /// Bucket the responses of a batch of completed exchanges.
+    pub fn from_exchanges<'a, I: IntoIterator<Item = &'a HttpExchange>>(iter: I) -> Self {
+        Self::from_statuses(
+            iter.into_iter()
+                .map(|ex| ex.response.as_ref().map(|r| r.status)),
+        )
+    }
+
+    /// A compact one-line rendering, e.g. `2xx:12 3xx:1 4xx:3 5xx:2` (only
+    /// non-zero buckets, with `no-resp` appended when some sends had no reply).
+    pub fn oneline(&self) -> String {
+        let mut parts = Vec::new();
+        if self.informational > 0 {
+            parts.push(format!("1xx:{}", self.informational));
+        }
+        if self.success > 0 {
+            parts.push(format!("2xx:{}", self.success));
+        }
+        if self.redirect > 0 {
+            parts.push(format!("3xx:{}", self.redirect));
+        }
+        if self.client_error > 0 {
+            parts.push(format!("4xx:{}", self.client_error));
+        }
+        if self.server_error > 0 {
+            parts.push(format!("5xx:{}", self.server_error));
+        }
+        if self.no_response > 0 {
+            parts.push(format!("no-resp:{}", self.no_response));
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
 /// One classified campaign result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassifiedResult {
@@ -142,6 +232,83 @@ fn classify_one(
         length_delta,
         flags,
     }
+}
+
+/// A structural cluster of Intruder responses sharing `(status, length_bucket, flags)`.
+/// Sorted rarest-first so anomalous responses jump out above repetitive baseline noise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnomalyCluster {
+    pub status: Option<u16>,
+    /// Floor bucket in bytes (0, 64, 128, ... rounded down to nearest multiple of 64).
+    pub len_bucket: usize,
+    pub flags: Vec<String>,
+    pub count: usize,
+    pub sample_payloads: Vec<String>,
+}
+
+/// Group classified Intruder results by response signature `(status, len_bucket, flags)`
+/// and return clusters ordered from smallest count (highest anomaly signal) to largest.
+pub fn cluster_results(results: &[ClassifiedResult]) -> Vec<AnomalyCluster> {
+    use std::collections::BTreeMap;
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Key {
+        status: Option<u16>,
+        len_bucket: usize,
+        flags: Vec<String>,
+    }
+
+    let mut buckets: BTreeMap<Key, (usize, Vec<String>)> = BTreeMap::new();
+    for r in results {
+        let len_bucket = r.body_len.map(|l| (l / 64) * 64).unwrap_or(0);
+        let key = Key {
+            status: r.status,
+            len_bucket,
+            flags: r.flags.clone(),
+        };
+        let entry = buckets.entry(key).or_insert_with(|| (0, Vec::new()));
+        entry.0 += 1;
+        if entry.1.len() < 4 && !r.payloads.is_empty() {
+            let p = r.payloads.join(" | ");
+            if !entry.1.contains(&p) {
+                entry.1.push(p);
+            }
+        }
+    }
+    let mut clusters: Vec<AnomalyCluster> = buckets
+        .into_iter()
+        .map(|(k, (count, sample_payloads))| AnomalyCluster {
+            status: k.status,
+            len_bucket: k.len_bucket,
+            flags: k.flags,
+            count,
+            sample_payloads,
+        })
+        .collect();
+    clusters.sort_by_key(|c| (c.count, c.status.unwrap_or(0)));
+    clusters
+}
+
+/// Apply a bounded regular-expression Grep-Extract over each exchange's response
+/// body (returning group 1 if present, else the full match, capped to 120 chars).
+pub fn grep_extract(
+    results: &[(Vec<String>, HttpExchange)],
+    pattern: &str,
+) -> Result<Vec<Option<String>>, String> {
+    let re = regex::RegexBuilder::new(pattern)
+        .size_limit(256 * 1024)
+        .build()
+        .map_err(|e| format!("invalid grep regex: {e}"))?;
+    Ok(results
+        .iter()
+        .map(|(_, ex)| {
+            let resp = ex.response.as_ref()?;
+            let text = resp.body.as_text();
+            let caps = re.captures(&text)?;
+            let matched = caps.get(1).or_else(|| caps.get(0))?.as_str();
+            Some(matched.chars().take(120).collect())
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -363,5 +530,109 @@ mod reflection_tests {
             None,
         );
         assert!(!out[0].flags.iter().any(|f| f == "reflected"));
+    }
+}
+
+#[cfg(test)]
+mod status_summary_tests {
+    use super::*;
+    use camio_core::{Body, HeaderList, HttpRequest, HttpResponse, HttpVersion, Source};
+
+    #[test]
+    fn buckets_by_status_class() {
+        let s = StatusSummary::from_statuses([
+            Some(200),
+            Some(201),
+            Some(301),
+            Some(404),
+            Some(403),
+            Some(500),
+            Some(500),
+            None,
+        ]);
+        assert_eq!(s.total, 8);
+        assert_eq!(s.success, 2);
+        assert_eq!(s.redirect, 1);
+        assert_eq!(s.client_error, 2);
+        assert_eq!(s.server_error, 2);
+        assert_eq!(s.no_response, 1);
+        // by_code is ascending and exact.
+        assert_eq!(
+            s.by_code,
+            vec![(200, 1), (201, 1), (301, 1), (403, 1), (404, 1), (500, 2)]
+        );
+    }
+
+    #[test]
+    fn oneline_lists_only_nonzero_buckets() {
+        let s = StatusSummary::from_statuses([Some(200), Some(200), Some(500), None]);
+        assert_eq!(s.oneline(), "2xx:2 5xx:1 no-resp:1");
+        assert_eq!(StatusSummary::default().oneline(), "none");
+    }
+
+    #[test]
+    fn summarizes_exchanges() {
+        fn ex(status: u16) -> HttpExchange {
+            let resp = HttpResponse {
+                status,
+                version: HttpVersion::Http11,
+                reason: None,
+                headers: HeaderList::new(),
+                body: Body::empty(),
+            };
+            HttpExchange::new(HttpRequest::get("https://x.test/"), Source::Automate)
+                .with_response(resp)
+        }
+        let exchanges = vec![ex(200), ex(500), ex(404)];
+        let s = StatusSummary::from_exchanges(&exchanges);
+        assert_eq!(s.success, 1);
+        assert_eq!(s.server_error, 1);
+        assert_eq!(s.client_error, 1);
+    }
+
+    #[test]
+    fn serde_roundtrips() {
+        let s = StatusSummary::from_statuses([Some(200), Some(500)]);
+        let json = serde_json::to_string(&s).unwrap();
+        let back: StatusSummary = serde_json::from_str(&json).unwrap();
+        assert_eq!(s, back);
+    }
+
+    #[test]
+    fn clusters_surface_rarest_anomaly_first_and_grep_extracts_capture() {
+        fn ex(status: u16, body: &str) -> HttpExchange {
+            let resp = HttpResponse {
+                status,
+                version: HttpVersion::Http11,
+                reason: None,
+                headers: HeaderList::new(),
+                body: Body::from_text(body),
+            };
+            HttpExchange::new(HttpRequest::get("https://x.test/"), Source::Automate)
+                .with_response(resp)
+        }
+        let base = Baseline {
+            status: 404,
+            body_len: 12,
+        };
+        let rows_in = vec![
+            (vec!["p1".to_string()], ex(404, "not found...")),
+            (vec!["p2".to_string()], ex(404, "not found...")),
+            (vec!["p3".to_string()], ex(404, "not found...")),
+            (vec!["admin".to_string()], ex(200, "token=sec_991 end")),
+        ];
+        let classified = classify(&rows_in, Some(&base), None);
+        let clusters = cluster_results(&classified);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].status, Some(200));
+        assert_eq!(clusters[0].count, 1);
+        assert_eq!(clusters[0].sample_payloads, vec!["admin".to_string()]);
+        assert_eq!(clusters[1].status, Some(404));
+        assert_eq!(clusters[1].count, 3);
+
+        let hits = grep_extract(&rows_in, r"token=([a-z0-9_]+)").unwrap();
+        assert_eq!(hits[0], None);
+        assert_eq!(hits[3].as_deref(), Some("sec_991"));
+        assert!(grep_extract(&rows_in, "[unclosed").is_err());
     }
 }

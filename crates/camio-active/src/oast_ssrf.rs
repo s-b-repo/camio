@@ -31,11 +31,16 @@ pub fn run_oast_ssrf(
     collector: &Collector,
     settle: Duration,
 ) -> Vec<Finding> {
-    let mut out = Vec::new();
-    // One settle window for the whole run, set on the first successful send.
-    let mut deadline: Option<std::time::Instant> = None;
+    let mut sent = Vec::new();
     for (kind, name) in dedup_params(discovered_params(base)) {
-        let token = collector.new_token();
+        // Without a token there is nothing to correlate, so stop the run rather
+        // than probing with a guessable one.
+        let Ok(token) = collector.new_token() else {
+            // One line, not a panic: every later probe needs the same token
+            // machinery, so continuing would only repeat the failure.
+            eprintln!("camio: OAST probes stopped — no random bytes for a correlation token");
+            break;
+        };
         let url = collector.callback_url(&token);
         let before = collector.for_token(&token).len();
 
@@ -43,35 +48,100 @@ pub fn run_oast_ssrf(
         let Some(exchange) = send(probe) else {
             continue; // refused / out of budget / transport error
         };
+        sent.push((name, token, before, exchange.id));
+    }
 
-        if !settle.is_zero() {
-            // One global deadline instead of a per-probe sleep: waiting
-            // `settle` after *each* send is N× settle of uninterruptible
-            // blocking, so the whole run waits at most once.
-            let until = *deadline.get_or_insert_with(|| std::time::Instant::now() + settle);
-            let now = std::time::Instant::now();
-            if now < until {
-                std::thread::sleep(until - now);
-            }
-        }
-        let hits = collector.for_token(&token).len();
-        if hits > before {
-            out.push(finding(
+    // Poll rather than sleep once. A single `sleep(settle)` misses any callback
+    // that lands even slightly after the window, and wastes the whole window
+    // when the target fetches immediately. Polling is bounded by the same total
+    // settle time, returns as soon as every token has been hit, and — because
+    // the collector is re-read each round — catches a callback that arrives part
+    // way through rather than only one that beat the deadline.
+    if !sent.is_empty() && !settle.is_zero() {
+        wait_for_callbacks(collector, &sent, settle);
+    }
+
+    let mut out = Vec::new();
+    for (name, token, before, exchange_id) in sent {
+        let hits = collector.for_token(&token);
+        if hits.len() > before {
+            let fresh = hits.len() - before;
+            // Name how the callback arrived, not just that it did: method,
+            // host and peer are what distinguish a real server-side fetch from
+            // a local scanner artefact, and they are what a report reader
+            // needs to reproduce it.
+            let arrivals: Vec<String> = hits
+                .iter()
+                .skip(before)
+                .map(|i| {
+                    let host = i.host.as_deref().unwrap_or("(no Host)");
+                    format!(
+                        "{} {} (Host: {}, from {})",
+                        i.method, i.target, host, i.source
+                    )
+                })
+                .collect();
+            let detail = format!(
+                "Injecting an out-of-band URL into `{name}` caused the target to make {} \
+                 callback(s) to the Camio OAST collector (token `{token}`). The server fetched \
+                 an attacker-supplied URL — a blind server-side request forgery. Re-plant the \
+                 token to reproduce.\n\nObserved interaction(s):\n{}",
+                fresh,
+                arrivals
+                    .iter()
+                    .map(|a| format!("- {a}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            let mut f = finding(
                 format!("Blind SSRF via `{name}` (OAST callback)"),
                 Severity::High,
                 Confidence::Firm,
-                format!(
-                    "Injecting an out-of-band URL into `{name}` caused the target to make an \
-                     HTTP callback to the Camio OAST collector (token `{token}`, {} \
-                     interaction(s)). The server fetched an attacker-supplied URL — a blind \
-                     server-side request forgery. Re-plant the token to reproduce.",
-                    hits - before
-                ),
-                exchange.id,
-            ));
+                detail,
+                exchange_id,
+            );
+            // Tag the rule: this helper is documented as leaving `rule: None`
+            // because `run_active` stamps each check's id — but `run_oast_ssrf`
+            // is not a `Check` and is called directly, so its findings were
+            // leaving with no rule at all. Downstream consumers group, dedup and
+            // build attack chains by rule, so an untagged finding is invisible
+            // to all of them.
+            f.rule = Some("oast-ssrf".to_string());
+            out.push(f);
         }
     }
     out
+}
+
+/// Poll `collector` until every token in `sent` has at least one new
+/// interaction, or `settle` elapses.
+///
+/// The round interval is a fixed slice of the settle window rather than the
+/// window's full length: the wait must stay bounded (a collector that never
+/// fires must not hang the run) while still catching a callback that arrives
+/// part-way through.
+fn wait_for_callbacks(
+    collector: &Collector,
+    sent: &[(String, String, usize, camio_core::ExchangeId)],
+    settle: Duration,
+) {
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+    let deadline = std::time::Instant::now() + settle;
+    loop {
+        let outstanding = sent
+            .iter()
+            .filter(|(_, token, before, _)| collector.for_token(token).len() <= *before)
+            .count();
+        // Every probe produced its callback: waiting longer proves nothing.
+        if outstanding == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep(POLL_INTERVAL.min(deadline - now));
+    }
 }
 
 #[cfg(test)]

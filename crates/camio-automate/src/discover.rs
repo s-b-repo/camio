@@ -6,10 +6,25 @@
 //! a few notable request headers, and the top-level keys of a JSON body. This is
 //! pure parsing — it reads a request and reports structure, it does not mutate or
 //! send anything.
+//!
+//! WebSocket **messages** are the same idea over a different transport, and they
+//! live in [`crate::ws_inputs`] (plan item F10): a message payload is discovered
+//! for its JSON fields and query parameters, and rewritten for replay, by the
+//! same path conventions this module uses. The `set_ws_*_input` / routing
+//! helpers below are the discover-side entry points for that surface.
 
 use crate::encoding::InputContext;
 use camio_core::HttpRequest;
 use serde::{Deserialize, Serialize};
+
+// WebSocket-message discovery and injection (plan item F10) is its own module
+// because a message is not an `HttpRequest`. These re-exports put it behind the
+// same `discover` door as the HTTP surface, so a caller that already reaches for
+// `camio_automate::discover` finds both without knowing the module split.
+pub use crate::ws_inputs::{
+    collect_ws_inputs, set_ws_input, ws_input_value, WsInputError, WsInputKind, WsInputSet,
+    WsMessage, WsMessageInput,
+};
 
 /// The kind of input an insertion point was discovered in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +40,12 @@ pub enum InputKind {
     Header,
     /// A top-level scalar field of an `application/json` body.
     JsonField,
+    /// The text content of an element in an `application/xml` / `text/xml` body,
+    /// addressed by its element path (`root.item`).
+    XmlText,
+    /// An attribute value of an element in an XML body, addressed as
+    /// `path@attr`.
+    XmlAttr,
 }
 
 /// A single discovered input: where it lives, its name, and its current value.
@@ -47,18 +68,17 @@ impl DiscoveredInput {
     /// Smart-detect the [`InputContext`] for this input given its containing
     /// request. Used by the dynamic encoded-payload expander to pick the right
     /// encoding set.
-    ///
-    /// Heuristics:
-    /// * `QueryParam` → `UrlQuery`
-    /// * `BodyParam` → `FormUrlencoded`
-    /// * `Cookie` → `HttpCookie`
-    /// * `Header` → `HttpHeaderValue`
-    /// * `JsonField` → `JsonString`, unless the value parses as a number →
-    ///   `JsonNumber`
-    pub fn detect_context(&self, _req: &HttpRequest) -> InputContext {
+    pub fn detect_context(&self, req: &HttpRequest) -> InputContext {
         match self.kind {
             InputKind::QueryParam => InputContext::UrlQuery,
-            InputKind::BodyParam => InputContext::FormUrlencoded,
+            InputKind::BodyParam => {
+                let ct = req.headers.get("Content-Type").unwrap_or("");
+                if content_type_is(ct, "multipart/form-data") {
+                    InputContext::Multipart
+                } else {
+                    InputContext::FormUrlencoded
+                }
+            }
             InputKind::Cookie => InputContext::HttpCookie,
             InputKind::Header => InputContext::HttpHeaderValue,
             InputKind::JsonField => {
@@ -72,6 +92,8 @@ impl DiscoveredInput {
                     InputContext::JsonString
                 }
             }
+            InputKind::XmlText => InputContext::XmlText,
+            InputKind::XmlAttr => InputContext::XmlAttribute,
         }
     }
 }
@@ -79,7 +101,7 @@ impl DiscoveredInput {
 /// A strict JSON integer: optional `-`, then digits only. Not `f64`-parseable
 /// strings ("inf", "NaN", "1e5", "1.5") and not string slots that happen to
 /// contain digits.
-fn is_strict_integer(value: &str) -> bool {
+pub(crate) fn is_strict_integer(value: &str) -> bool {
     let digits = value.strip_prefix('-').unwrap_or(value);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
@@ -181,17 +203,510 @@ pub fn discover_inputs(req: &HttpRequest) -> Vec<DiscoveredInput> {
     // with `items.0.id`-style paths so their location is preserved.
     if content_type_is(content_type, "application/json") {
         let body = req.body.as_text();
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
-            collect_json_fields(&value, "", &mut out);
+        match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(value) => collect_json_fields(&value, "", &mut out),
+            // A JSON body that does not parse is unusual and means this whole
+            // input-context class was missed.
+            Err(e) => eprintln!(
+                "camio: {} declares JSON but its body did not parse: {e}",
+                req.url
+            ),
         }
+    }
+
+    // 6. XML element text and attribute values (SOAP, XML-RPC, REST+XML). Each
+    // injection point is addressed by its nested element path (`order.item`) with
+    // attributes as `order.item@sku`, so a campaign can target a precise node.
+    if content_type_is(content_type, "application/xml")
+        || content_type_is(content_type, "text/xml")
+        || content_type.contains("+xml")
+    {
+        collect_xml_inputs(&req.body.as_text(), &mut out);
     }
 
     out
 }
 
+/// Enumerate XML element text and attribute values as injection points. Uses the
+/// hardened `quick-xml` reader (entity/CDATA aware); a parse error simply stops
+/// enumeration rather than panicking (a malformed XML body is the caller's to
+/// report, not this function's). Repeated sibling elements of the same name get a
+/// positional suffix (`item`, `item.1`) so each node is addressable.
+fn collect_xml_inputs(body: &str, out: &mut Vec<DiscoveredInput>) {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let mut reader = Reader::from_str(body);
+    reader.config_mut().trim_text(true);
+    // `path` is the stack of open element segments; `seen` counts same-name
+    // siblings per depth so repeated nodes get distinct addresses.
+    let mut path: Vec<String> = Vec::new();
+    let mut seen: Vec<std::collections::HashMap<String, usize>> = vec![Default::default()];
+    let mut buf = Vec::new();
+
+    // Compute the addressable segment for an element at the current depth and
+    // advance the sibling counter.
+    fn next_segment(seen: &mut [std::collections::HashMap<String, usize>], name: String) -> String {
+        let Some(depth_seen) = seen.last_mut() else {
+            return name;
+        };
+        let n = depth_seen.entry(name.clone()).or_insert(0);
+        let seg = if *n == 0 { name } else { format!("{name}.{n}") };
+        *n += 1;
+        seg
+    }
+
+    fn resolve_general_ref(g: &quick_xml::events::BytesRef<'_>) -> String {
+        if let Ok(Some(ch)) = g.resolve_char_ref() {
+            return ch.to_string();
+        }
+        let name = String::from_utf8_lossy(g.as_ref());
+        match name.as_ref() {
+            "amp" => "&".to_string(),
+            "lt" => "<".to_string(),
+            "gt" => ">".to_string(),
+            "quot" => "\"".to_string(),
+            "apos" => "'".to_string(),
+            other => format!("&{other};"),
+        }
+    }
+
+    let mut pending_text = String::new();
+    let flush_text =
+        |pending_text: &mut String, path: &[String], out: &mut Vec<DiscoveredInput>| {
+            let text = std::mem::take(pending_text);
+            if !text.trim().is_empty() && !path.is_empty() {
+                out.push(DiscoveredInput::new(
+                    InputKind::XmlText,
+                    path.join("."),
+                    text,
+                ));
+            }
+        };
+
+    // Emit every attribute of an element as an `XmlAttr` input at `elem_path`.
+    fn emit_attrs(
+        e: &quick_xml::events::BytesStart<'_>,
+        elem_path: &str,
+        out: &mut Vec<DiscoveredInput>,
+    ) {
+        for attr in e.attributes().flatten() {
+            let attr_name = String::from_utf8_lossy(attr.key.local_name().as_ref()).to_string();
+            let value = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+            out.push(DiscoveredInput::new(
+                InputKind::XmlAttr,
+                format!("{elem_path}@{attr_name}"),
+                value,
+            ));
+        }
+    }
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                flush_text(&mut pending_text, &path, out);
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let seg = next_segment(&mut seen, name);
+                let elem_path = join_path(&path.join("."), &seg);
+                emit_attrs(&e, &elem_path, out);
+                // A Start element opens a frame; its text and children follow.
+                path.push(seg);
+                seen.push(Default::default());
+            }
+            Ok(Event::Empty(e)) => {
+                flush_text(&mut pending_text, &path, out);
+                // Self-closing `<x a="1"/>`: attributes only, no text, and it
+                // does NOT open a frame (there is no matching End).
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let seg = next_segment(&mut seen, name);
+                let elem_path = join_path(&path.join("."), &seg);
+                emit_attrs(&e, &elem_path, out);
+            }
+            Ok(Event::Text(t)) => {
+                let text = t.xml10_content().map(|v| v.to_string()).unwrap_or_default();
+                pending_text.push_str(&text);
+            }
+            Ok(Event::GeneralRef(g)) => {
+                pending_text.push_str(&resolve_general_ref(&g));
+            }
+            Ok(Event::CData(c)) => {
+                flush_text(&mut pending_text, &path, out);
+                let text = String::from_utf8_lossy(c.as_ref()).to_string();
+                if !text.trim().is_empty() && !path.is_empty() {
+                    out.push(DiscoveredInput::new(
+                        InputKind::XmlText,
+                        path.join("."),
+                        text,
+                    ));
+                }
+            }
+            Ok(Event::End(_)) => {
+                flush_text(&mut pending_text, &path, out);
+                path.pop();
+                seen.pop();
+            }
+            Ok(Event::Eof) => {
+                flush_text(&mut pending_text, &path, out);
+                break;
+            }
+            Err(_) => break, // tolerant: stop enumerating on malformed XML
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+/// Rewrite one XML injection point in `body` and return the new document, or
+/// `None` if the body is not parseable XML or the addressed node does not exist
+/// (so a failed rewrite sends the base request unchanged rather than a corrupted
+/// one — the same contract as [`crate::params`]-style JSON rewriting).
+///
+/// `name` is the address [`discover_inputs`] produced: an element path
+/// (`order.item`) targets that element's text, and a `path@attr` form
+/// (`order.item@sku`) targets that attribute's value. The payload is XML-escaped
+/// by the writer; every other byte of structure is echoed faithfully.
+pub fn set_xml_input(body: &str, name: &str, value: &str) -> Option<String> {
+    use quick_xml::events::{BytesCData, BytesStart, BytesText, Event};
+    use quick_xml::{Reader, Writer};
+
+    let (target_path, target_attr) = match name.split_once('@') {
+        Some((p, a)) => (p.to_string(), Some(a.to_string())),
+        None => (name.to_string(), None),
+    };
+
+    let mut reader = Reader::from_str(body);
+    let mut writer = Writer::new(Vec::new());
+    let mut path: Vec<String> = Vec::new();
+    let mut seen: Vec<std::collections::HashMap<String, usize>> = vec![Default::default()];
+    let mut buf = Vec::new();
+    let mut replaced = false;
+    let mut pending_text = String::new();
+    let mut pending_events: Vec<Event<'static>> = Vec::new();
+
+    // The addressable segment for an element at the current depth (advances the
+    // sibling counter) — must match `collect_xml_inputs` exactly.
+    fn next_segment(seen: &mut [std::collections::HashMap<String, usize>], name: String) -> String {
+        let Some(depth_seen) = seen.last_mut() else {
+            return name;
+        };
+        let n = depth_seen.entry(name.clone()).or_insert(0);
+        let seg = if *n == 0 { name } else { format!("{name}.{n}") };
+        *n += 1;
+        seg
+    }
+
+    // Rebuild a start/empty element, replacing one attribute's value if this is
+    // the targeted element and attribute.
+    let rebuild_with_attr =
+        |e: &BytesStart<'_>, attr: &str, value: &str| -> Option<BytesStart<'static>> {
+            let attrs: Vec<_> = e.attributes().collect::<Result<_, _>>().ok()?;
+            let mut owned = e.to_owned();
+            owned.clear_attributes();
+            let mut hit = false;
+            for a in &attrs {
+                let local = String::from_utf8_lossy(a.key.local_name().as_ref()).to_string();
+                let key = String::from_utf8_lossy(a.key.as_ref()).to_string();
+                if local == attr {
+                    // `Attribute::from((&str, &str))` escapes special XML chars once.
+                    owned.push_attribute((key.as_str(), value));
+                    hit = true;
+                } else {
+                    // `a` already holds raw/escaped attribute bytes; push verbatim.
+                    owned.push_attribute(a.clone());
+                }
+            }
+            hit.then_some(owned)
+        };
+
+    let flush_pending = |writer: &mut Writer<Vec<u8>>,
+                         pending_text: &mut String,
+                         pending_events: &mut Vec<Event<'static>>,
+                         path: &[String],
+                         target_attr: &Option<String>,
+                         target_path: &str,
+                         value: &str,
+                         replaced: &mut bool|
+     -> Option<()> {
+        let text = std::mem::take(pending_text);
+        let events = std::mem::take(pending_events);
+        if events.is_empty() {
+            return Some(());
+        }
+        if !*replaced
+            && target_attr.is_none()
+            && !text.trim().is_empty()
+            && path.join(".") == target_path
+        {
+            writer
+                .write_event(Event::Text(BytesText::new(value)))
+                .ok()?;
+            *replaced = true;
+        } else {
+            for ev in events {
+                writer.write_event(ev).ok()?;
+            }
+        }
+        Some(())
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let seg = next_segment(&mut seen, tag);
+                let elem_path = join_path(&path.join("."), &seg);
+                if !replaced {
+                    if let Some(attr) = &target_attr {
+                        if elem_path == target_path {
+                            if let Some(rebuilt) = rebuild_with_attr(&e, attr, value) {
+                                writer.write_event(Event::Start(rebuilt)).ok()?;
+                                replaced = true;
+                                path.push(seg);
+                                seen.push(Default::default());
+                                buf.clear();
+                                continue;
+                            }
+                        }
+                    }
+                }
+                writer.write_event(Event::Start(e.into_owned())).ok()?;
+                path.push(seg);
+                seen.push(Default::default());
+            }
+            Ok(Event::Empty(e)) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let seg = next_segment(&mut seen, tag);
+                let elem_path = join_path(&path.join("."), &seg);
+                if !replaced && elem_path == target_path {
+                    if let Some(attr) = target_attr.as_deref() {
+                        if let Some(rebuilt) = rebuild_with_attr(&e, attr, value) {
+                            writer.write_event(Event::Empty(rebuilt)).ok()?;
+                            replaced = true;
+                            buf.clear();
+                            continue;
+                        }
+                    }
+                }
+                writer.write_event(Event::Empty(e.into_owned())).ok()?;
+            }
+            Ok(Event::Text(t)) => {
+                let raw = t.xml10_content().map(|v| v.to_string()).unwrap_or_default();
+                pending_text.push_str(&raw);
+                pending_events.push(Event::Text(t.into_owned()));
+            }
+            Ok(Event::GeneralRef(g)) => {
+                let decoded = if let Ok(Some(ch)) = g.resolve_char_ref() {
+                    ch.to_string()
+                } else {
+                    match String::from_utf8_lossy(g.as_ref()).as_ref() {
+                        "amp" => "&".to_string(),
+                        "lt" => "<".to_string(),
+                        "gt" => ">".to_string(),
+                        "quot" => "\"".to_string(),
+                        "apos" => "'".to_string(),
+                        other => format!("&{other};"),
+                    }
+                };
+                pending_text.push_str(&decoded);
+                pending_events.push(Event::GeneralRef(g.into_owned()));
+            }
+            Ok(Event::CData(c)) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
+                let raw = String::from_utf8_lossy(c.as_ref());
+                if !replaced
+                    && target_attr.is_none()
+                    && !raw.trim().is_empty()
+                    && path.join(".") == target_path
+                {
+                    writer
+                        .write_event(Event::CData(BytesCData::new(value)))
+                        .ok()?;
+                    replaced = true;
+                } else {
+                    writer.write_event(Event::CData(c.into_owned())).ok()?;
+                }
+            }
+            Ok(Event::End(e)) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
+                path.pop();
+                seen.pop();
+                writer.write_event(Event::End(e.into_owned())).ok()?;
+            }
+            Ok(Event::Eof) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
+                break;
+            }
+            Ok(other) => {
+                flush_pending(
+                    &mut writer,
+                    &mut pending_text,
+                    &mut pending_events,
+                    &path,
+                    &target_attr,
+                    &target_path,
+                    value,
+                    &mut replaced,
+                )?;
+                writer.write_event(other.into_owned()).ok()?;
+            }
+            Err(_) => return None, // malformed XML: don't ship a half-rewritten body
+        }
+        buf.clear();
+    }
+
+    if !replaced {
+        return None;
+    }
+    String::from_utf8(writer.into_inner()).ok()
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket-message inputs (plan item F10)
+// ---------------------------------------------------------------------------
+
+/// Set one WebSocket-message input addressed by a dotted JSON path
+/// (`user.name`, `items.0.sku`) and return the rewritten payload bytes.
+///
+/// The path convention is the one [`crate::ws_inputs::collect_ws_inputs`]
+/// produces, and it is the *same* convention [`discover_inputs`] produces for a
+/// JSON request body, because both use one walker ([`collect_json_scalar_paths`]).
+/// The rewrite replaces only the addressed value token, so the rest of the
+/// message survives byte for byte. An unknown path is an error rather than an
+/// unchanged payload — a probe at an input the application never sent tests
+/// nothing.
+pub fn set_ws_json_input(payload: &[u8], path: &str, value: &str) -> Result<Vec<u8>, WsInputError> {
+    set_ws_input(payload, path, value)
+}
+
+/// Set one WebSocket-message query-string parameter.
+///
+/// Two address shapes, both produced by [`crate::ws_inputs::collect_ws_inputs`]:
+/// a bare name (`item`) for a message that *is* a pair/URL string, and
+/// `field?param` for a query string embedded in a JSON string field. Everything
+/// but that parameter is preserved byte for byte, and the injected value is
+/// percent-encoded so it cannot smuggle a delimiter that changes the message's
+/// meaning.
+pub fn set_ws_query_input(
+    payload: &[u8],
+    path: &str,
+    value: &str,
+) -> Result<Vec<u8>, WsInputError> {
+    set_ws_input(payload, path, value)
+}
+
+/// Set one WebSocket-message token field.
+///
+/// A token-ish key is an ordinary JSON scalar field or query parameter with a
+/// credential-shaped name (`session`, `sessionId`, `access_token`, `id`), so its
+/// addressing and its rewrite are the ones above; the kind exists to let a
+/// campaign *prioritize* auth-bearing positions, not to send a different parser.
+pub fn set_ws_token_input(
+    payload: &[u8],
+    path: &str,
+    value: &str,
+) -> Result<Vec<u8>, WsInputError> {
+    set_ws_input(payload, path, value)
+}
+
+/// Route one discovered WebSocket input to its injector by kind: the single
+/// seam a caller's check loop goes through, mirroring how
+/// `camio_active::autofuzz::run_auto_fuzz` routes `InputKind::JsonField` and
+/// `InputKind::XmlText`/`XmlAttr` to `with_json_field` / `with_xml_input`.
+///
+/// Each kind delegates to the entry point documented for it above. The three
+/// addressable kinds share one rewrite today because the *payload's own shape*
+/// decides how a path is resolved, not the key's name: a `session` field is
+/// rewritten as JSON when the message is JSON and as a pair when the message is
+/// a pair string, and both are right without consulting the kind. The seam
+/// exists so a kind-specific rule has exactly one place to live — and so the
+/// routing is testable offline, with no socket and no frame in the test.
+pub fn set_ws_input_by_kind(
+    kind: WsInputKind,
+    payload: &[u8],
+    path: &str,
+    value: &str,
+) -> Result<Vec<u8>, WsInputError> {
+    match kind {
+        WsInputKind::WsJson => set_ws_json_input(payload, path, value),
+        WsInputKind::WsQuery => set_ws_query_input(payload, path, value),
+        WsInputKind::WsToken => set_ws_token_input(payload, path, value),
+        // The whole payload is the address: a raw entry's probe substitutes the
+        // message rather than mutating an input inside it, which is the only
+        // honest probe for a payload that is not text-shaped at all.
+        WsInputKind::WsRaw => set_ws_input(payload, path, value),
+    }
+}
+
 /// Collect scalar JSON fields (and arrays/nested objects of them) as inputs,
 /// preserving location with dotted paths (`user.name`, `items.0.id`).
 fn collect_json_fields(value: &serde_json::Value, prefix: &str, out: &mut Vec<DiscoveredInput>) {
+    let mut paths: Vec<(String, String)> = Vec::new();
+    collect_json_scalar_paths(value, prefix, &mut paths);
+    for (path, scalar) in paths {
+        out.push(DiscoveredInput::new(InputKind::JsonField, path, scalar));
+    }
+}
+
+/// Walk a JSON value and emit `(dotted path, scalar text)` for every scalar
+/// leaf, in `serde_json`'s map order.
+///
+/// This is the one walker both surfaces share: the HTTP JSON discoverer above
+/// and [`crate::ws_inputs`]'s WebSocket-message discoverer, so a JSON field
+/// addressed `items.0.id` in a request body is addressed `items.0.id` in a
+/// WebSocket message too — a campaign's paths, encodings and results tables line
+/// up across transports (plan item F10).
+pub(crate) fn collect_json_scalar_paths(
+    value: &serde_json::Value,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, value) in map {
@@ -199,15 +714,15 @@ fn collect_json_fields(value: &serde_json::Value, prefix: &str, out: &mut Vec<Di
                 match value {
                     serde_json::Value::Array(items) => {
                         for (i, item) in items.iter().enumerate() {
-                            collect_json_fields(item, &join_path(&path, &i.to_string()), out);
+                            collect_json_scalar_paths(item, &join_path(&path, &i.to_string()), out);
                         }
                     }
                     serde_json::Value::Object(_) => {
-                        collect_json_fields(value, &path, out);
+                        collect_json_scalar_paths(value, &path, out);
                     }
                     other => {
                         if let Some(scalar) = scalar_to_string(other) {
-                            out.push(DiscoveredInput::new(InputKind::JsonField, path, scalar));
+                            out.push((path, scalar));
                         }
                     }
                 }
@@ -215,16 +730,12 @@ fn collect_json_fields(value: &serde_json::Value, prefix: &str, out: &mut Vec<Di
         }
         serde_json::Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
-                collect_json_fields(item, &join_path(prefix, &i.to_string()), out);
+                collect_json_scalar_paths(item, &join_path(prefix, &i.to_string()), out);
             }
         }
         other => {
             if let Some(scalar) = scalar_to_string(other) {
-                out.push(DiscoveredInput::new(
-                    InputKind::JsonField,
-                    prefix.to_string(),
-                    scalar,
-                ));
+                out.push((prefix.to_string(), scalar));
             }
         }
     }
@@ -241,7 +752,7 @@ fn join_path(prefix: &str, key: &str) -> String {
 /// Match a `Content-Type` header value against a bare media type, ignoring any
 /// `; charset=…` parameters and case.
 /// Extract the `boundary` parameter from a `multipart/form-data` Content-Type.
-fn multipart_boundary(content_type: &str) -> Option<String> {
+pub fn multipart_boundary(content_type: &str) -> Option<String> {
     for param in content_type.split(';').skip(1) {
         let Some((key, value)) = param.split_once('=') else {
             continue;
@@ -254,6 +765,117 @@ fn multipart_boundary(content_type: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Replace the value (or `filename` for file-upload parts) of the first
+/// `multipart/form-data` part named `name` with `value`, preserving all other
+/// parts, headers, and boundaries verbatim. Returns `None` if `name` is not
+/// found.
+pub fn set_multipart_param(body: &str, boundary: &str, name: &str, value: &str) -> Option<String> {
+    let delimiter = format!("--{boundary}");
+    let mut out = String::with_capacity(body.len() + value.len());
+    let mut pos = 0usize;
+    let mut replaced = false;
+
+    while let Some(rel) = body[pos..].find(&delimiter) {
+        let d_start = pos + rel;
+        let d_end = d_start + delimiter.len();
+        out.push_str(&body[pos..d_end]);
+        pos = d_end;
+
+        if body[pos..].starts_with("--") {
+            out.push_str(&body[pos..]);
+            pos = body.len();
+            break;
+        }
+        if body[pos..].starts_with("\r\n") {
+            out.push_str("\r\n");
+            pos += 2;
+        }
+        let next_delim = body[pos..].find(&delimiter)?;
+        let part = &body[pos..pos + next_delim];
+        if !replaced {
+            if let Some((head, part_body)) = part.split_once("\r\n\r\n") {
+                if let Some((part_name, has_filename)) = multipart_part_meta(head) {
+                    if part_name == name {
+                        if has_filename {
+                            let safe = value.replace(['\r', '\n', '"'], "");
+                            out.push_str(&rewrite_cd_filename(head, &safe));
+                            out.push_str("\r\n\r\n");
+                            out.push_str(part_body);
+                        } else {
+                            out.push_str(head);
+                            out.push_str("\r\n\r\n");
+                            out.push_str(value);
+                            if part_body.ends_with("\r\n") {
+                                out.push_str("\r\n");
+                            }
+                        }
+                        replaced = true;
+                        pos += next_delim;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(part);
+        pos += next_delim;
+    }
+    if pos < body.len() {
+        out.push_str(&body[pos..]);
+    }
+    replaced.then_some(out)
+}
+
+fn multipart_part_meta(head: &str) -> Option<(String, bool)> {
+    for line in head.split("\r\n") {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        let mut name = None;
+        let mut has_filename = false;
+        for param in val.split(';') {
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "name" => name = Some(v.trim().trim_matches('"').to_string()),
+                "filename" => has_filename = true,
+                _ => {}
+            }
+        }
+        if let Some(n) = name {
+            return Some((n, has_filename));
+        }
+    }
+    None
+}
+
+fn rewrite_cd_filename(head: &str, new_filename: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in head.split("\r\n") {
+        if let Some((key, val)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case("content-disposition") {
+                let mut params: Vec<String> = Vec::new();
+                for param in val.split(';') {
+                    if let Some((k, _)) = param.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("filename") {
+                            params.push(format!(" filename=\"{new_filename}\""));
+                            continue;
+                        }
+                    }
+                    params.push(param.to_string());
+                }
+                lines.push(format!("{key}:{}", params.join(";")));
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+    lines.join("\r\n")
 }
 
 /// Parse `multipart/form-data` parts into `(name, value)` pairs.
@@ -312,7 +934,7 @@ fn content_type_is(ct: &str, want: &str) -> bool {
 
 /// Parse `k=v&k2=v2` pairs, URL-decoding both names and values. Pairs with no
 /// `=` are reported with an empty value; empty segments are skipped.
-fn parse_pairs(s: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_pairs(s: &str) -> Vec<(String, String)> {
     // Legacy form encoders separate pairs with `;` as well as `&`; splitting on
     // `&` alone turns `a=1;b=2` into one unusable pair.
     s.split(['&', ';'])
@@ -328,7 +950,7 @@ fn parse_pairs(s: &str) -> Vec<(String, String)> {
 /// become their byte, `+` becomes a space, everything else is literal. Invalid
 /// escapes are left as-is. Decoded bytes are interpreted as UTF-8 (lossy), so
 /// multi-byte characters survive.
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -485,6 +1107,113 @@ mod tests {
             find(&inputs, InputKind::JsonField, "q").value,
             "search term"
         );
+    }
+
+    #[test]
+    fn discovers_xml_text_and_attribute_inputs() {
+        let mut req = HttpRequest::get("https://x.test/soap");
+        req.method = "POST".into();
+        req.headers.push("Content-Type", "application/xml");
+        req.body = Body::from_text(
+            r#"<order id="7"><item sku="A1">Widget</item><item sku="B2">Gadget</item><note>see notes</note></order>"#,
+        );
+        let inputs = discover_inputs(&req);
+        // Attributes addressed as path@attr, with repeated siblings disambiguated.
+        assert_eq!(find(&inputs, InputKind::XmlAttr, "order@id").value, "7");
+        assert_eq!(
+            find(&inputs, InputKind::XmlAttr, "order.item@sku").value,
+            "A1"
+        );
+        assert_eq!(
+            find(&inputs, InputKind::XmlAttr, "order.item.1@sku").value,
+            "B2"
+        );
+        // Element text addressed by its element path.
+        assert_eq!(
+            find(&inputs, InputKind::XmlText, "order.item").value,
+            "Widget"
+        );
+        assert_eq!(
+            find(&inputs, InputKind::XmlText, "order.item.1").value,
+            "Gadget"
+        );
+        assert_eq!(
+            find(&inputs, InputKind::XmlText, "order.note").value,
+            "see notes"
+        );
+        // XML text picks the XmlText encoding context; attrs pick XmlAttribute.
+        assert_eq!(
+            find(&inputs, InputKind::XmlText, "order.item").detect_context(&req),
+            InputContext::XmlText
+        );
+        assert_eq!(
+            find(&inputs, InputKind::XmlAttr, "order@id").detect_context(&req),
+            InputContext::XmlAttribute
+        );
+    }
+
+    #[test]
+    fn xml_cdata_and_empty_elements_are_handled() {
+        let mut req = HttpRequest::get("https://x.test/rpc");
+        req.method = "POST".into();
+        req.headers.push("Content-Type", "text/xml");
+        req.body = Body::from_text(
+            r#"<root><script><![CDATA[alert(1)]]></script><flag on="yes"/></root>"#,
+        );
+        let inputs = discover_inputs(&req);
+        assert_eq!(
+            find(&inputs, InputKind::XmlText, "root.script").value,
+            "alert(1)"
+        );
+        // A self-closing element contributes only its attribute, no stray frame.
+        assert_eq!(
+            find(&inputs, InputKind::XmlAttr, "root.flag@on").value,
+            "yes"
+        );
+        assert!(!inputs.iter().any(|i| i.name == "root.flag.anything"));
+    }
+
+    #[test]
+    fn set_xml_input_rewrites_text_and_attributes_by_path() {
+        let body =
+            r#"<order id="7"><item sku="A1">Widget</item><item sku="B2">Gadget</item></order>"#;
+        // Replace the second item's text.
+        let out = set_xml_input(body, "order.item.1", "PAYLOAD").unwrap();
+        assert!(out.contains(">PAYLOAD<"));
+        assert!(out.contains(">Widget<")); // the first item is untouched
+                                           // Replace an attribute value by path.
+        let out2 = set_xml_input(body, "order@id", "99").unwrap();
+        assert!(out2.contains("id=\"99\""));
+        // The rewritten body re-parses and now carries the injected value at the
+        // same address — discovery and injection agree.
+        let mut req = HttpRequest::get("https://x.test/");
+        req.method = "POST".into();
+        req.headers.push("Content-Type", "application/xml");
+        req.body = Body::from_text(out.clone());
+        let inputs = discover_inputs(&req);
+        assert_eq!(
+            find(&inputs, InputKind::XmlText, "order.item.1").value,
+            "PAYLOAD"
+        );
+    }
+
+    #[test]
+    fn set_xml_input_returns_none_for_unknown_path_or_bad_xml() {
+        let body = r#"<order><item>x</item></order>"#;
+        assert!(set_xml_input(body, "order.missing", "p").is_none());
+        assert!(set_xml_input(body, "order.item@nope", "p").is_none());
+        assert!(set_xml_input("<broken", "order", "p").is_none());
+    }
+
+    #[test]
+    fn malformed_xml_is_tolerated_without_panicking() {
+        let mut req = HttpRequest::get("https://x.test/x");
+        req.method = "POST".into();
+        req.headers.push("Content-Type", "application/xml");
+        req.body = Body::from_text(r#"<a><b>text</b><c unterminated"#);
+        // Must not panic; it enumerates what it could before the break.
+        let inputs = discover_inputs(&req);
+        assert_eq!(find(&inputs, InputKind::XmlText, "a.b").value, "text");
     }
 
     #[test]
@@ -667,6 +1396,147 @@ mod multipart_tests {
         assert_eq!(
             multipart_boundary("multipart/form-data; boundary=\"q u o t e d\"").as_deref(),
             Some("q u o t e d")
+        );
+    }
+
+    #[test]
+    fn xml_general_ref_and_attribute_escaping_work() {
+        let mut r = HttpRequest::get("https://ex.test/xml");
+        r.headers.push("Content-Type", "application/xml");
+        r.body = Body::from_text("<root><item sku=\"1\">a&amp;b</item></root>");
+        let inputs = discover_inputs(&r);
+        let item = inputs
+            .iter()
+            .find(|i| i.kind == InputKind::XmlText && i.name == "root.item")
+            .unwrap();
+        assert_eq!(item.value, "a&b");
+
+        let updated_text = set_xml_input(&r.body.as_text(), "root.item", "REPL").unwrap();
+        assert_eq!(updated_text, "<root><item sku=\"1\">REPL</item></root>");
+
+        let updated_attr =
+            set_xml_input(&r.body.as_text(), "root.item@sku", "x\" onclick=\"1").unwrap();
+        assert!(updated_attr.contains("&quot;"), "got: {updated_attr}");
+        assert!(!updated_attr.contains("sku=\"x\""));
+    }
+}
+
+#[cfg(test)]
+mod ws_input_tests {
+    use super::*;
+
+    fn ws_set(payload: &str) -> WsInputSet {
+        collect_ws_inputs(&[WsMessage::text(payload, false)])
+    }
+
+    /// The path conventions of the two transports must agree, or a campaign's
+    /// paths and results tables silently drift apart (plan item F10).
+    #[test]
+    fn http_and_websocket_json_discovery_address_the_same_paths() {
+        let body = r#"{"user":{"name":"ada"},"items":[{"sku":"A"},{"sku":"B"}],"n":3}"#;
+        let mut req = HttpRequest::get("https://x.test/api");
+        req.method = "POST".into();
+        req.headers.push("Content-Type", "application/json");
+        req.body = camio_core::Body::from_text(body);
+        let http: Vec<String> = discover_inputs(&req)
+            .into_iter()
+            .filter(|i| i.kind == InputKind::JsonField)
+            .map(|i| i.name)
+            .collect();
+        let ws: Vec<String> = ws_set(body)
+            .inputs()
+            .iter()
+            .map(|i| i.path.clone())
+            .collect();
+        assert_eq!(http, ws, "one walker, one path convention");
+    }
+
+    #[test]
+    fn a_json_message_field_is_set_through_the_json_entry_point() {
+        let payload = r#"{"user":{"name":"ada"},"n":3}"#;
+        let out = set_ws_json_input(payload.as_bytes(), "user.name", "PROBE").unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#"{"user":{"name":"PROBE"},"n":3}"#
+        );
+        // A nested path is not a pair-string address: the address resolves as a
+        // pair instead of inventing a JSON path inside a message that has none.
+        assert!(set_ws_json_input(b"user=ada", "user.name", "PROBE").is_err());
+    }
+
+    #[test]
+    fn a_query_message_param_is_set_through_the_query_entry_point() {
+        let out = set_ws_query_input(b"action=buy&item=3", "item", "9").unwrap();
+        assert_eq!(out, b"action=buy&item=9");
+        // A query string embedded in a JSON field is the same entry point.
+        let payload = br#"{"path":"/v1/items?limit=10"}"#;
+        let out = set_ws_query_input(payload, "path?limit", "20").unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#"{"path":"/v1/items?limit=20"}"#
+        );
+    }
+
+    #[test]
+    fn a_token_field_is_set_through_the_token_entry_point() {
+        // A credential position is an ordinary scalar field, so the rewrite is
+        // the ordinary one; only the *priority* differs.
+        let payload = br#"{"session":"tok-1","room":"lobby"}"#;
+        let set = ws_set(std::str::from_utf8(payload).unwrap());
+        let session = set
+            .find("session")
+            .expect("the session field is discovered");
+        assert_eq!(session.kind, WsInputKind::WsToken);
+        let out = set_ws_token_input(payload, session.path.as_str(), "PROBE").unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#"{"session":"PROBE","room":"lobby"}"#
+        );
+    }
+
+    /// The routing a caller's fuzz loop performs, end to end and offline:
+    /// discover → pick the kind → inject through the seam → re-discover.
+    #[test]
+    fn routing_a_message_input_through_the_fuzz_context() {
+        let payload = r#"{"action":"send","body":{"text":"hi"},"session":"tok"}"#;
+        let set = ws_set(payload);
+        let targets = set.fuzz_targets();
+        // Every client-side input is a routing target, token positions included.
+        let paths: Vec<&str> = targets.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths.contains(&"body.text"), "got {paths:?}");
+        assert!(paths.contains(&"session"), "got {paths:?}");
+
+        // Inject through the seam, one input at a time, the way a check loop
+        // does it for HTTP inputs.
+        for (path, kind) in &targets {
+            let probe = set_ws_input_by_kind(*kind, payload.as_bytes(), path, "PAYLOAD")
+                .unwrap_or_else(|e| panic!("{path} ({kind:?}) did not rewrite: {e}"));
+            let after = ws_set(std::str::from_utf8(&probe).unwrap());
+            assert_eq!(
+                ws_input_value(&probe, path).as_deref(),
+                Some("PAYLOAD"),
+                "{path} ({kind:?}) did not take the payload"
+            );
+            // Re-discovery still finds the same position in the same shape.
+            let found = after.find(path).expect("the path still resolves");
+            assert_eq!(found.kind, *kind, "{path} kept its kind");
+        }
+    }
+
+    #[test]
+    fn an_unrouteable_address_is_an_error_not_a_silent_pass() {
+        assert_eq!(
+            set_ws_input_by_kind(WsInputKind::WsJson, br#"{"a":1}"#, "b", "x"),
+            Err(WsInputError::NotFound("b".to_string()))
+        );
+        assert_eq!(
+            set_ws_input_by_kind(WsInputKind::WsRaw, b"\xff\xfe", "a", "x"),
+            Err(WsInputError::NotText)
+        );
+        // The whole-payload address still works for a raw entry.
+        assert_eq!(
+            set_ws_input_by_kind(WsInputKind::WsRaw, b"ping", "", "PWN").unwrap(),
+            b"PWN"
         );
     }
 }

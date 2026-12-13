@@ -33,28 +33,73 @@ pub struct RequestHead {
 }
 
 impl RequestHead {
-    /// First value of a header, matched case-insensitively.
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name)
-    }
-
     /// How the message body is framed, per RFC 9112 §6.
-    fn body_mode(&self) -> BodyMode {
-        if let Some(te) = self.header("transfer-encoding") {
+    ///
+    /// Fails *closed* on ambiguous framing rather than silently deciding the
+    /// message has no body: a `Content-Length` that does not parse, or two
+    /// different ones, means the client disagrees with itself about where this
+    /// message ends. Dropping the body instead (the old behavior) turns a
+    /// malformed request into a truncated one that the origin would then
+    /// answer as if the client had sent it — and a second `Transfer-Encoding`
+    /// header was invisible here because only the first value was read.
+    fn body_mode(&self) -> io::Result<BodyMode> {
+        let mut chunked = false;
+        for te in self.headers.get_all("transfer-encoding") {
             if te
                 .to_ascii_lowercase()
                 .split(',')
                 .any(|t| t.trim() == "chunked")
             {
-                return BodyMode::Chunked;
+                chunked = true;
             }
         }
-        if let Some(cl) = self.header("content-length") {
-            if let Ok(n) = cl.trim().parse::<usize>() {
-                return BodyMode::Length(n);
+        let mut lengths = self
+            .headers
+            .get_all("content-length")
+            .map(|v| v.trim().parse::<usize>());
+        let first = lengths.next().transpose().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "content-length is not a number")
+        })?;
+        if let Some(n) = first {
+            // RFC 9112 §6.2: duplicate Content-Length with different values is
+            // a malformed message; identical ones may be collapsed.
+            for other in lengths {
+                match other {
+                    Ok(m) if m == n => {}
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "conflicting content-length headers",
+                        ))
+                    }
+                }
             }
+            // RFC 9112 §6.1: "If a message is received with both a
+            // Transfer-Encoding and a Content-Length header field, the
+            // Transfer-Encoding overrides the Content-Length … ought to be
+            // handled as an error."
+            //
+            // Returning `Chunked` here is the RFC's disposition *and* the
+            // fail-closed one this module documents. The old order let
+            // `Content-Length` silently win, so `CL: 0` +
+            // `Transfer-Encoding: chunked` read zero bytes as the body and left
+            // the entire chunked stream in `Conn::buf` — where it was parsed as
+            // the *next pipelined request* on the same keep-alive connection
+            // (request-splitting inside the proxy), and the captured exchange
+            // recorded a body that was not what the client sent.
+            //
+            // The origin is not directly smuggled: both framing headers are
+            // stripped before forwarding and the engine re-frames. The failures
+            // here are the split and the corrupted evidence.
+            if chunked {
+                return Ok(BodyMode::Chunked);
+            }
+            return Ok(BodyMode::Length(n));
         }
-        BodyMode::None
+        if chunked {
+            return Ok(BodyMode::Chunked);
+        }
+        Ok(BodyMode::None)
     }
 }
 
@@ -147,7 +192,7 @@ impl<S: Read + Write> Conn<S> {
             None => return Ok(None),
         };
         let head = parse_head(&head_bytes)?;
-        let body = match head.body_mode() {
+        let body = match head.body_mode()? {
             BodyMode::None => Body::empty(),
             BodyMode::Length(n) => {
                 if n > max_body_bytes {
@@ -225,6 +270,9 @@ impl<S: Read + Write> Conn<S> {
             // A chunk-size may carry extensions after ';'.
             let hex = size_str.split(';').next().unwrap_or("").trim();
             let size = usize::from_str_radix(hex, 16)
+                // `ParseIntError` for a hex chunk size only means "not a
+                // number"; the replacement says which field was wrong.
+                // audit-allow: B7
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
             if size == 0 {
                 // Consume trailing headers up to the final blank line.
@@ -236,7 +284,7 @@ impl<S: Read + Write> Conn<S> {
                 }
                 break;
             }
-            if out.len() + size > max {
+            if out.len().checked_add(size).is_none_or(|total| total > max) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "chunked body exceeds limit",
@@ -257,6 +305,9 @@ impl<S: Read + Write> Conn<S> {
                 let line = self.available()[..idx].to_vec();
                 self.consume(idx + 2);
                 return String::from_utf8(line)
+                    // The `Utf8Error` only carries byte offsets; the message
+                    // states the framing rule that was violated.
+                    // audit-allow: B7
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 line"));
             }
             if self.available().len() > max {
@@ -321,26 +372,26 @@ pub fn write_response<W: Write>(
     resp: &HttpResponse,
     keep_alive: bool,
 ) -> io::Result<()> {
-    use std::fmt::Write as _;
     let mut head = String::with_capacity(256);
     let reason = resp
         .reason
         .as_deref()
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| reason_phrase(resp.status));
-    let _ = write!(head, "HTTP/1.1 {} {}\r\n", resp.status, reason);
+    // `push_str(&format!(…))`: building a String cannot fail, so no result is
+    // produced to be ignored.
+    head.push_str(&format!("HTTP/1.1 {} {}\r\n", resp.status, reason));
     for h in resp.headers.iter() {
         if is_dropped_response_header(&h.name) {
             continue;
         }
-        let _ = write!(head, "{}: {}\r\n", h.name, h.value);
+        head.push_str(&format!("{}: {}\r\n", h.name, h.value));
     }
-    let _ = write!(head, "Content-Length: {}\r\n", resp.body.len());
-    let _ = write!(
-        head,
+    head.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+    head.push_str(&format!(
         "Connection: {}\r\n",
         if keep_alive { "keep-alive" } else { "close" }
-    );
+    ));
     head.push_str("\r\n");
     w.write_all(head.as_bytes())?;
     w.write_all(resp.body.as_bytes())?;
@@ -356,7 +407,9 @@ pub fn absolute_url(head: &RequestHead, connect_authority: Option<&str>) -> Opti
     if let Some(authority) = connect_authority {
         // Origin-form target inside an https tunnel.
         let (host, _port) = split_authority(authority);
-        let _ = host;
+        // `host` is unused because only the port half matters here; binding it
+        // keeps the destructuring readable.
+        let _unused_host = host;
         let path = if head.target.starts_with('/') {
             head.target.clone()
         } else {
@@ -447,9 +500,67 @@ pub fn origin_form_target(head: &RequestHead) -> String {
     }
 }
 
+/// Reconstruct the raw upgrade handshake bytes to replay to the origin from an
+/// edited [`HttpRequest`], preserving `Upgrade`/`Connection` headers from
+/// `head` (unless already overridden by rules) and dropping proxy-only headers.
+pub fn reconstruct_edited_upgrade_request(head: &RequestHead, request: &HttpRequest) -> Vec<u8> {
+    let target = origin_form_target_from_url(&request.url, head);
+    let mut out = String::with_capacity(256);
+    out.push_str(&request.method);
+    out.push(' ');
+    out.push_str(&target);
+    out.push_str(" HTTP/1.1\r\n");
+    for h in request.headers.iter() {
+        if h.name.eq_ignore_ascii_case("proxy-connection")
+            || h.name.eq_ignore_ascii_case("proxy-authorization")
+            || h.name.eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
+        out.push_str(&h.name);
+        out.push_str(": ");
+        out.push_str(&h.value);
+        out.push_str("\r\n");
+    }
+    for name in ["connection", "upgrade"] {
+        if request.headers.get(name).is_none() {
+            for h in head
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case(name))
+            {
+                out.push_str(&h.name);
+                out.push_str(": ");
+                out.push_str(&h.value);
+                out.push_str("\r\n");
+            }
+        }
+    }
+    if !request.body.is_empty() {
+        out.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
+    }
+    out.push_str("\r\n");
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(request.body.as_bytes());
+    bytes
+}
+
+fn origin_form_target_from_url(url: &str, head: &RequestHead) -> String {
+    for scheme in ["http://", "https://", "ws://", "wss://"] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            return match rest.find('/') {
+                Some(i) => rest[i..].to_string(),
+                None => "/".to_string(),
+            };
+        }
+    }
+    origin_form_target(head)
+}
+
 /// Reconstruct the raw upgrade handshake bytes to replay to the origin,
 /// preserving the `Upgrade`/`Connection`/`Sec-WebSocket-*` headers (which the
 /// normal forwarding path strips) and dropping only proxy-specific headers.
+#[cfg(test)]
 pub fn reconstruct_upgrade_request(head: &RequestHead, body: &Body) -> Vec<u8> {
     let mut out = String::with_capacity(256);
     out.push_str(&head.method);
@@ -768,6 +879,76 @@ mod h2_tests {
         // A shorter buffer is not a preface.
         assert!(!is_http2_preface(b"PRI"));
         assert!(!is_http2_preface(b""));
+    }
+
+    /// RFC 9112 §6.1: with *both* `Transfer-Encoding: chunked` and a
+    /// `Content-Length`, the chunked framing wins and the message is not
+    /// length-framed. Letting `Content-Length` silently win left the whole
+    /// chunked stream in `Conn::buf`, where it was parsed as the next pipelined
+    /// request — request-splitting inside the proxy, and a captured body that
+    /// was not what the client sent.
+    #[test]
+    fn chunked_framing_wins_over_a_content_length() {
+        for head in [
+            // CL 0 + chunked: the classic framing-desync shape.
+            b"POST http://h/x HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            // A non-zero CL that disagrees with the chunk sizes.
+            b"POST http://h/x HTTP/1.1\r\nHost: h\r\nContent-Length: 12\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            // A comma-list TE that names chunked last.
+            b"POST http://h/x HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nTransfer-Encoding: gzip0, chunked\r\n\r\n".as_slice(),
+        ] {
+            let parsed = parse_head(head).expect("the head parses");
+            assert!(
+                matches!(parsed.body_mode(), Ok(BodyMode::Chunked)),
+                "chunked framing must win over Content-Length"
+            );
+        }
+        // Content-Length alone still wins when there is no TE.
+        let plain = parse_head(b"POST http://h/x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n")
+            .expect("the head parses");
+        assert!(matches!(plain.body_mode(), Ok(BodyMode::Length(5))));
+    }
+
+    #[test]
+    fn ambiguous_body_framing_is_an_error_not_a_empty_body() {
+        // RFC 9112 §6.2: a Content-Length that does not parse, or two different
+        // ones, is malformed. Silently deciding the body is empty (the old
+        // behavior) forwards a truncated request the origin answers as if the
+        // client had sent it.
+        let malformed =
+            parse_head(b"POST http://h/x HTTP/1.1\r\nHost: h\r\nContent-Length: abc\r\n\r\n")
+                .expect("the head parses");
+        assert!(malformed.body_mode().is_err());
+
+        let conflicting = parse_head(
+            b"POST http://h/x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\n",
+        )
+        .expect("the head parses");
+        assert!(conflicting.body_mode().is_err());
+
+        // Identical duplicates are legal and collapsed.
+        let repeated = parse_head(
+            b"POST http://h/x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+        )
+        .expect("the head parses");
+        assert!(matches!(repeated.body_mode(), Ok(BodyMode::Length(5))));
+    }
+
+    #[test]
+    fn chunked_framing_is_seen_from_any_transfer_encoding_header() {
+        // Only the *first* Transfer-Encoding was read, so a second one hiding
+        // `chunked` made the proxy read a length-framed (or no) body.
+        let split = parse_head(
+            b"POST http://h/x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .expect("the head parses");
+        assert!(matches!(split.body_mode(), Ok(BodyMode::Chunked)));
+        // A comma-list in one header still works, and a plain single one too.
+        let single = parse_head(
+            b"POST http://h/x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .expect("the head parses");
+        assert!(matches!(single.body_mode(), Ok(BodyMode::Chunked)));
     }
 
     #[test]

@@ -43,6 +43,20 @@ pub enum RequiredMetadata<'a> {
 }
 
 impl Query {
+    /// The always-matching query: everything the store holds.
+    ///
+    /// The compiled equivalent of `compile("")` — but built directly, so a
+    /// caller that wants "no filter" has no `Result` to handle at all. The
+    /// parsing path is reserved for strings a human typed, where every failure
+    /// mode is real.
+    pub fn all() -> Query {
+        Query {
+            root: Node::True,
+            source: String::new(),
+            needs_body: false,
+        }
+    }
+
     /// Parse and compile a CamioQL string.
     pub fn compile(input: &str) -> Result<Query, ParseError> {
         let expr = parse(input)?;
@@ -127,12 +141,74 @@ enum Test {
     },
     /// Field presence (negated when bool is true).
     Exists(bool),
+    /// IPv4/IPv6 CIDR membership (negated when bool is true).
+    Cidr(CidrBlock, bool),
     /// No explicit operator: numeric `eq` if possible, else case-insensitive
     /// contains.
     Default {
         contains_lc: String,
         num: Option<i64>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CidrBlock {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl CidrBlock {
+    fn parse(raw: &str) -> Option<Self> {
+        let (ip_str, prefix_str) = raw.trim().split_once('/')?;
+        let ip_clean = ip_str.trim().trim_start_matches('[').trim_end_matches(']');
+        let prefix: u32 = prefix_str.trim().parse().ok()?;
+        match ip_clean.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(v4) => {
+                if prefix > 32 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                Some(CidrBlock::V4 {
+                    network: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            std::net::IpAddr::V6(v6) => {
+                if prefix > 128 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                Some(CidrBlock::V6 {
+                    network: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    fn contains_host(&self, host: &str) -> bool {
+        let cleaned = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let Ok(ip) = cleaned.parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        match (self, ip) {
+            (CidrBlock::V4 { network, mask }, std::net::IpAddr::V4(v4)) => {
+                (u32::from(v4) & *mask) == *network
+            }
+            (CidrBlock::V6 { network, mask }, std::net::IpAddr::V6(v6)) => {
+                (u128::from(v6) & *mask) == *network
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Whether evaluating `expr` requires message body bytes.
@@ -266,6 +342,8 @@ fn compile_clause(c: &Clause) -> Result<Node, ParseError> {
         Some(Operator::Lte) => Test::Num(Cmp::Lte, require_num(num, c)?),
         Some(Operator::Exists) => Test::Exists(false),
         Some(Operator::Nexists) => Test::Exists(true),
+        Some(Operator::Cidr) => Test::Cidr(parse_cidr(&c.value, c)?, false),
+        Some(Operator::Ncidr) => Test::Cidr(parse_cidr(&c.value, c)?, true),
     };
     Ok(Node::Clause {
         field: c.field.clone(),
@@ -279,6 +357,16 @@ fn require_num(num: Option<i64>, c: &Clause) -> Result<i64, ParseError> {
             "operator on field `{}` needs a numeric value, got `{}`",
             c.field.join("."),
             c.value
+        ),
+    })
+}
+
+fn parse_cidr(raw: &str, c: &Clause) -> Result<CidrBlock, ParseError> {
+    CidrBlock::parse(raw).ok_or_else(|| ParseError {
+        message: format!(
+            "invalid CIDR `{}` for `{}` (expected IPv4/prefix or IPv6/prefix)",
+            raw,
+            c.field.join(".")
         ),
     })
 }
@@ -328,6 +416,15 @@ fn eval_clause(field: &[String], test: &Test, t: &dyn QueryTarget) -> bool {
     match test {
         Test::Exists(negate) => t.field_exists(field) ^ negate,
 
+        Test::Cidr(block, negate) => {
+            let matched = t
+                .get_str(field)
+                .as_deref()
+                .map(|s| block.contains_host(s))
+                .unwrap_or(false);
+            matched ^ negate
+        }
+
         Test::Contains(needle_lc, negate) => {
             let got = t.get_str(field);
             let found = got
@@ -358,6 +455,14 @@ fn eval_clause(field: &[String], test: &Test, t: &dyn QueryTarget) -> bool {
             if let (Some(n), Some(lhs)) = (num, t.get_int(field)) {
                 return (lhs == *n) ^ negate;
             }
+            // A numeric field compared against a non-numeric value
+            // (`resp.code.eq:20x`) used to fall through to `get_str`, which is
+            // `None` for an int column — so the query silently matched nothing
+            // instead of comparing like-for-like. Compare the field's own
+            // rendering instead, so `resp.code.eq:"200"` matches a 200.
+            if let Some(lhs) = t.get_int(field) {
+                return (lhs.to_string() == *value) ^ negate;
+            }
             let eq = t.get_str(field).as_deref() == Some(value.as_str());
             eq ^ negate
         }
@@ -365,6 +470,14 @@ fn eval_clause(field: &[String], test: &Test, t: &dyn QueryTarget) -> bool {
         Test::Default { contains_lc, num } => {
             if let (Some(n), Some(lhs)) = (num, t.get_int(field)) {
                 return lhs == *n;
+            }
+            // Same lenient path as `eq`: an int column has no `get_str`, so a
+            // contains test against its rendering rather than nothing at all.
+            if let Some(lhs) = t.get_int(field) {
+                return lhs
+                    .to_string()
+                    .to_lowercase()
+                    .contains(contains_lc.as_str());
             }
             t.get_str(field)
                 .map(|s| s.to_lowercase().contains(contains_lc.as_str()))
@@ -518,5 +631,30 @@ mod tests {
             .needs_body());
         assert!(Query::compile("admin").unwrap().needs_body()); // free text
         assert!(!Query::compile("").unwrap().needs_body());
+    }
+
+    #[test]
+    fn eq_on_a_numeric_field_compares_like_for_like() {
+        // `resp.code` has no `get_str`, so an `eq` against a non-numeric value
+        // used to fall through to `None == Some(value)` — the query silently
+        // matched nothing, so a mistyped filter never fired and never said why.
+        let row = Row::new().i("resp.code", 403);
+        assert!(
+            Query::compile("resp.code.eq:403").unwrap().matches(&row),
+            "numeric eq still matches numerically"
+        );
+        assert!(
+            Query::compile("resp.code.eq:\"403\"")
+                .unwrap()
+                .matches(&row),
+            "a quoted value compares against the field's own rendering"
+        );
+        assert!(
+            !Query::compile("resp.code.eq:20x").unwrap().matches(&row),
+            "a typo matches nothing, but by comparison rather than by silence"
+        );
+        // The lenient (operator-less) form has the same property.
+        assert!(Query::compile("resp.code:403").unwrap().matches(&row));
+        assert!(!Query::compile("resp.code:20x").unwrap().matches(&row));
     }
 }

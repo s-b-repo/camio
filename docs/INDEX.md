@@ -17,7 +17,8 @@ into the area you need.
 |-----|----------------|
 | [Install](#install) | One-line install, the `.deb` browser, build-from-source |
 | [Quickstart](../README.md#quick-start) | The first commands to run (CLI + app + web) |
-| [Features](./FEATURES.md) | **Every capability**, with its crate, CLI command, and app surface |
+| [Features](./FEATURES.md) | **Every capability**, with its crate, CLI command, and UI surface |
+| [Web UI & Native Parity](./ONE-UI.md) | Local browser workbench (default `http://127.0.0.1:777`), `camio app`, and `camio-app` / `camio native` |
 
 ### Install
 

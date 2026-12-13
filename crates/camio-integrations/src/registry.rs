@@ -49,6 +49,16 @@ pub const KNOWN_TOOLS: &[ToolInfo] = &[
         version_args: &["-version"],
         compat_marker: None,
     },
+    ToolInfo {
+        name: "rustsploit",
+        binary: "rustsploit",
+        purpose: "modular embedded/offensive module framework",
+        version_args: &["--version"],
+        // rustsploit prints `rustsploit <version>`; another tool of the same
+        // name (or a different program squatting on it) must not be reported
+        // as this adapter's tool (plan §5.1).
+        compat_marker: Some(crate::rustploit::EXPECTED_VERSION_MARKER),
+    },
 ];
 
 /// The availability of one tool.
@@ -117,13 +127,33 @@ fn run_version(binary: &str, args: &[&str], timeout: Duration) -> Result<String,
             }
         })?;
 
+    // Drain stdout & stderr concurrently with waiting so a noisy binary cannot
+    // fill the OS pipe buffer and deadlock before exit.
+    let out_reader = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            read_some(out, &mut s, "stdout");
+            s
+        })
+    });
+    let err_reader = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            read_some(err, &mut s, "stderr");
+            s
+        })
+    });
+
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
                 if start.elapsed() > timeout {
-                    let _ = child.kill();
+                    // The version probe hung; kill it. reap() then does the
+                    // wait, so a kill that lost the race with the child's own
+                    // exit needs no report.
+                    camio_core::expected(child.kill());
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -131,19 +161,19 @@ fn run_version(binary: &str, args: &[&str], timeout: Duration) -> Result<String,
             Err(e) => return Err(IntegrationError::Run(e.to_string())),
         }
     }
-    let _ = child.wait();
+    // Reap the probe: kill is a no-op once exited, wait clears the zombie.
+    camio_core::sync::reap(&mut child);
 
-    // Version output is tiny; read both pipes after exit (no deadlock risk).
     let mut combined = String::new();
-    if let Some(out) = child.stdout.take() {
-        let mut s = String::new();
-        let _ = out.take(8192).read_to_string(&mut s);
-        combined.push_str(&s);
+    if let Some(h) = out_reader {
+        if let Ok(s) = h.join() {
+            combined.push_str(&s);
+        }
     }
-    if let Some(err) = child.stderr.take() {
-        let mut s = String::new();
-        let _ = err.take(8192).read_to_string(&mut s);
-        combined.push_str(&s);
+    if let Some(h) = err_reader {
+        if let Ok(s) = h.join() {
+            combined.push_str(&s);
+        }
     }
     let line = combined
         .lines()
@@ -155,6 +185,16 @@ fn run_version(binary: &str, args: &[&str], timeout: Duration) -> Result<String,
 
 /// Strip ANSI escapes and a leading `[INF]`/`[WRN]`-style log marker from a
 /// tool's version line, so a probed version reads cleanly.
+/// Read at most `limit` bytes of a tool's version output, reporting a read
+/// failure. A failed read and "the tool printed nothing" both end in an empty
+/// string, but only one of them means the tool is missing.
+fn read_some(pipe: impl Read, buf: &mut String, which: &str) {
+    let mut limited = pipe.take(8192);
+    if let Err(e) = limited.read_to_string(buf) {
+        eprintln!("camio-integrations: reading version output ({which}): {e}");
+    }
+}
+
 fn clean_version_line(line: &str) -> String {
     // Drop CSI escape sequences (ESC '[' ... final byte).
     let mut out = String::with_capacity(line.len());
@@ -214,5 +254,12 @@ mod tests {
         assert_eq!(reg.len(), KNOWN_TOOLS.len());
         assert!(reg.iter().any(|t| t.name == "nuclei"));
         assert!(reg.iter().any(|t| t.name == "subfinder"));
+        assert!(reg.iter().any(|t| t.name == "rustsploit"));
+        // The registry's compat marker must agree with the adapter's own.
+        let entry = KNOWN_TOOLS.iter().find(|t| t.name == "rustsploit").unwrap();
+        assert_eq!(
+            entry.compat_marker,
+            Some(crate::rustploit::EXPECTED_VERSION_MARKER)
+        );
     }
 }

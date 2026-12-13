@@ -94,6 +94,9 @@ pub struct CampaignPlan {
     /// `true` when `projected_requests` fits the campaign's budget (always `true`
     /// with no budget).
     pub within_budget: bool,
+    /// The budget this plan was checked against — the *effective* one, so the
+    /// number an operator approves is the number generation will enforce.
+    pub effective_budget: u64,
     /// Every insertion point, re-indexed 0.. across all fields in field order.
     /// `start`/`end` are byte offsets within the position's own field.
     pub positions: Vec<Position>,
@@ -113,18 +116,23 @@ pub struct GeneratedRequest {
 }
 
 /// Where in the base request a group of positions was found.
-struct Layout {
-    url: FieldPositions,
+///
+/// `pub(crate)` so the incremental cursor in [`crate::payload_gen`] can reuse the
+/// one layout builder (and one renderer) instead of re-deriving field offsets —
+/// two copies of the offset math would drift. The item *enumeration* lives in
+/// `payload_gen`, which needs nothing from here but this type.
+pub(crate) struct Layout {
+    pub(crate) url: FieldPositions,
     /// One entry per base header, aligned by index (empty when a header has no
     /// positions).
-    headers: Vec<FieldPositions>,
-    body: FieldPositions,
+    pub(crate) headers: Vec<FieldPositions>,
+    pub(crate) body: FieldPositions,
     /// Whether the base body was valid UTF-8 (only then can it carry positions).
-    body_is_utf8: bool,
+    pub(crate) body_is_utf8: bool,
     /// The base body as text (empty when not UTF-8), the string positions index.
-    body_text: String,
+    pub(crate) body_text: String,
     /// Total positions across all fields.
-    total: usize,
+    pub(crate) total: usize,
 }
 
 impl Layout {
@@ -155,7 +163,11 @@ fn push_reindexed(fp: &FieldPositions, out: &mut Vec<Position>) {
 /// Locate every insertion point in `base`, assigning each a global index in
 /// field order. Rejects a field whose markers are unbalanced, and a base with
 /// no positions at all.
-fn build_layout(base: &HttpRequest, marker: char) -> Result<Layout, AutomateError> {
+///
+/// `pub(crate)`: the incremental cursor in [`crate::payload_gen`] runs the very
+/// same layout pass, so a cursor and the materialized generator can never
+/// disagree about where the insertion points are.
+pub(crate) fn build_layout(base: &HttpRequest, marker: char) -> Result<Layout, AutomateError> {
     let mut global = 0usize;
 
     let url = field_positions(&base.url, marker, &mut global)?;
@@ -220,7 +232,12 @@ fn field_positions(
 }
 
 /// Validate that the payload sets match what the attack needs.
-fn validate_sets(
+///
+/// `pub(crate)`: [`crate::payload_gen`] validates a campaign with the same pass
+/// the materialized generator uses, so an incremental run refuses exactly what a
+/// batch run refuses (including a payload carrying the marker character, which
+/// would be substituted again on the wire).
+pub(crate) fn validate_sets(
     attack: AttackType,
     num_positions: usize,
     set_count: usize,
@@ -248,22 +265,44 @@ fn validate_sets(
     Ok(())
 }
 
+/// The hard ceiling on requests one campaign may materialize, applied even when
+/// the caller set a larger explicit budget: `budget: None` must not mean
+/// "materialize an unbounded request set in memory".
+pub(crate) const HARD_CEILING: u64 = 100_000;
+
 /// Plan a campaign: compute its positions and projected request count without
 /// generating anything (plan §10: show the count and get approval first).
+///
+/// `within_budget` is computed against the *same* effective budget `generate`
+/// uses, because the plan is the approval gate: it used to compare against the
+/// raw `budget`, so a plan could report "within budget" for a campaign that
+/// generation then refused with `BudgetExceeded` — the operator approved one
+/// number and was shown a different one.
 pub fn plan(c: &Campaign) -> Result<CampaignPlan, AutomateError> {
     let layout = build_layout(&c.base, DEFAULT_MARKER)?;
     validate_sets(c.attack, layout.total, c.sets.len(), &c.sets)?;
 
     let set_sizes: Vec<usize> = c.sets.iter().map(|s| s.len()).collect();
     let projected = count_requests(c.attack, layout.total, &set_sizes);
-    let within_budget = c.budget.map_or(true, |b| projected <= b);
+    let effective_budget = effective_budget(c.budget);
+    let within_budget = projected <= effective_budget;
 
     Ok(CampaignPlan {
         num_positions: layout.total,
         projected_requests: projected,
         within_budget,
+        effective_budget,
         positions: layout.flatten_positions(),
     })
+}
+
+/// The budget `generate` will actually enforce for `requested`.
+///
+/// `pub(crate)`: [`crate::payload_gen`] checks a campaign against the same
+/// effective budget (explicit budget clamped by the hard ceiling, `None` meaning
+/// the ceiling), so a cursor and a batch run agree on what is refused.
+pub(crate) fn effective_budget(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(HARD_CEILING).min(HARD_CEILING)
 }
 
 /// Expand a campaign into concrete requests.
@@ -274,6 +313,15 @@ pub fn plan(c: &Campaign) -> Result<CampaignPlan, AutomateError> {
 /// position, and [`AutomateError::BudgetExceeded`] if the projected count
 /// exceeds the budget (so the caller must widen it, plan §10). On success the
 /// returned vector's length equals [`count_requests`] for the same inputs.
+///
+/// This is the **eager** path: it builds the whole substitution list and returns
+/// one vector. It is kept materialized on purpose — it is the differential
+/// oracle the incremental [`crate::payload_gen::PayloadCursor`] is tested against
+/// (`payload_gen`'s tests assert the two agree for every attack type and batch
+/// size), and its callers want a `Vec`. The streaming/resume path is
+/// [`generate_from`] / [`crate::payload_gen::generate_from_iter`], which render
+/// one request per index instead (planned.md §2 "Native campaigns": "incremental
+/// generation … streaming").
 pub fn generate(c: &Campaign) -> Result<Vec<GeneratedRequest>, AutomateError> {
     let layout = build_layout(&c.base, DEFAULT_MARKER)?;
     validate_sets(c.attack, layout.total, c.sets.len(), &c.sets)?;
@@ -283,16 +331,24 @@ pub fn generate(c: &Campaign) -> Result<Vec<GeneratedRequest>, AutomateError> {
     // A hard ceiling regardless of an explicit budget: `budget: None` must not
     // mean "materialize an unbounded request set in memory" (a ClusterBomb over
     // a large DB category saturates the count and then OOMs the process).
-    const HARD_CEILING: u64 = 100_000;
-    let effective_budget = c.budget.unwrap_or(HARD_CEILING).min(HARD_CEILING);
-    if projected > effective_budget {
+    let effective = effective_budget(c.budget);
+    if projected > effective {
         return Err(AutomateError::BudgetExceeded {
             projected,
-            budget: effective_budget,
+            budget: effective,
         });
     }
 
-    generate_from(c, 0)
+    let items = build_items(c, layout.total);
+    let generated = items
+        .into_iter()
+        .map(|item| GeneratedRequest {
+            request: render_request(&c.base, &layout, &item.assign),
+            payloads: item.payloads,
+            position_indices: item.position_indices,
+        })
+        .collect();
+    Ok(generated)
 }
 
 /// Like [`generate`] but materializes only the work items from `start` onward.
@@ -301,35 +357,20 @@ pub fn generate(c: &Campaign) -> Result<Vec<GeneratedRequest>, AutomateError> {
 /// be restarted with `start = n` and executes only its unexecuted remainder. It
 /// never replays uncertain mutating steps, and the caller's approval binding
 /// still covers the plan (any drift changes the plan hash and is refused).
+///
+/// Delegates to the incremental [`crate::payload_gen::PayloadCursor`] (planned.md
+/// §2 "Native campaigns" gap: "incremental generation"; planned.md §3.1 register
+/// row **F11**). The cursor runs the same layout, marker, set-count and budget
+/// checks in the same order and renders one request per index instead of building
+/// the whole substitution list first, so the emitted order, the reported errors,
+/// and the returned vector are byte-for-byte what they were — only the
+/// materialization strategy changed. Callers that want to stream rather than
+/// collect use [`crate::payload_gen::generate_from_iter`] or the cursor directly.
 pub fn generate_from(c: &Campaign, start: usize) -> Result<Vec<GeneratedRequest>, AutomateError> {
-    let layout = build_layout(&c.base, DEFAULT_MARKER)?;
-    validate_sets(c.attack, layout.total, c.sets.len(), &c.sets)?;
-
-    let set_sizes: Vec<usize> = c.sets.iter().map(|s| s.len()).collect();
-    let projected = count_requests(c.attack, layout.total, &set_sizes);
-    const HARD_CEILING: u64 = 100_000;
-    let effective_budget = c.budget.unwrap_or(HARD_CEILING).min(HARD_CEILING);
-    if projected > effective_budget {
-        return Err(AutomateError::BudgetExceeded {
-            projected,
-            budget: effective_budget,
-        });
-    }
-    if start as u64 >= projected {
-        return Ok(Vec::new());
-    }
-
-    let items = build_items(c, layout.total);
-    let generated = items
-        .into_iter()
-        .skip(start)
-        .map(|item| GeneratedRequest {
-            request: render_request(&c.base, &layout, &item.assign),
-            payloads: item.payloads,
-            position_indices: item.position_indices,
-        })
-        .collect();
-    Ok(generated)
+    let mut cursor = crate::payload_gen::PayloadCursor::new(c)?;
+    cursor.skip_to(start);
+    let remaining = cursor.remaining();
+    Ok(cursor.next_batch(remaining))
 }
 
 /// The total number of requests this campaign would issue (without generating).
@@ -388,6 +429,9 @@ fn build_items(c: &Campaign, p: usize) -> Vec<Item> {
             let mut items = Vec::with_capacity(min);
             // `i` indexes payloads across DIFFERENT sets (`c.sets[j].payloads[i]`),
             // so a plain iterator cannot replace this range index.
+            // `i` indexes into DIFFERENT payload sets (`c.sets[j].payloads[i]`), so no
+            // single iterator can replace the range index.
+            // audit-allow: C1
             #[allow(clippy::needless_range_loop)]
             for i in 0..min {
                 let mut assign = vec![None; p];
@@ -448,7 +492,16 @@ fn build_items(c: &Campaign, p: usize) -> Vec<Item> {
 }
 
 /// Render a base request with one assignment, resolving every marked field.
-fn render_request(base: &HttpRequest, layout: &Layout, assign: &[Option<String>]) -> HttpRequest {
+///
+/// `pub(crate)`: [`crate::payload_gen`] renders one request per call through this
+/// single function, so the URL percent-encoding / header CRLF-stripping / verbatim
+/// body rules have exactly one implementation for both the materialized and the
+/// incremental path.
+pub(crate) fn render_request(
+    base: &HttpRequest,
+    layout: &Layout,
+    assign: &[Option<String>],
+) -> HttpRequest {
     let url = render_field(&base.url, &layout.url, assign, FieldEncoding::Url);
 
     let mut headers = HeaderList::new();
@@ -861,6 +914,53 @@ mod tests {
         let json = serde_json::to_string(&plan).unwrap();
         let back: CampaignPlan = serde_json::from_str(&json).unwrap();
         assert_eq!(plan, back);
+    }
+
+    /// The plan is the approval gate, so `within_budget` must predict what
+    /// `generate` will actually do. It used to compare against the raw `budget`
+    /// while generation clamped it to a hard ceiling, so an operator could
+    /// approve a plan that generation then refused — with a different number in
+    /// the error.
+    #[test]
+    fn the_plans_budget_agrees_with_what_generation_enforces() {
+        let mut c = campaign(AttackType::Sniper, vec![set("x", &["a", "b"])], None);
+        // A budget far above the projection: the plan says fine.
+        c.budget = Some(1_000_000);
+        let p = plan(&c).unwrap();
+        assert!(p.within_budget, "a comfortable budget is within budget");
+        // Generation applies the same hard ceiling, so it must succeed too.
+        assert!(generate(&c).is_ok());
+
+        // A projection over the ceiling with no budget: the plan must NOT claim
+        // it is within budget (it used to: `None` meant "no budget to check").
+        let mut big = campaign(
+            AttackType::Pitchfork,
+            // Two sets for two positions, so ClusterBomb is valid.
+            vec![set("x", &["a"]), set("y", &["b"])],
+            None,
+        );
+        big.attack = AttackType::ClusterBomb;
+        big.sets = big
+            .sets
+            .into_iter()
+            .map(|mut s| {
+                s.payloads = (0..500).map(|i| format!("p{i}")).collect();
+                s
+            })
+            .collect();
+        let projected_plan = plan(&big).unwrap_or_else(|_| panic!("plan"));
+        let ceiling = super::HARD_CEILING;
+        assert_eq!(
+            projected_plan.effective_budget, ceiling,
+            "the plan reports the ceiling it checked against"
+        );
+        assert_eq!(
+            projected_plan.within_budget,
+            projected_plan.projected_requests <= ceiling,
+            "within_budget must match the effective ceiling"
+        );
+        // And generation agrees with the plan.
+        assert_eq!(projected_plan.within_budget, generate(&big).is_ok());
     }
 }
 

@@ -1,0 +1,62 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Camio//v0.6.0 Multi-Platform Release Schedule//EN
+CALSCALE:GREGORIAN
+METHOD:PUBLISH
+BEGIN:VEVENT
+UID:camio-v060-ep01-linkedin@cybersec.org.za
+DTSTART:20261203T070000Z
+DTEND:20261203T071500Z
+SUMMARY:[LinkedIn 4:5] Camio Ep 01 — Proxy Fingerprint Parity on DVWA
+DESCRIPTION:Upload videos/linkedin_4x5/01_fingerprint_parity_dvwa.mp4. Include cybersec.org.za & https://github.com/s-b-repo/camio + first comment.
+END:VEVENT
+BEGIN:VEVENT
+UID:camio-v060-ep01-x@cybersec.org.za
+DTSTART:20261203T110000Z
+DTEND:20261203T111500Z
+SUMMARY:[X 16:9] Camio Ep 01 — TLS Parity on DVWA
+DESCRIPTION:Upload videos/landscape_16x9/01_fingerprint_parity_dvwa.mp4 with cybersec.org.za & https://github.com/s-b-repo/camio.
+END:VEVENT
+BEGIN:VEVENT
+UID:camio-v060-ep01-shorts@cybersec.org.za
+DTSTART:20261203T153000Z
+DTEND:20261203T154500Z
+SUMMARY:[YouTube Shorts / TikTok / Reels 9:16] Camio Ep 01 — Proxy Tell Fixed
+DESCRIPTION:Upload videos/shorts_9x16/01_fingerprint_parity_dvwa.mp4 with cybersec.org.za & https://github.com/s-b-repo/camio.
+END:VEVENT
+BEGIN:VEVENT
+UID:camio-v060-ep02-linkedin@cybersec.org.za
+DTSTART:20261205T070000Z
+DTEND:20261205T071500Z
+SUMMARY:[LinkedIn 4:5] Camio Ep 02 — DVWA SQLi, XSS & Adaptive WAF Bypass
+DESCRIPTION:Upload videos/linkedin_4x5/02_dvwa_sqli_xss_autofuzz.mp4. Include cybersec.org.za & https://github.com/s-b-repo/camio.
+END:VEVENT
+BEGIN:VEVENT
+UID:camio-v060-ep02-reddit@cybersec.org.za
+DTSTART:20261207T070000Z
+DTEND:20261207T073000Z
+SUMMARY:[Reddit] Camio v0.6.0 DVWA Lab Deep Dive (r/netsecstudents & r/bugbounty)
+DESCRIPTION:Publish technical DVWA + VulnHub walkthrough with videos/landscape_16x9/02_dvwa_sqli_xss_autofuzz.mp4, cybersec.org.za & https://github.com/s-b-repo/camio.
+END:VEVENT
+BEGIN:VEVENT
+UID:camio-v060-ep03-linkedin@cybersec.org.za
+DTSTART:20261208T070000Z
+DTEND:20261208T071500Z
+SUMMARY:[LinkedIn 4:5] Camio Ep 03 — Split Repeater & CSRF Auth Macros (DVWA)
+DESCRIPTION:Upload videos/linkedin_4x5/03_repeater_auth_macros.mp4. Include cybersec.org.za & https://github.com/s-b-repo/camio.
+END:VEVENT
+BEGIN:VEVENT
+UID:camio-v060-ep04-linkedin@cybersec.org.za
+DTSTART:20261210T070000Z
+DTEND:20261210T071500Z
+SUMMARY:[LinkedIn 4:5] Camio Ep 04 — AI Copilot & Attack Chains
+DESCRIPTION:Upload videos/linkedin_4x5/04_ai_copilot_attack_chains.mp4. Include cybersec.org.za & https://github.com/s-b-repo/camio.
+END:VEVENT
+BEGIN:VEVENT
+UID:camio-v060-ep05-linkedin@cybersec.org.za
+DTSTART:20261212T070000Z
+DTEND:20261212T071500Z
+SUMMARY:[LinkedIn 4:5] Camio Ep 05 — Free Markdown + Encrypted LAN P2P Sync
+DESCRIPTION:Upload videos/linkedin_4x5/05_team_p2p_sync_reports.mp4. Include cybersec.org.za & https://github.com/s-b-repo/camio.
+END:VEVENT
+END:VCALENDAR

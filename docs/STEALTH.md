@@ -35,6 +35,61 @@ So **LibreWolf** gets strong *pref-level* stealth (RFP + Camio's lockdowns), and
 can't reach. LibreWolf is the launcher's **preferred** binary
 (`CANDIDATES = ["librewolf", "camoufox", "camoufox-bin", "firefox"]`).
 
+## Presets, and the `stealth` posture
+
+One preset definition lives in [`camio_core::fingerprint::Preset`](../crates/camio-core/src/fingerprint.rs)
+and is shared by the CLI, the web UI, the desktop app, MCP and the workflow
+builder, so no two surfaces can disagree about what "balanced" means.
+
+| Preset | What it does | When to use it |
+|---|---|---|
+| `stealth` | **Every** anti-detect toggle on — RFP, letterboxing, first-party isolation, canvas/audio/font randomization, WebRTC off, tracking protection, DNT, trimmed referrers, tab-history limits, cookie-banner handling **off**, tracking-parameter stripping, speculative fetches **off** — plus the [brand lockdown](#the-camio-brand--phone-home-lockdown) | an adversarial target (anti-bot, fraud detection); be aware a page needing WebGL, audio, cross-origin storage or a specific locale can break |
+| `hardened` | the maximum-protection posture, without the extended stealth fields | stealth outweighs site compatibility |
+| `balanced` **(default)** | strong protection close to a normal Firefox user | authorized testing where the app must still work |
+| `off` | no anti-detect toggles — persona identity plus the brand lockdown only | measuring the delta, or a plain browsing session |
+
+`stealth` and `hardened` differ only in the three extended fields
+(`disable_cookie_banner_handling`, `strip_tracking_params_on_share`,
+`disable_link_prefetch`) and the brand layer, which every preset carries. The
+trade-off is stated in the UI next to the picker rather than in a footnote: a
+preset that can break the target has to say so where the operator is choosing it.
+
+## The Camio brand & phone-home lockdown
+
+`FingerprintProfile::brand_prefs()` (~135 prefs) is applied to **every** profile,
+including `off`. It exists because a Firefox *fork's* default profile is itself a
+fingerprint: it pings Normandy, submits crash reports carrying a build id, and
+opens a branded welcome page. The layer does two things:
+
+1. **Rebrand.** The managed browser presents as a stock install and never as a
+   fork: no first-run welcome, no "What's New", no upgrade interstitial, no
+   distro/fork marketing pages, a local `about:blank` home and new-tab page, and
+   `camoufox.*`-specific build flags (pocket, onboarding, experiments, telemetry,
+   remote settings, sponsored topsites, …) switched off so each one's presence
+   cannot mark the build.
+2. **No phone-home.** Telemetry, Normandy, Glean data reporting, crash-report
+   uploads, background updates, connectivity checks, Safe-Browsing remote lookups,
+   extension update checks, geolocation and DoH are all disabled, and the URL-based
+   ones are disabled by *emptying their endpoint*, because a flag cannot stop a
+   caller that dereferences a URL.
+
+Every entry is a stock-Firefox pref name, so a fork that does not know it simply
+ignores it: the layer can never change the browser's behaviour into something
+*less* stock. Inspect it with `camio fingerprint show --format brand`; the fork's
+baseline file keeps the same list and is guarded by a test
+(`fingerprint::tests::fork_baseline_carries_every_brand_pref`), so the two cannot
+drift.
+
+## The browser wears the app's theme
+
+The app theme is handed to the managed browser: `browser::themed_userchrome()`
+writes the baseline chrome CSS plus an override block that re-points the
+`--camio-*` palette variables at the theme's own colours. Picking *Matrix* in the
+GUI recolours the browser's toolbars and accent too. The override is a thin layer
+*after* the structural rules, so a theme change cannot break the chrome, and a
+light theme also flips the browser's `color-scheme` so its form controls do not
+stay dark on a light toolbar.
+
 ## OS personas
 
 `--os windows|macos|linux` (CLI `fingerprint show`, `launch`; `BrowserOs` in the

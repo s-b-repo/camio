@@ -35,8 +35,16 @@
 use camio_core::{Finding, HttpExchange, Severity};
 use serde::{Deserialize, Serialize};
 
+pub mod attack_surface;
+pub mod browser_audit;
 mod checks;
 mod review;
+
+pub use attack_surface::{analyze as analyze_attack_surface, AttackSurface};
+pub use browser_audit::{
+    analyze_exchange_framing, analyze_framing, build_clickjacking_poc, parse_dom_inspection,
+    DomForm, DomInput, DomInspection, FramingPosture, FramingVerdict, DOM_INSPECT_JS,
+};
 
 pub use camio_store::MAX_REVIEW_EXCHANGES;
 pub use review::{
@@ -45,10 +53,13 @@ pub use review::{
 };
 
 pub use checks::{
-    BasicAuthOverHttp, CorsMisconfig, DirectoryListing, ExposedApiDocs, GraphqlIntrospection,
-    InputEcho, InsecureCookies, JsEndpoints, JsSecretsLeak, MissingSecurityHeaders, MixedContent,
+    detect_captcha_in_html, detect_pow_in_response, detect_takeover, detect_tech, detect_waf,
+    BasicAuthOverHttp, CaptchaKind, CaptchaPresence, CorsMisconfig, DetectedTech, DirectoryListing,
+    DomXssSinks, ExposedApiDocs, GraphqlIntrospection, InputEcho, InsecureCookies, JsEndpoints,
+    JsSecretsLeak, MissingSecurityHeaders, MixedContent, PowChallengePresence, PowSystem,
     ReflectedInput, SensitiveDataInUrl, SensitiveJsonFields, SensitivePathExposure,
-    ServerBannerDisclosure, SourceMapExposed, VerboseError,
+    ServerBannerDisclosure, SourceMapExposed, SubdomainTakeover, TechDb, TechFingerprint,
+    VerboseError, WafDetection, WeakCsp,
 };
 
 /// A single passive security check.
@@ -85,6 +96,10 @@ pub fn default_checks() -> Vec<Box<dyn PassiveCheck>> {
         Box::new(InsecureCookies),
         Box::new(ServerBannerDisclosure),
         Box::new(DirectoryListing),
+        Box::new(DomXssSinks),
+        // Reports a CSP that is present but weak (unsafe-inline/eval, wildcards),
+        // complementing MissingSecurityHeaders' "no CSP at all" (plan §8).
+        Box::new(WeakCsp),
         Box::new(VerboseError),
         Box::new(ReflectedInput),
         Box::new(CorsMisconfig),
@@ -99,6 +114,20 @@ pub fn default_checks() -> Vec<Box<dyn PassiveCheck>> {
         Box::new(SourceMapExposed),
         Box::new(SensitiveJsonFields),
         Box::new(SensitivePathExposure),
+        // Attack-surface context: which CAPTCHA wall (if any) guards this page.
+        // Needed by automation so the operator can route around or opt into a
+        // solver before replay (plan §8 Scan & crawl, discovery row).
+        Box::new(CaptchaPresence),
+        // Proof-of-work anti-bot walls (Anubis / mCaptcha / hashcash). Like the
+        // CAPTCHA check, this is discovery context — but a PoW wall is solvable
+        // locally (camio-automate::pow), so the operator can automate past it.
+        Box::new(PowChallengePresence),
+        // Recon context from other frameworks: WAF/CDN edge (wafw00f), the tech
+        // stack (Wappalyzer/httpx), and dangling-resource takeover candidates
+        // (subjack / can-i-take-over-xyz). All passive, read from the response.
+        Box::new(WafDetection),
+        Box::new(TechFingerprint),
+        Box::new(SubdomainTakeover),
         // Combined-payload-catalog passive signal: match any captured response
         // body against short distinctive substrings from the Camio payload DB
         // (`payloads/DB/base/*.txt`). Passive — generates no traffic — so it
@@ -114,7 +143,12 @@ pub fn scan_exchange(ex: &HttpExchange) -> Vec<Finding> {
     let checks = default_checks();
     let mut out = Vec::new();
     for check in &checks {
-        out.extend(check.check(ex));
+        for mut finding in check.check(ex) {
+            if finding.rule.is_none() {
+                finding.rule = Some(check.id().to_string());
+            }
+            out.push(finding);
+        }
     }
     out
 }
@@ -242,9 +276,15 @@ pub fn scan_all_with_profile(exchanges: &[HttpExchange], profile: &ScanProfile) 
     for ex in exchanges {
         let host = ex.request.host().unwrap_or_default();
         for check in &checks {
-            for finding in check.check(ex) {
+            for mut finding in check.check(ex) {
                 if finding.severity < profile.min_severity {
                     continue;
+                }
+                // Tag each finding with its producing check's id (its report/
+                // SARIF ruleId + cross-run dedup key), unless the check already
+                // set a more specific one.
+                if finding.rule.is_none() {
+                    finding.rule = Some(check.id().to_string());
                 }
                 upsert(&mut agg, &host, finding);
             }
@@ -270,7 +310,14 @@ struct Aggregated {
 }
 
 /// Merge `finding` into `agg` under its `(host, title)` key: union evidence and
-/// keep the highest severity, or insert a new bucket.
+/// keep the highest severity **and** the highest confidence, or insert a new
+/// bucket.
+///
+/// Confidence is promoted alongside severity. Promoting one and not the other
+/// produced "High severity / Tentative confidence" from a Medium/Tentative and a
+/// High/Firm finding sharing a title — a reviewer filtering on `Firm` then missed
+/// a finding the run had actually confirmed, with nothing recorded that two
+/// confidences ever existed.
 fn upsert(agg: &mut Vec<Aggregated>, host: &str, mut finding: Finding) {
     if let Some(entry) = agg
         .iter_mut()
@@ -283,6 +330,9 @@ fn upsert(agg: &mut Vec<Aggregated>, host: &str, mut finding: Finding) {
         }
         if finding.severity > entry.finding.severity {
             entry.finding.severity = finding.severity;
+        }
+        if finding.confidence > entry.finding.confidence {
+            entry.finding.confidence = finding.confidence;
         }
     } else {
         agg.push(Aggregated {
@@ -297,7 +347,8 @@ fn upsert(agg: &mut Vec<Aggregated>, host: &str, mut finding: Finding) {
 mod tests {
     use super::*;
     use camio_core::{
-        Body, Confidence, ExchangeId, HeaderList, HttpRequest, HttpResponse, HttpVersion, Source,
+        Body, Confidence, ExchangeId, FindingId, HeaderList, HttpRequest, HttpResponse,
+        HttpVersion, Source,
     };
 
     fn html_exchange(id: i64, url: &str, extra_headers: &[(&str, &str)]) -> HttpExchange {
@@ -318,14 +369,58 @@ mod tests {
         ex
     }
 
+    /// Promoting severity without confidence produced "High / Tentative" from a
+    /// Medium/Tentative and a High/Firm finding sharing a title, so a reviewer
+    /// filtering on `Firm` missed a finding the run had confirmed.
+    #[test]
+    fn dedup_promotes_confidence_with_severity() {
+        let host = "target.test";
+        let mk = |sev: Severity, conf: Confidence, title: &str| {
+            Finding {
+                id: FindingId(0),
+                title: title.to_string(),
+                severity: sev,
+                confidence: conf,
+                detail: String::new(),
+                evidence: Vec::new(),
+                created_at_ms: 0,
+                rule: None,
+            }
+            .with_rule("missing-security-headers")
+        };
+        let mut agg: Vec<super::Aggregated> = Vec::new();
+        super::upsert(
+            &mut agg,
+            host,
+            mk(
+                Severity::Medium,
+                Confidence::Tentative,
+                "Missing security headers",
+            ),
+        );
+        super::upsert(
+            &mut agg,
+            host,
+            mk(Severity::High, Confidence::Firm, "Missing security headers"),
+        );
+        assert_eq!(agg.len(), 1, "same host + title collapses");
+        let merged = &agg[0].finding;
+        assert_eq!(merged.severity, Severity::High);
+        assert_eq!(
+            merged.confidence,
+            Confidence::Firm,
+            "confidence must be promoted too, or a Firm finding reads as Tentative"
+        );
+    }
+
     #[test]
     fn default_checks_have_unique_ids() {
         let checks = default_checks();
-        assert_eq!(checks.len(), 18);
+        assert_eq!(checks.len(), 25);
         let mut ids: Vec<&str> = checks.iter().map(|c| c.id()).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 18, "check ids must be unique");
+        assert_eq!(ids.len(), 25, "check ids must be unique");
     }
 
     #[test]
@@ -364,6 +459,23 @@ mod tests {
     }
 
     #[test]
+    fn scan_all_tags_findings_with_their_check_id() {
+        // Every finding must carry the id of the check that produced it (its
+        // report/SARIF ruleId + cross-run dedup key).
+        let a = html_exchange(1, "https://shop.test/a", &[]);
+        let report = scan_all(&[a]);
+        assert!(!report.findings.is_empty());
+        for f in &report.findings {
+            let rule = f.rule.as_deref().expect("every finding carries a rule");
+            assert!(
+                rule.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "rule `{rule}` must be a kebab-case check id"
+            );
+        }
+    }
+
+    #[test]
     fn scan_all_dedups_same_title_and_host_and_unions_evidence() {
         // Two pages on the SAME host, both missing CSP.
         let a = html_exchange(1, "https://shop.test/a", &[]);
@@ -382,7 +494,7 @@ mod tests {
         );
         assert_eq!(csp[0].evidence, vec![ExchangeId(1), ExchangeId(2)]);
         assert_eq!(report.exchanges_scanned, 2);
-        assert_eq!(report.checks_run, 18);
+        assert_eq!(report.checks_run, 25);
     }
 
     #[test]
@@ -431,7 +543,7 @@ mod tests {
         let report = scan_all(&[]);
         assert!(report.findings.is_empty());
         assert_eq!(report.exchanges_scanned, 0);
-        assert_eq!(report.checks_run, 18);
+        assert_eq!(report.checks_run, 25);
     }
 
     #[test]

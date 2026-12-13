@@ -21,11 +21,15 @@
 //! tests) can reuse the exact same tolerant parser.
 
 mod burp;
+mod graphql;
 mod har;
+mod openapi;
 mod raw;
 
 pub use burp::import_burp_xml;
+pub use graphql::import_graphql;
 pub use har::import_har;
+pub use openapi::import_openapi;
 pub use raw::{parse_raw_request, parse_raw_response};
 
 use camio_core::HttpExchange;
@@ -42,6 +46,8 @@ pub enum ImportError {
     Unsupported(String),
     /// A payload (e.g. base64 body) could not be decoded.
     Decode(String),
+    /// The input exceeded the documented size cap before anything was parsed.
+    TooLarge(String),
 }
 
 impl std::fmt::Display for ImportError {
@@ -50,6 +56,7 @@ impl std::fmt::Display for ImportError {
             ImportError::Parse(s) => write!(f, "parse error: {s}"),
             ImportError::Unsupported(s) => write!(f, "unsupported format: {s}"),
             ImportError::Decode(s) => write!(f, "decode error: {s}"),
+            ImportError::TooLarge(s) => write!(f, "input too large: {s}"),
         }
     }
 }
@@ -135,7 +142,7 @@ pub(crate) fn decode_base64(s: &str) -> Result<Vec<u8>, ImportError> {
     let cleaned: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     STANDARD
         .decode(cleaned.as_bytes())
-        .map_err(|e| ImportError::Decode(e.to_string()))
+        .map_err(|e| ImportError::Decode(format!("{e:#}")))
 }
 
 #[cfg(test)]

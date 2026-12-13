@@ -185,8 +185,9 @@ impl Policy {
             && !scope.has_explicit_targets()
         {
             return PolicyOutcome::Deny(
-                "automated testing requires explicit project targets — add an include rule \
-                 to the project scope before running discovery, scans, or campaigns"
+                "automated testing requires explicit project targets — this workspace has no \
+                 include rule. Add a domain, IP, CIDR, URL, or CamioQL include rule in the Scope \
+                 surface, or pass `--scope-include 'req.host.eq:\"<host>\"'`"
                     .to_string(),
             );
         }

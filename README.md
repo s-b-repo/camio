@@ -152,25 +152,21 @@ problem, and measures fingerprint parity rather than claiming undetectability.
   **subfinder_enum** (passive subdomain recon) — all under the same policy as
   the CLI. Passive reviews also expose task IDs,
   paginated results, cancellation, and redacted finding reports.
-- **Native desktop app** (`camio-app`): `camio app` opens a real egui/eframe
-  window (no Electron, no bundled JS runtime) with a **Burp-style top tool-tab
-  bar** — Dashboard, Target, **Proxy**, HTTP history, CamioQL, Repeater,
-  Intruder, Sequencer, Scanner, Active scan, Findings, Decoder, Comparer, JWT,
-  Analyze JS, Match & Replace, Scope, Payloads, Import, **AI assistant**,
-  Open-browser, Extensions (plugins), Settings, and more — reusing Burp's tool
-  names so the muscle memory carries over. The **Proxy** tab runs the
-  intercepting proxy with interactive intercept. It uses the same storage and
-  policy as the CLI.
+- **Native desktop app** (`camio-app` / `camio native`): opens the pure-Rust egui/eframe
+  desktop workbench (no Electron, no bundled JS runtime) with a filterable
+  left tools rail (62 tools across 7 groups), core workflow quick bar, live Scope
+  and Active-Testing policy status, tabbed Repeater (`Pretty`/`Headers`/`Raw`/`Hex`),
+  Inspector Quick Decode, Session Cookie Jar, Intruder Anomaly Clustering, active
+  Proxy Match & Replace rules, and full CLI / `camio.toml` workspace support.
   - **Customizable themes and background image.** Sentinel Blue is the default,
     with a black canvas, blue grid animation, and a Reduce motion setting. The
     other presets, custom colours, and background controls are available in
     Workspace settings. Save the theme to persist it to `~/.config/camio/theme.json`.
     The default palette and terminal styling draw on the Cyber Sec site. [Cyber Sec](https://cybersec.org.za/)
-  - **Open in browser**: launches a **LibreWolf / Camoufox** (Firefox-fork)
-    browser with Camio's fingerprint profile written into its `about:config`, so
-    browsing and tool traffic share one identity (plan §6.3), and with the
-    Marionette automation channel enabled so the browser is agent-drivable (the
-    WebDriver-BiDi control frontier, plan §9).
+  - **Open in browser**: launches **Camio Browser / LibreWolf / Camoufox**
+    with Camio's fingerprint profile written into `user.js` plus Sentinel Blue
+    `userChrome.css` and `userContent.css` (internal `about:*` pages), and
+    Marionette/BiDi (`127.0.0.1:2828`) for `camio browser dom` DOM inspection.
   - **Plugin system**: process-based plugins discovered from `plugins/` (any
     language; input on stdin, output on stdout), with two bundled demos. See
     [`plugins/README.md`](./plugins/README.md).
@@ -178,9 +174,13 @@ problem, and measures fingerprint parity rather than claiming undetectability.
     ported onto every sent request.
   - Deep-link a surface with `CAMIO_SURFACE=<name>` and pick a theme with
     `CAMIO_THEME=<preset>`.
-- **Local web UI** (`camio-web`): `camio ui` serves the workbench on loopback.
-  Open the full session link printed by the command. The interface bundles its
-  fonts locally and supports both browser-level and in-app reduced motion.
+- **Local web UI (`camio-web`) & app window (`camio app`)**: `camio ui` serves the
+  browser workbench on loopback **`http://127.0.0.1:777`** by default (override
+  with `--addr` or `--port`; on Linux grant `CAP_NET_BIND_SERVICE` via
+  `sudo setcap cap_net_bind_service=+ep $(which camio)` or pass `--port 8787`),
+  while `camio app` opens it in a standalone browser app window. Both share the
+  same SQLite DB, ScopeLive rules, Session Cookie Jar, Clickjacking PoC
+  generator, WebSocket frame discovery, and exploit snippet exporter (`curl` / Python).
 - **Browser capture needs no TLS MITM and no CA install** — in the managed-browser
   path the browser makes the real connection, so the server sees Camoufox's genuine
   fingerprint (plan §6). TLS interception is available only in the *optional*
@@ -286,7 +286,13 @@ cargo run -p camio-cli -- launch --preset balanced --url https://example.org
 
 # Send a request through the fingerprint-matched engine (preview first, then --confirm)
 cargo run -p camio-cli -- send https://example.org
-cargo run -p camio-cli -- send https://example.org --confirm -H "X-Test: 1"
+cargo run -p camio-cli -- send https://example.org --confirm -H "X-Test: 1" \
+  --cookie-jar cookies.json --export curl
+
+# Browser DOM inspection, Clickjacking check/PoC, and pure-Rust browser rebrand
+cargo run -p camio-cli -- browser dom --port 9222
+cargo run -p camio-cli -- browser clickjack https://example.org/account --out poc.html
+cargo run -p camio-cli -- browser rebrand /opt/librewolf
 
 # Query stored history with CamioQL
 cargo run -p camio-cli -- query 'resp.code.gte:400 AND req.host.cont:"example"'
@@ -354,10 +360,16 @@ cargo run -p camio-cli -- nuclei https://target.example.com --tag tech --confirm
 # Enumerate subdomains with subfinder (external, passive OSINT).
 cargo run -p camio-cli -- subfinder example.com --json
 
-# Launch the native desktop app — every capability in one window
+# Launch the standalone native desktop app (egui/eframe) — every capability in one window
+cargo run -p camio-app -- --db camio.db --allow-active
+# …or via the CLI wrapper:
+cargo run -p camio-cli -- native --db camio.db --allow-active
+
+# Launch the workbench in an app-mode browser window
 cargo run -p camio-cli -- app
 
-# …or open the local web workbench using the session URL printed in the terminal
+# …or serve the local browser workbench on http://127.0.0.1:777
+# (On Linux <1024 without root: `sudo setcap cap_net_bind_service=+ep target/release/camio` or `--port 8787`)
 cargo run -p camio-cli -- ui
 
 # Serve MCP over stdio (for an agent / MCP client)
@@ -372,9 +384,18 @@ Burp items XML, filter traffic with CamioQL, and open a row to inspect ordered
 headers and a bounded body preview. Save exchanges with notes and reuse named
 filters from the Library. Use `Ctrl+K` or `Cmd+K` to open tool search.
 
-Passive review tasks evaluate a snapshot of recent stored exchanges. For a
-repeatable review, save the CamioQL filter, exchange limit, and triage option as
-a version in **Review workflows**. Edit the fields or apply a schema-versioned
+**Put a target in scope and it is tested.** The Scope surface takes a host as
+you have it (`golecloud.co.za`, or a URL, wildcard, IP, or CIDR block), writes
+the matching CamioQL include rule, and immediately runs a **Full assessment** of
+that target: recon, every active check, a bounded crawl of the site with those
+checks on each page, and the optional stack-recommended fuzz. Writing the rule as
+CamioQL yourself stays available behind a disclosure. Each include rule also
+carries a **test now** action, and the **Execution policy** card turns active
+testing on for the workspace without a restart.
+
+Passive scan runs evaluate a snapshot of stored exchanges. For a repeatable
+scan, save the CamioQL filter, exchange limit, and triage option as a version in
+**Saved scan plans**. Edit the fields or apply a schema-versioned
 JSON document. Each task records the version it ran and exposes progress,
 retained results, and cancellation.
 
@@ -383,10 +404,10 @@ review only needs selected checks. Each saved version records that selection,
 and its run reports include the selected IDs. Use `camio workbench review-checks`
 to list the IDs for a schema version 2 plan's `check_ids` field.
 
-Attach a HAR or Burp items XML capture of up to 4 MiB in **Review workflows**
-to import and review that capture in one run. The task records the capture
+Attach a HAR or Burp items XML capture of up to 4 MiB in **Saved scan plans**
+to import and scan that capture in one run. The task records the capture
 hash, import warnings, and review results. Running the same archive again
-reuses its stored exchanges. From **Review tasks**, export a redacted report
+reuses its stored exchanges. From **Passive scan runs**, export a redacted report
 for a finished run with its workflow version, capture hash, counts, and linked
 evidence IDs.
 

@@ -43,7 +43,11 @@ impl From<super::token::LexError> for ParseError {
 /// [`Expr::True`] (matches everything).
 pub fn parse(input: &str) -> Result<Expr, ParseError> {
     let tokens = lex(input)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     if p.peek().is_none() {
         return Ok(Expr::True);
     }
@@ -59,7 +63,18 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Current nesting depth, checked against [`MAX_PARSE_DEPTH`] so a
+    /// pathological query cannot overflow the stack. CamioQL arrives from a UI
+    /// text box, the AI copilot, an imported rule and an MCP call, none of
+    /// which are trusted to be shallow — and a stack overflow aborts the
+    /// process, so it is not a recoverable error.
+    depth: usize,
 }
+
+/// Deepest nesting a query may use. The real grammar recurses once per `(` and
+/// once per leading `!`; no legitimate query approaches this, and past it the
+/// caller gets an error instead of a crash.
+const MAX_PARSE_DEPTH: usize = 256;
 
 impl Parser {
     fn peek(&self) -> Option<&Token> {
@@ -118,15 +133,43 @@ impl Parser {
     }
 
     fn not_expr(&mut self) -> Result<Expr, ParseError> {
-        if matches!(self.peek(), Some(Token::Not)) {
+        // A run of `!` is a loop rather than a recursion: `!!!!!!!!!!…` used to
+        // descend one stack frame per `!`, so a long enough run overflowed the
+        // stack the same way deep `(` nesting did. The result is unchanged —
+        // `!!x` is still not(not(x)).
+        let mut negations = 0usize;
+        while matches!(self.peek(), Some(Token::Not)) {
             self.next();
-            let inner = self.not_expr()?;
-            return Ok(Expr::not(inner));
+            negations += 1;
+            if negations > MAX_PARSE_DEPTH {
+                return Err(ParseError {
+                    message: format!("query nests deeper than {MAX_PARSE_DEPTH} levels"),
+                });
+            }
         }
-        self.primary()
+        let mut expr = self.primary()?;
+        for _ in 0..negations {
+            expr = Expr::not(expr);
+        }
+        Ok(expr)
     }
 
     fn primary(&mut self) -> Result<Expr, ParseError> {
+        // Every `(` costs exactly one frame here, so bounding this one entry
+        // point bounds the whole grammar's depth.
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth -= 1;
+            return Err(ParseError {
+                message: format!("query nests deeper than {MAX_PARSE_DEPTH} levels"),
+            });
+        }
+        let parsed = self.primary_inner();
+        self.depth -= 1;
+        parsed
+    }
+
+    fn primary_inner(&mut self) -> Result<Expr, ParseError> {
         match self.peek() {
             Some(Token::LParen) => {
                 self.next();
@@ -135,9 +178,13 @@ impl Parser {
                 Ok(inner)
             }
             Some(Token::Word(_)) => {
-                let word = match self.next() {
-                    Some(Token::Word(w)) => w,
-                    _ => unreachable!(),
+                // The peek and the consume have to agree, but "have to" is not
+                // "do": a mismatch used to end in `unreachable!()`, which turns
+                // a parser bug into a panic on operator-supplied input.
+                let Some(Token::Word(word)) = self.next() else {
+                    return Err(ParseError {
+                        message: "token changed while reading a word".into(),
+                    });
                 };
                 if matches!(self.peek(), Some(Token::Colon)) {
                     self.next(); // consume ':'
@@ -149,9 +196,10 @@ impl Parser {
                 }
             }
             Some(Token::Str(_)) => {
-                let s = match self.next() {
-                    Some(Token::Str(s)) => s,
-                    _ => unreachable!(),
+                let Some(Token::Str(s)) = self.next() else {
+                    return Err(ParseError {
+                        message: "token changed while reading a string".into(),
+                    });
                 };
                 Ok(Expr::FreeText(s))
             }
@@ -186,12 +234,19 @@ fn build_clause(key: &str, value: String) -> Expr {
     let mut segments: Vec<String> = key.split('.').map(|s| s.to_string()).collect();
 
     // `preset:"name"` reference.
-    if segments.len() == 1 && segments[0].eq_ignore_ascii_case("preset") {
+    if segments.len() == 1
+        && segments
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("preset"))
+    {
         return Expr::Preset(value);
     }
 
+    // `split` always yields at least one segment, so `last()` is `Some`; take it
+    // as an `Option` and let an unrecognised segment mean "no operator" rather
+    // than unwrapping on a path that runs on operator-supplied input.
     let op = if segments.len() > 1 {
-        Operator::from_token(segments.last().unwrap())
+        Operator::from_token(segments.last().map_or("", |segment| segment.as_str()))
     } else {
         None
     };
@@ -307,5 +362,29 @@ mod tests {
     fn unbalanced_paren_errors() {
         assert!(parse("(a OR b").is_err());
         assert!(parse("a)").is_err());
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        // The grammar recurses once per `(` (and once per leading `!`, now a
+        // loop). A query long enough to overflow the stack used to abort the
+        // process — which no `#[should_panic]` can catch — and CamioQL arrives
+        // from a UI box, an AI copilot and an MCP call, none trusted to be
+        // shallow.
+        let depth = MAX_PARSE_DEPTH + 5_000;
+        let deep = format!("{}{}", "(".repeat(depth), "a");
+        let error = parse(&deep).expect_err("deep nesting must error");
+        assert!(
+            error.message.contains("deeper"),
+            "the reason is stated: {}",
+            error.message
+        );
+        // The same for a long run of negations, which is a different recursion.
+        let negations = format!("{}a", "!".repeat(depth));
+        assert!(parse(&negations).is_err());
+        // And a query well under the limit still parses — the bound is generous
+        // enough that no real query hits it.
+        let ok = format!("{}a{}", "(".repeat(64), ")".repeat(64));
+        assert!(parse(&ok).is_ok(), "64 levels of nesting is still fine");
     }
 }

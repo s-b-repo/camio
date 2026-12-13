@@ -40,18 +40,36 @@ pub fn parse(url: Option<&str>) -> Option<Upstream> {
     }
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split('/').next().unwrap_or(rest);
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(default_port(scheme))),
-        None => (authority.to_string(), default_port(scheme)),
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let h = &rest[..end];
+        let after = &rest[end + 1..];
+        let p = if after.is_empty() {
+            default_port(scheme)
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            port_str.parse().ok()?
+        };
+        (h.to_string(), p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            // Unbracketed IPv6 literal without a port.
+            (authority.to_string(), default_port(scheme))
+        } else {
+            (h.to_string(), p.parse().ok()?)
+        }
+    } else {
+        (authority.to_string(), default_port(scheme))
     };
     if host.is_empty() {
         return None;
     }
     match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" => Some(Upstream::Http { host, port }),
+        "http" => Some(Upstream::Http { host, port }),
         "socks5" | "socks5h" | "socks" => Some(Upstream::Socks5 { host, port }),
-        // An unknown scheme must not silently become a direct connection.
-        _ => Some(Upstream::Socks5 { host, port }),
+        // Refuse TLS or unknown schemes rather than silently downgrading `https://`
+        // to plaintext TCP or guessing a protocol.
+        _ => None,
     }
 }
 
@@ -124,10 +142,13 @@ fn socks5_connect(s: &mut TcpStream, host: &str, port: u16) -> std::io::Result<(
     s.write_all(&[0x05, 0x01, 0x00])?;
     let mut choice = [0u8; 2];
     s.read_exact(&mut choice)?;
-    if choice[0] != 0x05 {
+    // Destructured rather than indexed: a fixed array has no out-of-bounds
+    // index to get wrong.
+    let [version, method] = choice;
+    if version != 0x05 {
         return Err(err("upstream proxy is not SOCKS5"));
     }
-    match choice[1] {
+    match method {
         0x00 => {}
         0x02 => return Err(err("upstream SOCKS5 proxy requires authentication")),
         0xff => return Err(err("upstream SOCKS5 proxy has no acceptable auth method")),
@@ -147,10 +168,11 @@ fn socks5_connect(s: &mut TcpStream, host: &str, port: u16) -> std::io::Result<(
     // Reply: version, reply code, reserved, address type, address, port.
     let mut head = [0u8; 4];
     s.read_exact(&mut head)?;
-    if head[1] != 0x00 {
-        return Err(err(&format!("SOCKS5 CONNECT failed (code {})", head[1])));
+    let [_, code, _, atyp] = head;
+    if code != 0x00 {
+        return Err(err(&format!("SOCKS5 CONNECT failed (code {code})")));
     }
-    let skip = match head[3] {
+    let skip = match atyp {
         0x01 => 4,                                // IPv4
         0x03 => 1 + s.read_exact_one()? as usize, // domain
         0x04 => 16,                               // IPv6
@@ -170,7 +192,8 @@ impl<R: Read> ReadOne for R {
     fn read_exact_one(&mut self) -> std::io::Result<u8> {
         let mut b = [0u8; 1];
         self.read_exact(&mut b)?;
-        Ok(b[0])
+        let [byte] = b;
+        Ok(byte)
     }
 }
 
@@ -209,6 +232,26 @@ mod tests {
         assert!(parse(Some("   ")).is_none());
     }
 
+    #[test]
+    fn parses_ipv6_and_refuses_unsupported_schemes() {
+        assert_eq!(
+            parse(Some("http://[::1]:8080")).unwrap(),
+            Upstream::Http {
+                host: "::1".into(),
+                port: 8080
+            }
+        );
+        assert_eq!(
+            parse(Some("socks5://[::1]")).unwrap(),
+            Upstream::Socks5 {
+                host: "::1".into(),
+                port: 1080
+            }
+        );
+        assert!(parse(Some("https://proxy.test:443")).is_none());
+        assert!(parse(Some("ftp://proxy.test:21")).is_none());
+    }
+
     /// A local "HTTP proxy" that answers CONNECT with a fixed status line.
     fn http_proxy(status: &'static str) -> (String, std::thread::JoinHandle<()>) {
         use std::net::TcpListener;
@@ -216,8 +259,23 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let handle = std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf);
+                // Drain the whole CONNECT request before replying: dropping a
+                // socket that still has unread data makes the OS send an RST,
+                // which can abort the client's response read mid-stream (the
+                // source of this test's past flakiness). Reading to the end of
+                // the request headers leaves the receive buffer empty, so the
+                // close is a clean FIN.
+                let mut byte = [0u8; 1];
+                let mut seen: Vec<u8> = Vec::with_capacity(64);
+                while let Ok(n) = s.read(&mut byte) {
+                    if n == 0 {
+                        break;
+                    }
+                    seen.push(byte[0]);
+                    if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
                 let _ = s.write_all(status.as_bytes());
                 let _ = s.write_all(b"\r\n\r\n");
             }

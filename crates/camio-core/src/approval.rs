@@ -86,13 +86,27 @@ impl PlanSummary {
     }
 
     /// The canonical string that is hashed. Targets are sorted and
-    /// deduplicated; optional fields use a stable `field=value` framing so a
-    /// value can never collide with a field boundary.
+    /// deduplicated and each is **length-prefixed**, so no two different target
+    /// sets can ever produce the same string: `["a,b"]` and `["a","b"]` are
+    /// different plans, although joining either with `,` is byte-identical —
+    /// and a shared hash is an approval that covers a host the operator never
+    /// approved. Optional fields use a stable `field=value` framing so a value
+    /// can never collide with a field boundary.
     fn canonical(&self) -> String {
         let mut s = String::new();
         s.push_str("targets=");
-        s.push_str(&self.targets.join(","));
-        s.push('\n');
+        // Normalize here as well as in `new`: `PlanSummary`'s fields are public,
+        // so a summary assembled by hand (or by a caller that missed `new`)
+        // must not be able to reorder or duplicate its way to a different hash.
+        let mut targets: Vec<&str> = self.targets.iter().map(String::as_str).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        for target in &targets {
+            s.push_str(&target.len().to_string());
+            s.push(':');
+            s.push_str(target);
+            s.push('\n');
+        }
         s.push_str("class=");
         s.push_str(self.class.as_str());
         s.push('\n');
@@ -300,6 +314,26 @@ mod tests {
         let mut b = plan();
         b.targets = normalize_targets(vec!["https://a.test/".into(), "https://b.test/".into()]);
         assert_eq!(a.plan_hash(), b.plan_hash());
+    }
+
+    #[test]
+    fn target_set_is_length_framed_so_no_two_sets_can_collide() {
+        // `["https://a.test/x,y"]` and `["https://a.test/x", "y"]` are byte-for-
+        // byte identical once joined with a comma, so they used to hash the
+        // same — and `allows` takes a fast path on a matching hash *before*
+        // checking targets. A shared hash is therefore an approval covering a
+        // host the operator never approved.
+        let mut a = plan();
+        a.targets = vec!["https://a.test/x,y".to_string()];
+        let mut b = plan();
+        b.targets = vec!["https://a.test/x".to_string(), "y".to_string()];
+        assert_ne!(a.plan_hash(), b.plan_hash());
+        // And the second set is genuinely not covered by the first.
+        let approval = Approval::bind(a.clone(), 1_000);
+        assert!(
+            approval.allows(&b, 1_001).is_err(),
+            "a plan targeting `y` must not be allowed by an approval for `https://a.test/x,y`"
+        );
     }
 
     #[test]

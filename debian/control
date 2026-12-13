@@ -1,7 +1,11 @@
 Source: camio
-Section: utils
+Section: net
 Priority: optional
 Maintainer: Camio contributors <camio@users.noreply.github.com>
+# The display-stack build-deps are for `camio-gui`; they are listed once, in
+# the source stanza, because both binaries come out of one workspace build
+# (a single `cargo build` produces them together — building one without the
+# other would recompile the shared crates twice).
 Build-Depends:
  debhelper-compat (= 13),
  cargo,
@@ -14,7 +18,7 @@ Build-Depends:
  libxcb-render0-dev,
  libxcb-shape0-dev,
  libxcb-xfixes0-dev
-Standards-Version: 4.6.2
+Standards-Version: 4.7.0
 Homepage: https://github.com/s-b-repo/camio
 Vcs-Git: https://github.com/s-b-repo/camio.git
 Vcs-Browser: https://github.com/s-b-repo/camio
@@ -24,18 +28,39 @@ Package: camio
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Recommends: camoufox | librewolf
-Description: fingerprint-transparent web security testing workbench
- Camio is a local-first web security testing workbench built around the Camoufox
- anti-detect Firefox engine. Tool-originated traffic (Replay, Automate, Scanner,
- MCP) is sent through a BoringSSL-based impersonating client whose TLS/JA3/JA4 and
- HTTP/2 fingerprint is derived from, and pinned to, the same profile the managed
- browser uses, so authorized testing traffic does not stand out because of the
- tool.
+Description: fingerprint-transparent web security testing workbench (CLI)
+ Camio is a local-first, fingerprint-transparent web security testing
+ workbench built around the Camoufox anti-detect Firefox engine. Tool-originated
+ traffic (Replay, Automate, Scanner, MCP) is sent through a BoringSSL-based
+ impersonating client whose TLS/JA3/JA4 and HTTP/2 fingerprint is derived from,
+ and pinned to, the same profile the managed browser uses, so authorized
+ testing traffic does not stand out because of the tool.
  .
- It provides a CamioQL (HTTPQL-compatible) query language, a passive scanner,
- Intruder-class fuzzing, Convert/Decoder/Comparer, Burp/HAR importers, a
- sequencer, a native desktop app and an optional web UI, a plugin system, and a
- built-in MCP server — all under one shared scope and authorization policy.
+ This package ships the command-line workbench: the CamioQL (HTTPQL-compatible)
+ query language, a passive scanner, bounded Intruder-class fuzzing,
+ Convert/Decoder/Comparer, Burp items XML and HAR importers, a sequencer, a
+ plugin system, an intercepting proxy, a self-hosted OAST collector, and a
+ built-in MCP server — all under one shared scope and authorization policy with
+ an SSRF guard and off-by-default active checks.
+ .
+ Fingerprint transparency is a measured property, not a promise of
+ undetectability. Camio is for authorized testing only.
+ .
+ The graphical workbenches live in the companion package `camio-gui`.
+
+Package: camio-gui
+Architecture: any
+Recommends: camio (= ${binary:Version})
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: native desktop workbench for Camio
+ The native (egui/eframe) desktop workbench for Camio: every capability of the
+ command-line workbench in one window, sharing the same workspace database,
+ scope rules and policy gates.
+ .
+ This package is split from `camio` because the GUI pulls in a display stack
+ that a headless host, a container, or a CI runner does not need. Install it for
+ the desktop experience; omit it to keep the dependency surface to the engine
+ alone.
  .
  Fingerprint transparency is a measured property, not a promise of
  undetectability. Camio is for authorized testing only.

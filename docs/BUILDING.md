@@ -335,7 +335,7 @@ camio scope https://example.org --allow-private
 **`send` flags:** `-X --method`, `-H --header`, `--body`, `--body-file`,
 `--preset`, `--scope-include`, `--scope-exclude`, `--allow-private`,
 `--rewrite PART|FIND|REPLACE` where `PART ∈ {url,method,body,header=NAME}`,
-`--confirm`, `--db`, `--json`.
+`--cookie-jar PATH`, `--export {curl|python|raw}`, `--confirm`, `--db`, `--json`.
 </details>
 
 ### 🧪 5.3 Convert / Decoder / Comparer / Diff / JWT
@@ -421,8 +421,9 @@ camio combo --categories smuggling,headers  --mode chain        --join '\r\n' --
 camio combo --categories xss,sqli            --mode cross-product --limit 500 --out /tmp/x.txt
 
 # Four attack types — Burp-named — now accept DB packs via `db:<cat>`:
+# Add `--grep <regex>` to extract fields and `--cluster` to bucket structural anomalies:
 camio fuzz 'https://example.org/item?id=§1§' \
-   --attack sniper        --payloads db:sqli --budget 50 --confirm
+   --attack sniper        --payloads db:sqli --budget 50 --grep 'id=([0-9]+)' --cluster --confirm
 camio fuzz 'https://example.org/l?u=§a§&p=§b§' \
    --attack battering-ram --payloads db:auth-bypass --budget 100 --confirm
 camio fuzz 'https://example.org/l?u=§a§&p=§b§' \
@@ -596,18 +597,24 @@ camio ai --system "You are a pentest coach." "triage this reflected XSS"
 > logged, never serialized. `AiConfig` redacts its `Debug`.
 </details>
 
-### 🪟 5.11 UIs — native, web, MCP
+### 🪟 5.11 UIs — native, web, MCP, browser automation
 
 <details>
-<summary><code>camio app</code> &nbsp;·&nbsp; <code>camio ui</code> &nbsp;·&nbsp; <code>camio mcp serve</code></summary>
+<summary><code>camio-app</code> / <code>camio native</code> &nbsp;·&nbsp; <code>camio ui</code> &nbsp;·&nbsp; <code>camio app</code> &nbsp;·&nbsp; <code>camio browser</code> &nbsp;·&nbsp; <code>camio mcp serve</code></summary>
 
 ```bash
-camio app                                 # native egui/eframe desktop app
-camio app --db review.db --preset hardened --allow-active
+camio-app                                 # native egui/eframe desktop app (reads camio.toml)
+camio native --db review.db --preset hardened --allow-active
 
-camio ui                                  # local web workbench (loopback)
-camio ui --addr 127.0.0.1:8787 --db review.db
+camio app                                 # browser app-window workbench
+camio ui                                  # local web workbench (default http://127.0.0.1:777)
+camio ui --port 8787 --db review.db       # custom port / explicit --addr 127.0.0.1:777
 # Open the session URL printed in the terminal.
+# Linux port 777 without root: `sudo setcap cap_net_bind_service=+ep $(which camio)`
+
+camio browser dom --port 9222             # BiDi DOM surface audit
+camio browser clickjack https://example.org/account --out poc.html
+camio browser rebrand /opt/librewolf      # apply Sentinel Blue + Camio Browser branding
 
 camio mcp serve                           # stdio JSON-RPC for an agent
 ```
@@ -615,11 +622,11 @@ camio mcp serve                           # stdio JSON-RPC for an agent
 Native-app deep-links (env-var driven):
 
 ```bash
-CAMIO_SURFACE=proxy       camio app       # open directly on the Proxy surface
-CAMIO_SURFACE=repeater    camio app
-CAMIO_THEME=sentinel-blue camio app       # force a theme preset
-CAMIO_THEME=antigravity   camio app
-CAMIO_THEME=librewolf     camio app
+CAMIO_SURFACE=proxy       camio-app       # open directly on the Proxy surface
+CAMIO_SURFACE=repeater    camio-app
+CAMIO_THEME=sentinel-blue camio-app       # force a theme preset
+CAMIO_THEME=antigravity   camio-app
+CAMIO_THEME=librewolf     camio-app
 ```
 </details>
 

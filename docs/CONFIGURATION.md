@@ -71,15 +71,17 @@ A local Ollama needs no key. See `camio ai --help` and
 
 | Variable | Purpose |
 |---|---|
-| `CAMIO_SURFACE=<name>` | deep-link the app straight to a tool tab (e.g. `Proxy`, `Scanner`) |
+| `CAMIO_SURFACE=<name>` | deep-link `camio-app` / `camio native` straight to a tool surface (e.g. `Proxy`, `Repeater`, `Scanner`) |
 | `CAMIO_THEME=<preset>` | pick a theme preset at launch (default `Sentinel Blue`) |
 | `CAMIO_PAYLOADS_DIR=<dir>` | override where Intruder/payload packs are read from |
+| `CAMIO_BACKUP_PASSPHRASE` | passphrase for XChaCha20-Poly1305 sealed DB backups (`--encrypt`/`--decrypt` and web `/api/backup`) |
 
+- **Workspace file (`camio.toml`)** — created by `camio setup`, automatically loaded by `camio ui`, `camio app`, `camio-app`, and `camio native` (CLI flags always win over `camio.toml`).
 - **Theme file** — saved themes persist to `~/.config/camio/theme.json`
   (honours `XDG_CONFIG_HOME`). Edit colours/background in Workspace settings, or
   the file directly.
-- **Web UI** — `camio ui` serves on loopback only; open the full session URL it
-  prints (it carries the session token).
+- **Browser Web UI (`camio ui`)** — serves on loopback **`127.0.0.1:777`** by default (override with `--addr` or `--port`); open the full session URL it prints (it carries the session token). On Linux, binding port `777` without root requires `sudo setcap cap_net_bind_service=+ep $(which camio)` (or `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=777`).
+- **Native desktop app (`camio-app` / `camio native`)** — launches the standalone egui desktop workbench reading `camio.toml` and accepting `--db`, `--preset`, `--os`, `--scope-include`, `--scope-exclude`, `--allow-private`, `--allow-metadata`, and `--allow-active`.
 
 ## External tools
 

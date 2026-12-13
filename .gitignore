@@ -11,3 +11,12 @@
 *.db-shm
 camio.db
 browser/build/
+/lab/.cache/
+lab/*.qcow2
+lab/*.iso
+lab/*.img
+
+# Debian packaging build detritus: the cargo home `debian/rules` creates
+# (and the vendored crate tree, when one is generated for an offline buildd).
+debian/.cargo/
+/vendor/

@@ -32,6 +32,10 @@ pub enum Operator {
     Exists,
     /// `nexists` — the field is absent.
     Nexists,
+    /// `cidr` — IP address falls inside the given IPv4/IPv6 CIDR block.
+    Cidr,
+    /// `ncidr` — IP address does not fall inside the given CIDR block.
+    Ncidr,
 }
 
 impl Operator {
@@ -52,6 +56,8 @@ impl Operator {
             "lte" => Operator::Lte,
             "exists" => Operator::Exists,
             "nexists" => Operator::Nexists,
+            "cidr" => Operator::Cidr,
+            "ncidr" => Operator::Ncidr,
             _ => return None,
         })
     }
@@ -105,8 +111,10 @@ impl Expr {
     pub fn or(a: Expr, b: Expr) -> Expr {
         Expr::Or(Box::new(a), Box::new(b))
     }
-    // A constructor named for the logical operator, matching `and`/`or`; not the
-    // `std::ops::Not` trait.
+    // A constructor named for the logical operator, matching `and`/`or`
+    // (not `std::ops::Not`). `should_implement_trait` fires on any
+    // `fn not(...)`, but this one takes two operands and no `self`.
+    // audit-allow: C1
     #[allow(clippy::should_implement_trait)]
     pub fn not(a: Expr) -> Expr {
         Expr::Not(Box::new(a))
