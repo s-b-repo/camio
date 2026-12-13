@@ -186,6 +186,7 @@ impl Default for HexEditor {
     }
 }
 
+// audit-allow: C1
 #[allow(dead_code)] // the widget's full editing surface, used by the pane that renders it
 impl HexEditor {
     /// An editor over `data`, caret at the start, no selection.

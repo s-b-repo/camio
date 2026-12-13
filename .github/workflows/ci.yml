@@ -62,8 +62,12 @@ jobs:
           # The version sync check above already ran, so a failure here is a
           # packaging problem rather than a stale changelog. `--info` keeps
           # pedantic findings advisory; the errors are what matter.
+          # Source format 3.0 (quilt) needs the upstream tarball beside the
+          # tree; CI has no release asset to fetch it from, so archive HEAD.
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          git archive --prefix="camio_${version}/" HEAD | xz -c > "../camio_${version}.orig.tar.xz"
           dpkg-buildpackage --no-pre-clean --no-sign -S -d >/dev/null || exit 1
-          lintian --fail-on=error ../camio_*.dsc ../camio_*.debian.tar.* || {
+          lintian --fail-on=error ../camio_*.dsc || {
             echo "lintian reported errors above; see the tagged findings"
             exit 1
           }

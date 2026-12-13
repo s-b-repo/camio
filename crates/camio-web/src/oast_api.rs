@@ -129,8 +129,7 @@ impl OastLive {
     /// is only worth planting for a host the operator may test — but the
     /// collector itself does not decide anything, so the parameter is kept for
     /// the shape rather than read here.
-    #[allow(unused_variables)]
-    pub fn new(cfg: &WebConfig, binding: &str, scope: &ScopeLive) -> Self {
+    pub fn new(cfg: &WebConfig, binding: &str, _scope: &ScopeLive) -> Self {
         // The address a callback would reach: the workbench's own host, with
         // the port swapped for the collector's once it is bound.
         let base = cfg

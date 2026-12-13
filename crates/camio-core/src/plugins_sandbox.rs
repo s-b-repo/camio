@@ -874,6 +874,7 @@ impl ChildSandbox {
         //   5. resource limits — independent of all of the above.
         let report = self.build_report();
         self.write_report(&report);
+        self.close_inherited_fds();
         self.refuse_if_strict(&report);
         Ok(())
     }
@@ -938,6 +939,24 @@ impl ChildSandbox {
             unsafe { libc::_exit(SANDBOX_REFUSED_EXIT) };
         }
     }
+
+    /// Close every inherited fd above stdio before `exec`.
+    ///
+    /// The report pipe is `FD_CLOEXEC`, but the host process may hold other
+    /// fds without the flag (test-harness pipes, library opens from earlier
+    /// plugin runs' read ends). Rust's `Command` only closes the fds it
+    /// creates itself, so without this sweep the plugin inherits whatever
+    /// the harness happens to hold open. Runs after the report is written,
+    /// while the report fd (already consumed) is the only fd still needed.
+    #[cfg(target_os = "linux")]
+    fn close_inherited_fds(&self) {
+        // SAFETY: post-fork child, pre-exec; closing fds ≥ 3 cannot affect
+        // stdio (0/1/2 are preserved) and the report was already delivered.
+        unsafe { libc::close_range(3, libc::c_uint::MAX, 0) };
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn close_inherited_fds(&self) {}
 
     /// Deliver the report to the parent, reporting whether it was written.
     #[cfg(unix)]
@@ -1812,9 +1831,9 @@ mod tests {
         // credentials, which do survive exec, and it is the restriction that
         // stops a plugin escalating through a setuid helper.
         assert!(
-            output.lines().last().unwrap_or("").trim() == "1000"
-                || output.lines().last().unwrap_or("").trim() == "0",
-            "the probe should report an owner either way: {output}"
+            output.lines().last().unwrap_or("").trim() == current_uid().to_string(),
+            "the probe should report the operator's uid ({}) as maps owner: {output}",
+            current_uid()
         );
         assert!(
             outcome
