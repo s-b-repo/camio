@@ -33,7 +33,7 @@ jobs:
     permissions:
       contents: write   # create the browser-v* release + upload the assets
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Free runner disk space (~30 GB)
         run: |

@@ -17,7 +17,7 @@ jobs:
     name: cargo-deny (advisories · licenses · bans · sources)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -52,7 +52,7 @@ jobs:
     name: SBOM (dependency + license inventory)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
