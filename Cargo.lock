@@ -116,12 +116,12 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aead"
-version = "0.5.2"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
+checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
- "crypto-common 0.1.7",
- "generic-array",
+ "crypto-common 0.2.2",
+ "inout",
 ]
 
 [[package]]
@@ -130,7 +130,7 @@ version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
 dependencies = [
- "cipher 0.5.2",
+ "cipher",
  "cpubits",
  "cpufeatures 0.3.1",
  "zeroize",
@@ -292,7 +292,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "camio-active"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-automate",
  "camio-core",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "camio-ai"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-core",
  "flate2",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "camio-app"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "camio-active",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "camio-audit"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-active",
  "camio-automate",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "camio-automate"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-core",
  "quick-xml 0.41.0",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "camio-cli"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "camio-active",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "camio-convert"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "camio-core"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "camio-engine"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "camio-import"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "base64 0.22.1",
  "camio-core",
@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "camio-integrations"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-core",
  "regex",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "camio-mcp"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-active",
  "camio-automate",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "camio-oast"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-core",
  "camio-store",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "camio-proxy"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-core",
  "camio-request",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "camio-request"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-core",
  "futures-util",
@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "camio-scan"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "camio-automate",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "camio-sequencer"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "camio-store"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "camio-core",
@@ -1155,14 +1155,14 @@ dependencies = [
 
 [[package]]
 name = "camio-tasks"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "camio-core",
 ]
 
 [[package]]
 name = "camio-web"
-version = "0.8.5"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1236,26 +1236,25 @@ dependencies = [
 
 [[package]]
 name = "chacha20"
-version = "0.9.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher 0.4.4",
- "cpufeatures 0.2.17",
+ "cipher",
+ "cpufeatures 0.3.1",
 ]
 
 [[package]]
 name = "chacha20poly1305"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
  "aead",
  "chacha20",
- "cipher 0.4.4",
+ "cipher",
  "poly1305",
- "zeroize",
 ]
 
 [[package]]
@@ -1266,23 +1265,13 @@ checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "cipher"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
-dependencies = [
- "crypto-common 0.1.7",
- "inout 0.1.4",
- "zeroize",
-]
-
-[[package]]
-name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
+ "block-buffer 0.12.1",
  "crypto-common 0.2.2",
- "inout 0.2.6",
+ "inout",
 ]
 
 [[package]]
@@ -1547,7 +1536,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
- "rand_core",
  "typenum",
 ]
 
@@ -1557,7 +1545,9 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
+ "getrandom 0.4.3",
  "hybrid-array",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -1884,7 +1874,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2141,6 +2131,7 @@ dependencies = [
  "js-sys",
  "libc",
  "r-efi",
+ "rand_core 0.10.1",
  "wasm-bindgen",
 ]
 
@@ -2598,15 +2589,6 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
-]
-
-[[package]]
-name = "inout"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
-dependencies = [
- "generic-array",
 ]
 
 [[package]]
@@ -3414,12 +3396,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "opaque-debug"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
-
-[[package]]
 name = "openssl-macros"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3598,12 +3574,11 @@ dependencies = [
 
 [[package]]
 name = "poly1305"
-version = "0.8.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
- "cpufeatures 0.2.17",
- "opaque-debug",
+ "cpufeatures 0.3.1",
  "universal-hash",
 ]
 
@@ -3721,7 +3696,7 @@ checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
  "rand_chacha",
- "rand_core",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -3731,7 +3706,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
 dependencies = [
  "ppv-lite86",
- "rand_core",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -3742,6 +3717,12 @@ checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 dependencies = [
  "getrandom 0.2.17",
 ]
+
+[[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "raw-window-handle"
@@ -3916,7 +3897,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4367,7 +4348,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4755,12 +4736,12 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "universal-hash"
-version = "0.5.1"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
+checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
 dependencies = [
- "crypto-common 0.1.7",
- "subtle",
+ "crypto-common 0.2.2",
+ "ctutils",
 ]
 
 [[package]]
@@ -5209,7 +5190,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
