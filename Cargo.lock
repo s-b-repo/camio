@@ -143,6 +143,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -888,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "camio-active"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-automate",
  "camio-core",
@@ -902,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "camio-ai"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-core",
  "flate2",
@@ -916,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "camio-app"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "camio-active",
@@ -945,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "camio-audit"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-active",
  "camio-automate",
@@ -962,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "camio-automate"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-core",
  "quick-xml 0.41.0",
@@ -975,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "camio-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "camio-active",
@@ -1001,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "camio-convert"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1014,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "camio-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1031,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "camio-engine"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1044,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "camio-import"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "camio-core",
@@ -1055,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "camio-integrations"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-core",
  "regex",
@@ -1065,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "camio-mcp"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-active",
  "camio-automate",
@@ -1084,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "camio-oast"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-core",
  "camio-store",
@@ -1095,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "camio-proxy"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-core",
  "camio-request",
@@ -1107,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "camio-request"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-core",
  "futures-util",
@@ -1120,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "camio-scan"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "camio-automate",
@@ -1134,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "camio-sequencer"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1142,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "camio-store"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "camio-core",
@@ -1155,14 +1156,14 @@ dependencies = [
 
 [[package]]
 name = "camio-tasks"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "camio-core",
 ]
 
 [[package]]
 name = "camio-web"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3939,9 +3940,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -4382,7 +4383,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
