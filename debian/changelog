@@ -1,3 +1,9 @@
+camio (0.8.6-1) kali-dev; urgency=medium
+
+  * Sync with release v0.8.6.
+
+ -- Camio contributors <camio@users.noreply.github.com>  Sun, 13 Dec 2026 18:19:55 +0200
+
 camio (0.8.0-1) kali-dev; urgency=medium
 
   * Sync with release v0.8.0.
