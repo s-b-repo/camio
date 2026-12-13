@@ -59,7 +59,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 flate2 = "1.0"
 # quick-xml 0.41 fixes the XML-parser DoS advisories RUSTSEC-2026-0194/0195,
 # which matter because camio-import parses untrusted Burp XML.
-quick-xml = "0.41"
+quick-xml = "0.42"
 md-5 = "0.11"
 sha1 = "0.11"
 tiny_http = "0.12"
