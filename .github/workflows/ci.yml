@@ -17,7 +17,7 @@ jobs:
     name: Build & test (linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Native build deps: eframe/egui (windowing + xkb) for camio-app, and the
       # C toolchain for the bundled SQLite (rusqlite) and BoringSSL (camio-request).
