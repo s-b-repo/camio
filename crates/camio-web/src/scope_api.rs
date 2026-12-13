@@ -3,11 +3,11 @@
 //! Re-exported from [`camio_store::scope`] so the web server and native desktop
 //! app share one SQLite-backed implementation (`scope_rules`, schema v13).
 
-#[allow(unused_imports)]
 pub use camio_store::scope::{
-    api_scope_rules, parse_op, scope_rules_status, DbScopeRuleStore, JsonFileStore, RuleSpec,
-    ScopeLive, ScopeRuleRow, ScopeRuleStore, ScopeRulesOp, MAX_EXPRESSION_BYTES, MAX_SCOPE_RULES,
+    api_scope_rules, parse_op, scope_rules_status, DbScopeRuleStore, ScopeLive, ScopeRulesOp,
 };
+#[cfg(test)]
+pub use camio_store::scope::{JsonFileStore, RuleSpec, ScopeRuleStore};
 
 #[cfg(test)]
 mod tests {

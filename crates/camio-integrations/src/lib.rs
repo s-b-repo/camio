@@ -90,31 +90,6 @@ impl fmt::Display for IntegrationError {
 
 impl std::error::Error for IntegrationError {}
 
-/// Strip CSI escape sequences (ESC '[' … final byte) from one line of tool
-/// output. Tools that colorize when attached to a terminal are driven here as
-/// pipes, but at least one adapter's tool (rustsploit) emits ANSI from its
-/// tracing subscriber even when stdout is a pipe, so every parser strips.
-#[allow(dead_code)]
-pub(crate) fn strip_ansi(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut bytes = line.bytes().peekable();
-    while let Some(b) = bytes.next() {
-        if b == 0x1b {
-            if bytes.peek() == Some(&b'[') {
-                bytes.next();
-                for c in bytes.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(b as char);
-    }
-    out
-}
-
 /// Hard cap on captured tool stdout (16 MiB) so a runaway tool can't exhaust
 /// memory; output past this is dropped and parsing proceeds on what was kept.
 ///
