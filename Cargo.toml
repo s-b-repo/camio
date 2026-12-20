@@ -44,7 +44,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 zip = "9"
 url = "2.5.4"
-base64 = "0.22.1"
+base64 = "0.23.1"
 sha2 = "0.11.3"
 # Authenticated encryption for encrypted workspace export (camio-core secretbox,
 # plan §F04). RustCrypto, audited; XChaCha20-Poly1305 (24-byte nonce → random
